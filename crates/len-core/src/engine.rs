@@ -518,6 +518,16 @@ impl Engine {
         }
     }
 
+    /// Replace the active [`CorePolicy`] while [`EnginePhase::Idle`], updating the cached
+    /// `session_tools` projection to match `policy`. No-op if the engine is not `Idle`.
+    pub fn set_policy_while_idle(&mut self, policy: CorePolicy) {
+        if self.phase != EnginePhase::Idle {
+            return;
+        }
+        self.session_tools = session_tool_schemas(&policy);
+        self.policy = policy;
+    }
+
     /// Canonical wire messages preserving immutable `[system_prompt + tools]` prefix.
     #[must_use]
     pub fn wire_messages(&self) -> Vec<ApiMessage> {

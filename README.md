@@ -1,68 +1,252 @@
 # `len`
 
-Standalone native Rust terminal client dedicated to local Basalt inference (`http://127.0.0.1:8002/v1`, model `qwen4-uncensored`).
+Sovereign, law-driven local LLM terminal and coding agent built backwards from formal invariants in [`LAW.md`](LAW.md).
 
-## Prerequisites
+`len` keeps plain chat and read-only inspection instant and zero-friction, while confining every workspace mutation and shell command inside an isolated shadow (`W'`) enforced by the Rust type system, Linux user/mount/network/PID/IPC namespaces, Landlock ABI V3, and [`lenrek`](https://github.com/null0xxx/lenrek) proof-carrying governance.
 
-- Rust toolchain (`cargo`, edition 2024)
-- A running local Basalt OpenAI-compatible server on loopback (default `http://127.0.0.1:8002/v1`, model `qwen4-uncensored`, no API key required)
+---
 
-`len` enforces local `http://` loopback endpoints (`127.0.0.1`, `localhost`, `::1`), sends no API keys, and uses no external providers or telemetry.
+## Architecture
 
-## Build & Install
+`len` is structured as a two-crate `#![forbid(unsafe_code)]` Rust workspace (Edition 2024):
+
+| Crate | Purpose | Purity & Dependencies |
+|---|---|---|
+| [`crates/len-core`](crates/len-core) | `#![no_std]` + `alloc` Sans-I/O state machine, transcript/KV-cache manager, SSE codec, edit matcher, and grapheme composer | Depends **only** on `serde`, `serde_json`, `unicode-segmentation`, and `unicode-width`; zero `std::fs`/`net`/`process`/`env`/`HashMap`/`Instant` |
+| [`crates/len`](crates/len) | Native binary shell (`fn main() -> ExitCode` synchronous trampoline), `EngineDriver`, HTTP/SSE adapter, `Workspace` adapters, XDG JSONL store, CLI, and Ratatui TUI | Pins upstream `lenrek` `v0.4.0` and `toml = "0.8"` for TOML 1.0.0 and offline proof-chain parity |
+
+Key structural guarantees:
+
+- **Zero default TLS**: `default = []` links zero TLS crates (`rustls`, `native-tls`, `openssl`, `tokio-rustls` are absent from the default dependency graph). `https://` endpoints require opting into `--features tls`.
+- **Zero workspace dotfiles**: `len` never creates `.len/` inside any repository (`.lenrek/` belongs solely to `lenrek`). All `len` config, sessions, undo CAS, shadows, and flight logs live under XDG directories (`0700` dirs, `0600` files opened with `O_NOFOLLOW`).
+- **Zero vendor hardcoding**: No built-in vendor branding, model identifiers, cloud providers, telemetry, OAuth, embedded runtimes, or silent prompt auto-discovery (`.cursorrules`, etc.).
+
+See [`GLOSSARY.md`](GLOSSARY.md) for canonical terminology and [`docs/adr/0001-two-crate-sans-io-lenrek.md`](docs/adr/0001-two-crate-sans-io-lenrek.md) for the architecture decision record.
+
+---
+
+## The Four Laws (Summary)
+
+Full normative clauses live in [`LAW.md`](LAW.md):
+
+1. **Law I — Local Sovereignty, Zero Hidden Egress & Transparent Wire**:
+   - Read-only `RuntimeConfig::load` with generic built-in defaults (`http://127.0.0.1:8080/v1`, auto-discovered model, `network_policy = "loopback"`).
+   - Outbound HTTP enforces `.no_proxy()`, `.redirect(Policy::none())`, `.http1_only()`, `.pool_max_idle_per_host(0)`, and custom DNS resolution blocking public routable IPs (`loopback` permits `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`, `localhost`, UDS; opt-in `private` adds RFC1918, RFC6598, IPv6 ULA/link-local).
+   - Optional `LEN_API_KEY` bearer auth is refused over non-loopback plaintext HTTP unless `allow_plaintext_auth = true`.
+   - Byte-identical `[system_prompt + tools]` prefix for the session lifetime; bounded caps before allocation (`4 MiB` SSE line / piped stdin, `64 KiB` metadata bodies, `16 MiB` completions, `1 MiB` tool args/configs, `128 KiB` composer paste).
+   - Strict `data: [DONE]` termination (`PrematureEof` otherwise), `Option<UsageStats>` calibration protection on missing/zero usage, and non-execution of `finish_reason == "length"` tool calls.
+2. **Law II — `#![no_std]` Sans-I/O Core, Transactional Transcript & KV-Cache Discipline**:
+   - Compiler-enforced `len-core` purity (`#![no_std]`, `#![forbid(unsafe_code)]`, `BTreeMap`/`BTreeSet`, monotonic `now_ms: u64`).
+   - Single-source `turns: Vec<Turn>` with 1-to-1 `tool_calls` / `role: "tool"` pairing, non-destructive `ContextWindow` cursor, O(1) `TurnCheckpoint` rollback, and round `k + 1` cancellation preserving completed rounds `0..=k` with synthetic `"cancelled"` results.
+   - KV-cache hysteresis compaction (`85%` high watermark -> `55%` low watermark batch), bounded HTTP 400 recovery, 2-strike `DoomTracker`, and `OpId` / `Cancelling { pending_reap }` lifecycle discipline.
+3. **Law III — Non-Disturbance & Two-Tier Workspace Reality (`W ⊥ L` & `lenrek`)**:
+   - Read-only tools run directly through FD-pinned `lenrek::fs::SafeDir` (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`, `O_NONBLOCK`, `fstat` regular-file checks) without creating shadows or mutating disk.
+   - Enforces the 4 workspace states (`Governed`, `GovernedUninitialized`, `LiveDiverged`, `Unmanaged`), per-invocation Law Authorization, `W ⊥ L` orthogonality, confined `Profile::Probe` and `Profile::Actor` execution, and transactional `/commit`, `/amend`, and `/revert`.
+4. **Law IV — Unified Engine, Safe Trampoline, Honest Terminals & Executable Verification**:
+   - Synchronous `fn main() -> ExitCode` intercepts `--internal-lenrek-exec` / `--internal-lenrek-init` before Tokio/clap, re-execing `/proc/self/exe` with a parent-alive pipe and single-TID `rustix::event::poll` loop.
+   - Unified `EngineDriver` (`Op` / `Event`) shared by TUI and headless CLI, zero-bypass ECMA-48 terminal sanitizer (`VisibleEscape`, `StripAnsi`, `SafeSgrOnly`, BiDi stripping, `\t` expansion), frozen exit codes, and `schema_version: 1` JSON contracts.
+
+---
+
+## Two-Tier Workspace Governance
+
+`len` inspects the target workspace read-only into one of four explicit states:
+
+| State | Detection | Read Tools | Mutations & Commits |
+|---|---|---|---|
+| `Governed` | `lenrek.toml` and `.lenrek/HEAD` exist and verify clean (`VerifiedChain`) | Allowed | Full `lenrek` `W ⊥ L` governance: `WorldStep`, `/amend` (`LawStep`), `Profile::Probe`, lock-time CAS/WAL, offline-verifiable `ProofNode` chain, unitary `/revert` |
+| `GovernedUninitialized` | `lenrek.toml` present without `.lenrek/` | Allowed | **Fail closed** (exit `3`, instructing `lenrek init`); never downgrades to `Unmanaged` |
+| `LiveDiverged` | `.lenrek/WAL` unrecovered/corrupt, tampered proof chain, or live disk drift from `HEAD` | Allowed (never mutates `.lenrek/`) | **Fail closed** until resolved |
+| `Unmanaged` | `lenrek.toml` absent | Allowed | Zero `.lenrek/` created; disk-backed shadow in `$XDG_CACHE_HOME/len/shadows`, lock/WAL/CAS undo in `$XDG_DATA_HOME/len/undo/<ws_id>/`, `statx(MNT_ID)` `EXDEV`-free apply, CAS-checked 1-step `/revert` *(does not emit an offline `ProofNode` chain)* |
+
+### `W ⊥ L`, Shadow `W'`, and Execution Modes
+
+- **`W ⊥ L`**: A governed workspace `U` partitions cleanly into protected Law paths `P(U)` (`lenrek.toml` + `protect` prefixes) and unprotected World paths `W(U)`. Normal `WorldStep` edits touch only `W(U)`; `.git/**` and `.lenrek/**` are universally denied across both tiers.
+- **Shadow `W'` & `read_set`**: Mutations materialize `W'` lazily after verifying session `read_set` snapshots (`sha256`, `mtime_ns`, `size`, `HEAD`), failing closed with `stale_file_read` on drift. All read tools read transparently through `W'` once active.
+- **Confinement (`Profile::Probe` vs `Profile::Actor`)**:
+  - `Profile::Probe` executes `[[invariant]]` probes in a fresh disposable shadow + `0700` `run_tmp` under Linux namespaces and Landlock ABI V3 `FullyEnforced`, honoring `[law].read_allow`, `[law].rw_allow`, and `[law].env_allow` strictly after per-invocation `AuthorizedLaw`.
+  - `Profile::Actor` executes untrusted `run_command` calls from `env_clear()` with a minimal non-secret allowlist (never inheriting `LEN_API_KEY`), Landlock-RW limited to `W'` + `run_tmp` (`CARGO_TARGET_DIR = <w_live>/target`), optional RO `actor_read_allow` from user config only, RO bind-mounted protected paths, and post-command `P(W')` hash verification + CAS restore.
+- **Execution Modes (`--mode` / `/mode`)**:
+  - `read-only`: no shadow created; mutating/execution tools disabled.
+  - `shadow`: edits execute in `W'`, probes run if authorized, live disk is never mutated (`CollapseMode::Never`).
+  - `ask` *(default)*: gates `run_command` and opens the Approval Workspace; headless CLI fails closed with exit `3` (`approval_required`).
+  - `auto`: auto-approves confined `run_command`; in `Unmanaged` applies atomically with XDG undo; in `Governed` auto-commits only when `after.energy < before.energy` (`0 -> 0` requires human `Confirmation::ZeroToZero` in TUI and fails closed with exit `3` in headless CLI).
+
+### Workspace Tools
+
+1. `list_dir`
+2. `read_file` (streaming pagination past 64 KiB, line endings, full-file SHA-256)
+3. `glob` (respects `.gitignore`, symlink-cycle guarded)
+4. `grep` (`(dev, ino)` cycle guarded, skips binary/oversized files)
+5. `shadow_diff`
+6. `write_file` (staged temp + `renameat`, optional `expected_sha256`)
+7. `edit_file` (CRLF-preserving multi-hunk matcher)
+8. `delete_file`
+9. `check_invariants` (`Governed` only, requires per-invocation Law Authorization)
+10. `run_command` (confined `Profile::Actor`)
+
+---
+
+## Build & Installation
+
+### Prerequisites
+
+- Rust toolchain (`cargo`, Edition 2024)
+- Linux kernel supporting user namespaces, `openat2`, and Landlock ABI V3 for confined sandbox execution (audit with `len doctor`)
+- Any local OpenAI-compatible HTTP server (default endpoint `http://127.0.0.1:8080/v1`, zero API key required)
+
+### Building
 
 ```bash
-cargo build --release
-# Resulting standalone executable: target/release/len
+# Default build (zero TLS crates linked)
+cargo build --locked --release -p len
+# Binary: target/release/len
+
+# Optional HTTPS support (enables reqwest/rustls)
+cargo build --locked --release -p len --features tls
 ```
 
-## Configuration & System Prompt
+---
 
-Default paths (auto-created on first run if absent, never overwritten, and reloaded on every launch or interactive `/new`):
+## Zero-Config Startup & Diagnostics
 
-- Editable TOML config: `/var/lib/basalt/config/len/config.toml` (override with `--config <FILE>` or `LEN_CONFIG`)
-- Editable Markdown system prompt: `/var/lib/basalt/config/len/system.md` (override with `--system-prompt <FILE>` or `LEN_SYSTEM_PROMPT`)
-
-## Usage
+`len` runs out of the box with zero files written to disk (`base_url = "http://127.0.0.1:8080/v1"`, auto-discovering the model via `GET /v1/models` when the server exposes one model, or selectable via `--model` / TUI picker):
 
 ```bash
-# Interactive TUI
+# Audit environment, kernel sandbox primitives (userns, openat2, Landlock V3), XDG permissions, and workspace state
+len doctor
+
+# Probe configured local inference endpoint (/v1/models + optional /health)
+len health
+
+# Inspect offline workspace governance state and effective settings
+len status
+
+# Print effective redacted configuration and prompt sources
+len config
+
+# Explicitly create starter XDG config ($XDG_CONFIG_HOME/len/config.toml & system.md)
+len init
+```
+
+Configuration overrides:
+
+- `--config <FILE>` or `LEN_CONFIG` (`schema_version = 1`, `#[serde(deny_unknown_fields)]`)
+- `--system-prompt <FILE>`
+- `LEN_API_KEY` (redacted in logs/config; sent over loopback or HTTPS, refused on non-loopback plaintext HTTP unless `allow_plaintext_auth = true`)
+
+---
+
+## CLI Usage
+
+`len` defines **no top-level positional prompt argument** so misspelled subcommands (such as `len healht`) fail closed with exit code `2` instead of running as prompts.
+
+```bash
+# Interactive TUI (when stdin & stdout are TTYs)
 len
 
-# One-shot plain-text reply (stdout = answer, stderr = usage & tool trace)
-len -p "Explain NVMe SSD in three short sentences."
+# One-shot prompt (stdout = answer, stderr = trace/diagnostics)
+len -p "Inspect Cargo.toml and summarize workspace crates."
 
-# Piped stdin
-echo "Summarize Cargo.toml" | len
+# Read prompt from file or piped stdin (<= 4 MiB unless --truncate-stdin)
+len --prompt-file prompt.txt
+git diff | len -p "Review these changes"
 
-# Structured JSON output (reply, usage, cached tokens, timings, tools)
-len -p "Inspect workspace files" --json
+# Autonomous governed execution (requires explicit --trust-law to run [[invariant]] probes)
+len --workspace /path/to/repo --mode auto --trust-law -p "Fix failing test" --json
 
-# Diagnostics
-len health
-len status
-len config
-len --help
+# Dry-run in shadow W' (prints unified diff to stdout without touching live disk)
+len --mode shadow --trust-law -p "Refactor parser"
+
+# Streaming NDJSON events or single JSON object (always schema_version: 1, even on errors)
+len -p "Summarize src/" --json
+len -p "Explain main loop" --stream-json
+
+# Session management, undo, GC, and deterministic replay verification
+len sessions list
+len sessions search "refactor"
+len sessions show <SESSION_ID>
+len sessions fork <SESSION_ID> --at-turn 2
+len sessions rewind <SESSION_ID> <RECORD_ID>
+len revert [--force]
+len gc --max-undo-age-days 14 --max-cache-mb 4096
+len replay /path/to/flight-replay.jsonl
 ```
 
-## Interactive Keybindings & Slash Commands
+### Frozen Exit Codes
 
-- `Enter`: send message / run slash command
-- `Shift+Enter`, `Alt+Enter`, `Ctrl+J`: insert newline
-- `Esc`: cancel in-flight generation/tool or close overlay
-- `Ctrl+C`: cancel in-flight request, clear non-empty input, or exit when empty
-- `Ctrl+D`: exit when idle with empty composer
-- `Ctrl+T`: fold / unfold reasoning
-- `Ctrl+E` (when composer empty) / `Ctrl+O`: expand / collapse tool JSON output
-- `Ctrl+R`: cycle reasoning effort (`off`, `low`, `medium`, `xhigh`)
-- `Ctrl+L` / `/new`: start fresh conversation and reload `config.toml` & `system.md`
-- `PgUp` / `PgDn` / Mouse wheel: scroll transcript (`End` jumps back to bottom)
-- `/help`, `/settings`, `/health`, `/tools`, `/reasoning <level>`, `/quit`
+| Exit Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Runtime / provider / I/O error |
+| `2` | CLI / config / stdin validation error |
+| `3` | Policy / approval / CAS / probe / context-limit gate |
+| `130` | `SIGINT` |
+| `141` | `SIGPIPE` (cancels active inference immediately) |
+| `143` | `SIGTERM` |
 
-## Local Workspace Tools
+---
 
-Scoped strictly to the chosen workspace (`--workspace` / `-C`, defaulting to current directory), blocking parent traversal and symlink escapes:
+## Interactive TUI
 
-- `list_dir`
-- `read_file`
-- `search_text`
+### Keybindings
+
+| Key | Action |
+|---|---|
+| `Enter` | Send prompt / execute slash command (or accept non-exact completion) |
+| `Ctrl+J`, `Alt+Enter`, `Shift+Enter`, `\`+`Enter` | Insert newline in composer |
+| `Esc` | Dismiss popup -> clear/close overlay or modal -> clear selection -> cancel turn |
+| `Ctrl+C` | Copy active selection -> cancel active turn/modal -> press twice within 2s to quit |
+| `Ctrl+D` | Exit when idle with empty composer |
+| `Ctrl+E` | Open `$EDITOR` on composer draft |
+| `Ctrl+P` | Open `$PAGER` on plain transcript dump |
+| `Alt+M` | Toggle mouse capture (`?1000h` + `?1002h` + `?1006h`; never `?1003h`) |
+| `PageUp` / `PageDown`, `Ctrl+Home` / `Ctrl+End` | Scroll transcript / jump to top or bottom |
+| `Ctrl+Z` / `Ctrl+Y` | Composer undo / redo |
+| `Ctrl+W`, `Ctrl+K`, `Ctrl+U`, `Ctrl+A` | Delete word backward, kill to end/start, move to line start |
+| `@` / `/` | Trigger async workspace file / slash-command completion (`Tab` / `Enter` / `Up` / `Down`) |
+
+### Slash Commands
+
+- `/help` — Show keybindings and slash commands
+- `/commit [msg]` — Stage and commit active shadow changes
+- `/discard` — Discard active shadow changes without mutating disk
+- `/amend [enter|stage|exit]` — Enter, stage, or exit `LawStep` amendment mode
+- `/revert` — Stage and revert last committed step (CAS-checked)
+- `/compact` — Compact conversation context and install pinned workspace state
+- `/sessions [query]` — Browse, search, open, or fork saved sessions
+- `/model [name]` — Inspect or switch active local model
+- `/mode <read-only|shadow|ask|auto>` — Switch workspace execution mode
+- `/context` — Show token budget, calibration, and context breakdown
+- `/copy [all | code [N]]` — Copy selection, response, transcript, or code block N
+- `/mouse [on|off]` — Toggle mouse capture
+- `/reconnect` — Probe local server connection and models
+- `/new` — Start a fresh session
+- `/quit` — Exit `len` cleanly
+
+### Approval Workspace & Governance Modals
+
+- **Approval Workspace**: Full-canvas adaptive review (`>= 110` columns split rail + diff + probes; `< 110` columns 4-tab `1:Files`, `2:Diff`, `3:Probes`, `4:Transcript`). Sorts changed files strictly `[LAW]` -> `[PROTECTED]` -> `[WORLD]` with `-U3` diffs:
+  - `a` / `y`: Approve and commit (enforces a two-step confirmation guardrail when touching `[LAW]`, `[PROTECTED]`, `energy > 0`, or `0 -> 0` transitions)
+  - `d` / `Esc`: Defer changes in `W'` (inspect, `/commit`, or `/discard` later)
+  - `r`: Reject with feedback (sends critique back to the model as a follow-up round)
+  - `v`: View full sanitized diff in `$PAGER`
+  - `j` / `k` / `h` / `l` / `{` / `}` / `Tab`: Navigate files, scroll diff, jump hunks, switch panes/tabs
+- **Law Authorization Modal (Per-Invocation)**: Displays `law_hash`, `world_hash`, `[[invariant]]` commands, `read_allow`, danger-highlighted `rw_allow`, and `env_allow` before minting `AuthorizedLaw` (`y`/`Enter` authorize, `n`/`Esc` decline).
+- **`/amend` Pre-Probe Modal**: Displays full sanitized `lenrek.toml` + protected diff strictly before `authorize_law_amend` and probe execution.
+
+---
+
+## Verification Bar
+
+Every change must pass all 4 gates in [`LAW.md`](LAW.md) (Law IV.4) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+
+```bash
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked -p len-core --lib --target riscv64gc-unknown-none-elf
+cargo test --locked --workspace
+cargo test --locked --workspace
+lenrek status --trust-law   # -> EQUILIBRIUM (E=0) without creating .lenrek/
+cargo run --locked -p len -- doctor
+```

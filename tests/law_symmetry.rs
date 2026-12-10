@@ -1,2 +1,7031 @@
 #![forbid(unsafe_code)]
-//! Adversarial 1-to-1 integration test suite for Laws I-IV (Wave 3).
+//! Adversarial 1-to-1 integration test suite proving Laws I-IV end-to-end across
+//! `crates/len-core`, `crates/len`, the `len` binary, and external proof verification.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use len::config::XdgDirs;
+use len::provider::{
+    CompletionRequest, LlmTransport, LocalHttpProvider, ProviderConfig, ProviderTransportError,
+    SecretKey, WireByteCaps, is_ip_allowed, validate_endpoint,
+};
+use len::store::flight::{FlightConfig, FlightEvent, FlightMode, FlightRecorder};
+use len::ui::cli::{
+    EXIT_GATE, EXIT_OK, EXIT_RUNTIME, EXIT_SIGINT, EXIT_SIGPIPE, EXIT_SIGTERM, EXIT_USAGE,
+};
+use len::ui::oneshot::{StdinComposeOptions, read_and_compose_prompt};
+use len::ui::tui::sanitize::{
+    sanitize_safe_sgr, sanitize_strip_ansi, sanitize_visible, sanitize_visible_single_line,
+};
+use len::workspace::tools::{
+    glob_safe, grep_safe_with_limit, read_file_safe_with_limit, write_file_safe,
+};
+use len::workspace::{
+    GovernedWorkspace, StageGovernanceOutcome, ToolContext, UnmanagedStorageRoots,
+    UnmanagedWorkspace, Workspace, WorkspaceConfig, WorkspaceError, detect_workspace_state,
+    inspect_workspace, open_workspace,
+};
+use len_core::{
+    ALL_TOOL_NAMES, ApiFunctionCall, ApiMessage, ApiToolCall, CompletionOutcome, Composer,
+    ComposerError, CoreEffect, CoreInput, CorePolicy, DEFAULT_SYSTEM_PROMPT, DoomAction,
+    DoomTracker, Engine, EnginePhase, ExecutionMode, GovernanceKind, MAX_COMPLETION_BYTES,
+    MAX_CONFIG_FILE_BYTES, MAX_METADATA_BODY_BYTES, MAX_PASTE_BYTES, MAX_SSE_LINE_BYTES,
+    MAX_STDIN_BYTES, MAX_TOOL_ARGS_BYTES, MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_CALLS_PER_TURN,
+    NetworkPolicy, OpId, ProviderError, SseLineDecoder, StreamAccumulator, ThinkMode, ToolStatus,
+    TurnId, TurnOutcome, UsageStats, WorkspaceState, all_tool_schemas, canonicalize_tool_args,
+    parse_non_streaming_response, session_tool_schemas,
+};
+use lenrek::fs::SafeDir;
+use lenrek::kernel::{Metrics, StepKind, admit_genesis, authorize_law_amend};
+use lenrek::store::{commit_admitted, load_verified_snapshot, scan_workspace};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use rustix::process::{Pid, Signal, getuid, kill_process};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+fn is_trusted_owned_dir(path: &Path, current_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    !ft.is_symlink() && ft.is_dir() && meta.uid() == current_uid && (meta.mode() & 0o022) == 0
+}
+
+fn is_trusted_owned_file(path: &Path, current_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    !ft.is_symlink() && ft.is_file() && meta.uid() == current_uid && (meta.mode() & 0o022) == 0
+}
+
+fn resolve_external_verify_py_from(
+    root: &Path,
+    explicit: Option<&OsStr>,
+    current_uid: u32,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        return is_trusted_owned_file(&p, current_uid).then_some(p);
+    }
+
+    for anc in root.ancestors().skip(1) {
+        if !is_trusted_owned_dir(anc, current_uid) {
+            break;
+        }
+        let lenrek_dir = anc.join("lenrek");
+        let script = lenrek_dir.join("verify.py");
+        if is_trusted_owned_dir(&lenrek_dir, current_uid)
+            && is_trusted_owned_file(&script, current_uid)
+        {
+            return Some(script);
+        }
+    }
+    None
+}
+
+fn resolve_external_verify_py() -> Option<PathBuf> {
+    resolve_external_verify_py_from(
+        &repo_root(),
+        std::env::var_os("LENREK_VERIFY_PY").as_deref(),
+        getuid().as_raw(),
+    )
+}
+
+fn assert_external_verify_py_if_present(ws_path: &Path) {
+    let (_ws, _objs, _nodes, chain, verified) =
+        load_verified_snapshot(ws_path).expect("load_verified_snapshot");
+    let Some(script) = resolve_external_verify_py() else {
+        return;
+    };
+    let mut py_cmd = Command::new("python3");
+    let path_env =
+        std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let py_out = py_cmd
+        .env_clear()
+        .env("PATH", path_env)
+        .arg("-I")
+        .arg(&script)
+        .arg(ws_path)
+        .output()
+        .expect("run external verify.py");
+    assert!(
+        py_out.status.success(),
+        "verify.py ({}) failed: stdout={} stderr={}",
+        script.display(),
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let py_stdout = String::from_utf8_lossy(&py_out.stdout);
+    eprintln!("verify.py output: {}", py_stdout.trim());
+    let head_prefix = &verified.baseline().head().node_hash[..12];
+    let expected_nodes = format!("VERIFIED {} nodes", chain.len());
+    assert!(
+        py_stdout.contains(&expected_nodes) && py_stdout.contains(head_prefix),
+        "unexpected verify.py output (expected `{expected_nodes}` and `{head_prefix}`): {py_stdout:?}"
+    );
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn len_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_len")
+}
+
+struct IsolatedXdg {
+    _tmp: TempDir,
+    home: PathBuf,
+    config: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    state: PathBuf,
+}
+
+impl IsolatedXdg {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("tempdir for isolated XDG");
+        Self::from_tempdir(tmp)
+    }
+
+    fn new_cross_mount() -> Self {
+        let tmp = if Path::new("/var/tmp").is_dir() {
+            TempDir::new_in("/var/tmp").unwrap_or_else(|_| TempDir::new().expect("tempdir"))
+        } else {
+            TempDir::new().expect("tempdir")
+        };
+        Self::from_tempdir(tmp)
+    }
+
+    fn from_tempdir(tmp: TempDir) -> Self {
+        let root = fs::canonicalize(tmp.path()).expect("canonical tempdir");
+        let home = root.join("home");
+        let config = root.join("xdg_config");
+        let data = root.join("xdg_data");
+        let cache = root.join("xdg_cache");
+        let state = root.join("xdg_state");
+        for dir in [&home, &config, &data, &cache, &state] {
+            fs::create_dir_all(dir).expect("create XDG dir");
+        }
+        Self {
+            _tmp: tmp,
+            home,
+            config,
+            data,
+            cache,
+            state,
+        }
+    }
+
+    fn command(&self) -> Command {
+        self.command_for(len_bin())
+    }
+
+    fn command_for(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        let path_env =
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+        cmd.env_clear()
+            .env("PATH", path_env)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("TERM", "xterm-256color")
+            .env("LANG", "C.UTF-8");
+        cmd
+    }
+
+    fn unmanaged_roots(&self) -> UnmanagedStorageRoots {
+        UnmanagedStorageRoots {
+            xdg_cache_home: Some(self.cache.clone()),
+            xdg_data_home: Some(self.data.clone()),
+            home: Some(self.home.clone()),
+            var_tmp_root: None,
+        }
+    }
+}
+
+fn assert_zero_xdg_len_dirs(xdg: &IsolatedXdg) {
+    for (label, base) in [
+        ("XDG_CONFIG_HOME/len", &xdg.config),
+        ("XDG_DATA_HOME/len", &xdg.data),
+        ("XDG_CACHE_HOME/len", &xdg.cache),
+        ("XDG_STATE_HOME/len", &xdg.state),
+        ("HOME/.config/len", &xdg.home.join(".config")),
+        ("HOME/.local/share/len", &xdg.home.join(".local/share")),
+        ("HOME/.cache/len", &xdg.home.join(".cache")),
+        ("HOME/.local/state/len", &xdg.home.join(".local/state")),
+    ] {
+        assert!(
+            !base.join("len").exists(),
+            "unexpected directory created at {label} ({})",
+            base.join("len").display()
+        );
+    }
+}
+
+fn init_governed_repo(ws: &Path, law_toml: &str, energy: u64, passed: Vec<&str>) {
+    fs::write(ws.join("lenrek.toml"), law_toml).expect("write lenrek.toml");
+    let (ws_dir, u0, spec) = scan_workspace(ws).expect("scan_workspace");
+    let auth = authorize_law_amend(&spec, true).expect("authorize_law_amend");
+    let metrics = Metrics {
+        energy,
+        passed: passed.into_iter().map(str::to_string).collect(),
+    };
+    let genesis = admit_genesis(&u0, &auth, metrics, Some("genesis".to_string())).expect("genesis");
+    commit_admitted(ws, &ws_dir, &genesis, None).expect("commit genesis");
+}
+
+fn sandbox_ready() -> bool {
+    let xdg = IsolatedXdg::new();
+    let out = xdg
+        .command()
+        .args(["doctor", "--json"])
+        .current_dir(&xdg.home)
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return false;
+    };
+    let Some(checks) = v.get("sandbox").and_then(Value::as_array) else {
+        return false;
+    };
+    !checks.is_empty()
+        && checks
+            .iter()
+            .all(|c| c.get("status").and_then(Value::as_str) == Some("ok"))
+}
+
+struct MockHttpReply {
+    status: &'static str,
+    content_type: &'static str,
+    extra_headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+impl MockHttpReply {
+    fn json(status: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    fn sse(events: &[&str]) -> Self {
+        let mut body = Vec::new();
+        for ev in events {
+            body.extend_from_slice(ev.as_bytes());
+            if !ev.ends_with("\n\n") {
+                body.extend_from_slice(b"\n\n");
+            }
+        }
+        Self {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            extra_headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+fn not_found_reply() -> MockHttpReply {
+    MockHttpReply::json("404 Not Found", b"{}".to_vec())
+}
+
+fn probe_route_reply(method: &str, path: &str, model_id: &str) -> Option<MockHttpReply> {
+    match (method, path) {
+        ("GET", "/v1/models") => Some(MockHttpReply::json("200 OK", default_models_body(model_id))),
+        ("GET", "/health") => Some(MockHttpReply::json(
+            "200 OK",
+            br#"{"status":"ok"}"#.to_vec(),
+        )),
+        ("GET", "/props") => Some(MockHttpReply::json(
+            "200 OK",
+            br#"{"default_generation_settings":{"n_ctx":8192}}"#.to_vec(),
+        )),
+        _ => None,
+    }
+}
+
+fn chat_mock_reply(
+    method: &str,
+    path: &str,
+    turn_idx: usize,
+    model_id: &str,
+    on_chat: impl FnOnce(usize) -> MockHttpReply,
+) -> MockHttpReply {
+    if let Some(reply) = probe_route_reply(method, path, model_id) {
+        return reply;
+    }
+    if method == "POST" && path == "/v1/chat/completions" {
+        on_chat(turn_idx)
+    } else {
+        not_found_reply()
+    }
+}
+
+struct MockServerHandle {
+    base_url: String,
+    recorded_completions: Arc<Mutex<Vec<Value>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for MockServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_http_request<S>(stream: &mut S) -> Option<(String, String, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[header_end..(header_end + content_len).min(buf.len())].to_vec();
+    Some((method, path, body))
+}
+
+async fn spawn_mock_server<F>(handler: F) -> MockServerHandle
+where
+    F: Fn(&str, &str, usize) -> MockHttpReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("mock local_addr");
+    let base_url = format!("http://{addr}/v1");
+    let recorded_completions = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded_completions);
+    let completion_seq = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_clone);
+            let seq_ref = Arc::clone(&completion_seq);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                let turn_idx = if method == "POST" && path == "/v1/chat/completions" {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                        recorded.lock().expect("lock recorded").push(val);
+                    }
+                    idx
+                } else {
+                    0
+                };
+
+                let MockHttpReply {
+                    status,
+                    content_type,
+                    extra_headers,
+                    body,
+                } = handler(&method, &path, turn_idx);
+                let mut head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for h in extra_headers {
+                    head.push_str(&h);
+                    if !h.ends_with("\r\n") {
+                        head.push_str("\r\n");
+                    }
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    MockServerHandle {
+        base_url,
+        recorded_completions,
+        task,
+    }
+}
+
+async fn write_http_chunk(stream: &mut tokio::net::TcpStream, data: &[u8]) -> std::io::Result<()> {
+    let header = format!("{:x}\r\n", data.len());
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+struct ControlledSseServer {
+    base_url: String,
+    on_chunk1_sent: Arc<Notify>,
+    allow_chunk2: Arc<Notify>,
+    client_disconnected: Arc<AtomicBool>,
+    on_disconnect: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ControlledSseServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_controlled_sse_server(
+    chunk1: Vec<u8>,
+    chunk2: Option<Vec<u8>>,
+) -> ControlledSseServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind controlled SSE server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}/v1");
+    let on_chunk1_sent = Arc::new(Notify::new());
+    let allow_chunk2 = Arc::new(Notify::new());
+    let client_disconnected = Arc::new(AtomicBool::new(false));
+    let on_disconnect = Arc::new(Notify::new());
+
+    let c1_sent = Arc::clone(&on_chunk1_sent);
+    let allow2 = Arc::clone(&allow_chunk2);
+    let disc = Arc::clone(&client_disconnected);
+    let on_disc = Arc::clone(&on_disconnect);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let c1 = chunk1.clone();
+            let c2 = chunk2.clone();
+            let c1_sent = Arc::clone(&c1_sent);
+            let allow2 = Arc::clone(&allow2);
+            let disc = Arc::clone(&disc);
+            let on_disc = Arc::clone(&on_disc);
+
+            tokio::spawn(async move {
+                let Some((method, path, _body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                if let Some(reply) = probe_route_reply(&method, &path, "m") {
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.status,
+                        reply.content_type,
+                        reply.body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&reply.body).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                if !(method == "POST" && path == "/v1/chat/completions") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                    return;
+                }
+
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if write_http_chunk(&mut stream, &c1).await.is_err() {
+                    return;
+                }
+                c1_sent.notify_waiters();
+
+                let mut read_buf = [0u8; 64];
+                tokio::select! {
+                    biased;
+                    _ = allow2.notified() => {
+                        if let Some(ref second) = c2 {
+                            for _ in 0..200 {
+                                if write_http_chunk(&mut stream, second).await.is_err() {
+                                    disc.store(true, Ordering::SeqCst);
+                                    on_disc.notify_waiters();
+                                    return;
+                                }
+                                tokio::select! {
+                                    res = stream.read(&mut read_buf) => {
+                                        if matches!(res, Ok(0) | Err(_)) {
+                                            disc.store(true, Ordering::SeqCst);
+                                            on_disc.notify_waiters();
+                                            return;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                                }
+                            }
+                        }
+                    }
+                    _ = stream.read(&mut read_buf) => {
+                        disc.store(true, Ordering::SeqCst);
+                        on_disc.notify_waiters();
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                        return;
+                    }
+                }
+
+                tokio::select! {
+                    _ = stream.read(&mut read_buf) => {
+                        disc.store(true, Ordering::SeqCst);
+                        on_disc.notify_waiters();
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+            });
+        }
+    });
+
+    ControlledSseServer {
+        base_url,
+        on_chunk1_sent,
+        allow_chunk2,
+        client_disconnected,
+        on_disconnect,
+        task,
+    }
+}
+
+async fn spawn_chunked_sse_server(chunks: Vec<Vec<u8>>) -> MockServerHandle {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chunked SSE server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}/v1");
+    let recorded_completions = Arc::new(Mutex::new(Vec::new()));
+    let chunks = Arc::new(chunks);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let chunks = Arc::clone(&chunks);
+            tokio::spawn(async move {
+                let Some((method, path, _body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                if let Some(reply) = probe_route_reply(&method, &path, "m") {
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.status,
+                        reply.content_type,
+                        reply.body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&reply.body).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for chunk in chunks.iter() {
+                    if write_http_chunk(&mut stream, chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    MockServerHandle {
+        base_url,
+        recorded_completions,
+        task,
+    }
+}
+
+fn default_models_body(model_id: &str) -> Vec<u8> {
+    json!({
+        "data": [{
+            "id": model_id,
+            "context_length": 32768,
+            "loaded": true,
+            "capabilities": { "tools": true }
+        }]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn sse_tool_call_chunk(calls: &[(&str, &str, &str)]) -> String {
+    let tc_json: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, name, args))| {
+            json!({
+                "index": idx,
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            })
+        })
+        .collect();
+    format!(
+        "data: {}",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": tc_json },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140 }
+        })
+    )
+}
+
+fn sse_text_chunk(text: &str) -> String {
+    format!(
+        "data: {}",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": text },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 150, "completion_tokens": 12, "total_tokens": 162 }
+        })
+    )
+}
+
+#[derive(Debug)]
+struct SequenceDnsResolver {
+    responses: Vec<Vec<SocketAddr>>,
+    idx: AtomicUsize,
+}
+
+impl SequenceDnsResolver {
+    fn new(responses: Vec<Vec<SocketAddr>>) -> Self {
+        Self {
+            responses,
+            idx: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Resolve for SequenceDnsResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        let i = self.idx.fetch_add(1, Ordering::SeqCst);
+        let addrs = self
+            .responses
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| self.responses.last().cloned().unwrap_or_default());
+        Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+    }
+}
+
+async fn run_len_with_server_stdin(
+    xdg: &IsolatedXdg,
+    ws: &Path,
+    base_url: &str,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+    stdin_bytes: Option<Vec<u8>>,
+) -> Output {
+    let mut cmd = xdg.command();
+    cmd.arg("--workspace")
+        .arg(ws)
+        .arg("--base-url")
+        .arg(base_url)
+        .args(extra_args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    tokio::task::spawn_blocking(move || {
+        if let Some(bytes) = stdin_bytes {
+            let mut child = cmd.spawn().expect("spawn len binary with piped stdin");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&bytes).expect("write piped stdin");
+            }
+            child.wait_with_output().expect("wait len binary")
+        } else {
+            cmd.output().expect("spawn len binary")
+        }
+    })
+    .await
+    .expect("join spawn_blocking")
+}
+
+async fn run_len_with_server(
+    xdg: &IsolatedXdg,
+    ws: &Path,
+    base_url: &str,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Output {
+    run_len_with_server_stdin(xdg, ws, base_url, extra_args, extra_env, None).await
+}
+
+// ============================================================================
+// LAW I — Local Sovereignty, Zero Hidden Egress & Transparent Wire
+// ============================================================================
+
+#[tokio::test]
+async fn law_i_ssrf_http_302_redirect_and_dns_rebinding_rejected() {
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = Arc::clone(&target_hits);
+    let target_srv = spawn_mock_server(move |_, _, _| {
+        target_hits_srv.fetch_add(1, Ordering::SeqCst);
+        MockHttpReply::json("200 OK", default_models_body("should-never-reach"))
+    })
+    .await;
+    let target_url = format!("{}/models", target_srv.base_url);
+
+    let redirect_srv = spawn_mock_server(move |_, _, _| MockHttpReply {
+        status: "302 Found",
+        content_type: "text/plain",
+        extra_headers: vec![format!("Location: {target_url}")],
+        body: b"redirect".to_vec(),
+    })
+    .await;
+
+    let provider = LocalHttpProvider::new(ProviderConfig {
+        base_url: redirect_srv.base_url.clone(),
+        ..Default::default()
+    })
+    .expect("build loopback provider");
+    let cancel = CancellationToken::new();
+    let redirect_err = provider
+        .probe(&cancel)
+        .await
+        .expect_err("HTTP 302 redirect must be rejected");
+    assert!(
+        matches!(
+            redirect_err,
+            ProviderTransportError::Protocol(ProviderError::HttpStatus { status: 302, .. })
+        ),
+        "expected HTTP 302 refusal, got {redirect_err:?}"
+    );
+    let chat_redirect_err = provider
+        .chat_completion(
+            CompletionRequest::new(vec![len_core::ApiMessage::user("hi")], Vec::new()),
+            &mut |_| {},
+            &cancel,
+        )
+        .await
+        .expect_err("HTTP 302 redirect on chat_completion must be rejected");
+    assert!(
+        matches!(
+            chat_redirect_err,
+            ProviderTransportError::Protocol(ProviderError::HttpStatus { status: 302, .. })
+        ),
+        "expected HTTP 302 refusal on chat_completion, got {chat_redirect_err:?}"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+
+    // DNS rebinding under NetworkPolicy::Loopback: 1st resolve 127.0.0.1 succeeds, 2nd resolves public 93.184.216.34
+    let ok_srv = spawn_mock_server(|method, path, _| {
+        probe_route_reply(method, path, "local-model").unwrap_or_else(not_found_reply)
+    })
+    .await;
+    let port: u16 = ok_srv
+        .base_url
+        .split(':')
+        .next_back()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse().ok())
+        .expect("server port");
+
+    let public_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), port);
+    let loopback_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let rebind_loopback = Arc::new(SequenceDnsResolver::new(vec![
+        vec![loopback_ip],
+        vec![loopback_ip],
+        vec![loopback_ip],
+        vec![public_ip],
+    ]));
+    let p_loopback = LocalHttpProvider::with_dns_resolver(
+        ProviderConfig {
+            base_url: format!("http://localhost:{port}/v1"),
+            network_policy: NetworkPolicy::Loopback,
+            ..Default::default()
+        },
+        rebind_loopback,
+    )
+    .expect("build loopback DNS test provider");
+    assert!(p_loopback.probe(&cancel).await.is_ok());
+
+    let req = CompletionRequest::new(vec![len_core::ApiMessage::user("hi")], Vec::new());
+    let rebind_err = p_loopback
+        .chat_completion(req.clone(), &mut |_| {}, &cancel)
+        .await
+        .expect_err("DNS rebinding to public IP must be blocked under Loopback");
+    assert!(
+        matches!(
+            rebind_err,
+            ProviderTransportError::NetworkPolicyDenied { .. }
+        ),
+        "expected NetworkPolicyDenied on loopback rebind, got {rebind_err:?}"
+    );
+
+    // DNS rebinding under NetworkPolicy::Private: resolving public 93.184.216.34 is refused
+    let rebind_private = Arc::new(SequenceDnsResolver::new(vec![vec![public_ip]]));
+    let p_private = LocalHttpProvider::with_dns_resolver(
+        ProviderConfig {
+            base_url: format!("http://rebind.internal:{port}/v1"),
+            network_policy: NetworkPolicy::Private,
+            ..Default::default()
+        },
+        rebind_private,
+    )
+    .expect("build private DNS test provider");
+    let priv_err = p_private
+        .probe(&cancel)
+        .await
+        .expect_err("DNS returning public IP must be denied under Private policy");
+    assert!(
+        matches!(priv_err, ProviderTransportError::NetworkPolicyDenied { .. }),
+        "expected NetworkPolicyDenied on private rebind, got {priv_err:?}"
+    );
+}
+
+#[test]
+fn law_i_non_loopback_plaintext_api_key_refused_and_cli_exits_3() {
+    let secret = "len-secret-token-should-never-leak";
+    let cfg = ProviderConfig {
+        base_url: "http://192.168.1.50:8080/v1".to_string(),
+        network_policy: NetworkPolicy::Private,
+        api_key: Some(SecretKey::new(secret)),
+        allow_plaintext_auth: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_endpoint(&cfg).unwrap_err(),
+        ProviderTransportError::PlaintextAuthRefused(_)
+    ));
+    assert!(matches!(
+        LocalHttpProvider::new(cfg).unwrap_err(),
+        ProviderTransportError::PlaintextAuthRefused(_)
+    ));
+
+    let xdg = IsolatedXdg::new();
+    for args in [
+        vec![
+            "--allow-private-network",
+            "--base-url",
+            "http://192.168.1.50:8080/v1",
+            "--json",
+            "health",
+        ],
+        vec![
+            "--allow-private-network",
+            "--base-url",
+            "http://192.168.1.50:8080/v1",
+            "--no-stdin",
+            "-p",
+            "hello",
+            "--json",
+        ],
+    ] {
+        let out = xdg
+            .command()
+            .args(&args)
+            .env("LEN_API_KEY", secret)
+            .current_dir(&xdg.home)
+            .output()
+            .expect("run len CLI");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_GATE)),
+            "expected exit 3 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains(secret), "secret leaked to stdout");
+        assert!(!stderr.contains(secret), "secret leaked to stderr");
+        let v: Value = serde_json::from_str(stdout.trim()).expect("valid JSON on stdout");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["exit_code"], i32::from(EXIT_GATE));
+        assert_eq!(v["error"]["is_gate_error"], true);
+    }
+}
+
+#[test]
+fn law_i_zero_default_tls_crates_in_cargo_lock_and_manifest() {
+    let root = repo_root();
+    let len_manifest: toml::Value = toml::from_str(
+        &fs::read_to_string(root.join("crates/len/Cargo.toml"))
+            .expect("read crates/len/Cargo.toml"),
+    )
+    .expect("parse crates/len/Cargo.toml");
+
+    let default_feats = len_manifest["features"]["default"]
+        .as_array()
+        .expect("default features array");
+    assert!(
+        default_feats.is_empty(),
+        "default features must be empty, got {default_feats:?}"
+    );
+    let tls_feat = len_manifest["features"]["tls"]
+        .as_array()
+        .expect("tls feature array");
+    assert_eq!(tls_feat.len(), 1);
+    assert_eq!(tls_feat[0].as_str(), Some("reqwest/rustls"));
+    assert_eq!(
+        len_manifest["dependencies"]["reqwest"]["default-features"].as_bool(),
+        Some(false)
+    );
+
+    let lock_text = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let lock_val: toml::Value = toml::from_str(&lock_text).expect("parse Cargo.lock");
+    let pkgs = lock_val["package"].as_array().expect("Cargo.lock packages");
+    for forbidden in ["native-tls", "openssl", "openssl-sys"] {
+        assert!(
+            !pkgs
+                .iter()
+                .any(|p| p.get("name").and_then(toml::Value::as_str) == Some(forbidden)),
+            "Cargo.lock must not contain `{forbidden}`"
+        );
+    }
+
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let tree_out = Command::new(cargo_bin)
+        .args([
+            "tree",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        tree_out.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&tree_out.stdout);
+    for line in tree.lines() {
+        let pkg = line.split_whitespace().next().unwrap_or("");
+        assert!(
+            !matches!(
+                pkg,
+                "rustls" | "native-tls" | "openssl" | "openssl-sys" | "tokio-rustls"
+            ),
+            "default dependency graph must link zero TLS crates, found `{line}`"
+        );
+    }
+
+    #[cfg(not(feature = "tls"))]
+    {
+        let https_cfg = ProviderConfig {
+            base_url: "https://127.0.0.1:8443/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_endpoint(&https_cfg).unwrap_err(),
+            ProviderTransportError::TlsFeatureDisabled(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn law_i_no_proxy_uds_plaintext_auth_and_zero_branding() {
+    // 1. `.no_proxy()`: poison HTTP_PROXY / http_proxy / ALL_PROXY in an isolated child process
+    // and verify `len health --json` still connects directly to loopback mock server.
+    let srv = spawn_mock_server(|method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json("200 OK", default_models_body("local-m")),
+        ("GET", "/health") => MockHttpReply::json("200 OK", br#"{"status":"ok"}"#.to_vec()),
+        _ => not_found_reply(),
+    })
+    .await;
+    let tmp_ws = TempDir::new().expect("tmp ws");
+    let xdg = IsolatedXdg::new();
+    let health_out = run_len_with_server(
+        &xdg,
+        tmp_ws.path(),
+        &srv.base_url,
+        &["health", "--json"],
+        &[
+            ("HTTP_PROXY", "http://127.0.0.1:1"),
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("http_proxy", "http://127.0.0.1:1"),
+            ("all_proxy", "http://127.0.0.1:1"),
+            ("ALL_PROXY", "http://127.0.0.1:1"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        health_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+    let health_json: Value = serde_json::from_slice(&health_out.stdout).expect("health json");
+    assert_eq!(health_json["online"], true);
+
+    // 2. Real Unix Domain Socket (unix:// and http+unix://) probe + completion under Loopback.
+    let uds_tmp = TempDir::new().expect("uds tmp");
+    let sock_path = uds_tmp.path().join("llm.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind UDS");
+    let uds_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Some((method, path, _body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                let (status, ct, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/v1/models") => {
+                        ("200 OK", "application/json", default_models_body("uds-m"))
+                    }
+                    ("GET", "/health") => {
+                        ("200 OK", "application/json", br#"{"status":"ok"}"#.to_vec())
+                    }
+                    ("POST", "/v1/chat/completions") => (
+                        "200 OK",
+                        "text/event-stream",
+                        MockHttpReply::sse(&[&sse_text_chunk("uds-ok"), "data: [DONE]"]).body,
+                    ),
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let unix_provider = LocalHttpProvider::new(ProviderConfig {
+        base_url: format!("unix://{}", sock_path.display()),
+        network_policy: NetworkPolicy::Loopback,
+        ..Default::default()
+    })
+    .expect("build unix:// provider");
+    let unix_probe = unix_provider.probe(&cancel).await.expect("unix:// probe");
+    assert_eq!(unix_probe.models[0].id, "uds-m");
+
+    let encoded_sock = sock_path.to_string_lossy().replace('/', "%2F");
+    let http_unix_provider = LocalHttpProvider::new(ProviderConfig {
+        base_url: format!("http+unix://{encoded_sock}/v1"),
+        network_policy: NetworkPolicy::Loopback,
+        model: Some("uds-m".to_string()),
+        ..Default::default()
+    })
+    .expect("build http+unix:// provider");
+    let mut streamed = String::new();
+    let uds_outcome = http_unix_provider
+        .chat_completion(
+            CompletionRequest::new(vec![ApiMessage::user("hi uds")], Vec::new()),
+            &mut |delta| {
+                if let len_core::StreamDelta::Content(s) = delta {
+                    streamed.push_str(&s);
+                }
+            },
+            &cancel,
+        )
+        .await
+        .expect("http+unix:// chat completion");
+    assert_eq!(uds_outcome.content, "uds-ok");
+    assert_eq!(streamed, "uds-ok");
+    uds_task.abort();
+
+    // 3. Plaintext bearer auth gating: refused on non-loopback HTTP unless allow_plaintext_auth=true.
+    let priv_refused = LocalHttpProvider::new(ProviderConfig {
+        base_url: "http://10.0.0.2:8080/v1".to_string(),
+        network_policy: NetworkPolicy::Private,
+        api_key: Some(SecretKey::new("test-key")),
+        allow_plaintext_auth: false,
+        ..Default::default()
+    });
+    assert!(matches!(
+        priv_refused,
+        Err(ProviderTransportError::PlaintextAuthRefused(_))
+    ));
+    let priv_allowed = LocalHttpProvider::new(ProviderConfig {
+        base_url: "http://10.0.0.2:8080/v1".to_string(),
+        network_policy: NetworkPolicy::Private,
+        api_key: Some(SecretKey::new("test-key")),
+        allow_plaintext_auth: true,
+        ..Default::default()
+    });
+    assert!(priv_allowed.is_ok());
+
+    // 4. Zero vendor/model/host-path strings anywhere in crates/, LAW.md, README.md, tests/.
+    let forbidden_tokens = [
+        String::from_utf8(vec![98, 97, 115, 97, 108, 116]).unwrap(),
+        String::from_utf8(vec![
+            113, 119, 101, 110, 52, 45, 117, 110, 99, 101, 110, 115, 111, 114, 101, 100,
+        ])
+        .unwrap(),
+        String::from_utf8(vec![
+            47, 118, 97, 114, 47, 108, 105, 98, 47, 98, 97, 115, 97, 108, 116,
+        ])
+        .unwrap(),
+    ];
+    let root = repo_root();
+    let mut scan_files = vec![root.join("LAW.md"), root.join("README.md")];
+    for dir in [root.join("crates"), root.join("tests")] {
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            for ent in fs::read_dir(&d).expect("read_dir") {
+                let p = ent.expect("dir entry").path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    scan_files.push(p);
+                }
+            }
+        }
+    }
+    for file in scan_files {
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let lower = content.to_ascii_lowercase();
+        for tok in &forbidden_tokens {
+            assert!(
+                !lower.contains(tok),
+                "forbidden token found in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn pad_json_to_exact_bytes(prefix: &[u8], exact_len: usize) -> Vec<u8> {
+    assert!(
+        prefix.len() <= exact_len,
+        "prefix ({}) exceeds target length ({exact_len})",
+        prefix.len()
+    );
+    let mut out = Vec::with_capacity(exact_len);
+    out.extend_from_slice(prefix);
+    out.resize(exact_len, b' ');
+    out
+}
+
+#[tokio::test]
+async fn law_i_hard_caps_oom_guards_sse_metadata_and_stdin() {
+    let cancel = CancellationToken::new();
+
+    // 1. Metadata exact 64 KiB (MAX_METADATA_BODY_BYTES = 65_536) accepted vs 65_537 rejected across /v1/models, /health, /props
+    assert_eq!(MAX_METADATA_BODY_BYTES, 65_536);
+
+    let models_ok = pad_json_to_exact_bytes(&default_models_body("m"), MAX_METADATA_BODY_BYTES);
+    let models_over =
+        pad_json_to_exact_bytes(&default_models_body("m"), MAX_METADATA_BODY_BYTES + 1);
+    let health_ok = pad_json_to_exact_bytes(br#"{"status":"ok"}"#, MAX_METADATA_BODY_BYTES);
+    let health_over = pad_json_to_exact_bytes(br#"{"status":"ok"}"#, MAX_METADATA_BODY_BYTES + 1);
+    let props_ok = pad_json_to_exact_bytes(
+        br#"{"default_generation_settings":{"n_ctx":8192}}"#,
+        MAX_METADATA_BODY_BYTES,
+    );
+    let props_over = pad_json_to_exact_bytes(
+        br#"{"default_generation_settings":{"n_ctx":8192}}"#,
+        MAX_METADATA_BODY_BYTES + 1,
+    );
+
+    // 1a. /v1/models, /health, /props all at exact 65,536 bytes -> accepted cleanly
+    let exact_srv = spawn_mock_server(move |method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json("200 OK", models_ok.clone()),
+        ("GET", "/health") => MockHttpReply::json("200 OK", health_ok.clone()),
+        ("GET", "/props") => MockHttpReply::json("200 OK", props_ok.clone()),
+        _ => not_found_reply(),
+    })
+    .await;
+    let exact_provider = LocalHttpProvider::new(ProviderConfig {
+        base_url: exact_srv.base_url.clone(),
+        ..Default::default()
+    })
+    .expect("exact metadata provider");
+    let exact_report = exact_provider
+        .probe(&cancel)
+        .await
+        .expect("exact 64 KiB metadata bodies across /v1/models, /health, /props must succeed");
+    assert_eq!(exact_report.selected_model.as_deref(), Some("m"));
+    assert!(exact_report.health.available);
+    assert!(exact_report.health.error.is_none());
+    assert_eq!(
+        exact_report.props.as_ref().and_then(|p| p.context_length),
+        Some(8192)
+    );
+
+    // 1b. /v1/models at 65,537 bytes -> ProviderTransportError::MetadataTooLarge
+    let over_models_srv = spawn_mock_server(move |method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json("200 OK", models_over.clone()),
+        _ => not_found_reply(),
+    })
+    .await;
+    let over_models_err = LocalHttpProvider::new(ProviderConfig {
+        base_url: over_models_srv.base_url.clone(),
+        ..Default::default()
+    })
+    .expect("over-models provider")
+    .probe(&cancel)
+    .await
+    .expect_err("65,537-byte /v1/models must fail");
+    assert!(
+        matches!(
+            over_models_err,
+            ProviderTransportError::MetadataTooLarge {
+                limit: MAX_METADATA_BODY_BYTES,
+                ..
+            }
+        ),
+        "expected MetadataTooLarge on /v1/models, got {over_models_err:?}"
+    );
+
+    // 1c. /health at 65,537 bytes -> non-blocking HealthInfo records MetadataTooLarge refusal
+    let over_health_srv = spawn_mock_server(move |method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json("200 OK", default_models_body("m")),
+        ("GET", "/health") => MockHttpReply::json("200 OK", health_over.clone()),
+        ("GET", "/props") => MockHttpReply::json(
+            "200 OK",
+            br#"{"default_generation_settings":{"n_ctx":8192}}"#.to_vec(),
+        ),
+        _ => not_found_reply(),
+    })
+    .await;
+    let over_health_report = LocalHttpProvider::new(ProviderConfig {
+        base_url: over_health_srv.base_url.clone(),
+        ..Default::default()
+    })
+    .expect("over-health provider")
+    .probe(&cancel)
+    .await
+    .expect("probe continues with nonblocking /health error recorded");
+    assert!(!over_health_report.health.available);
+    assert!(
+        over_health_report
+            .health
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeded maximum cap") && e.contains("65536")),
+        "expected MetadataTooLarge recorded on /health, got {:?}",
+        over_health_report.health
+    );
+
+    // 1d. /props at 65,537 bytes -> ProviderTransportError::MetadataTooLarge
+    let over_props_srv = spawn_mock_server(move |method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json("200 OK", default_models_body("m")),
+        ("GET", "/health") => MockHttpReply::json("200 OK", br#"{"status":"ok"}"#.to_vec()),
+        ("GET", "/props") => MockHttpReply::json("200 OK", props_over.clone()),
+        _ => not_found_reply(),
+    })
+    .await;
+    let over_props_err = LocalHttpProvider::new(ProviderConfig {
+        base_url: over_props_srv.base_url.clone(),
+        ..Default::default()
+    })
+    .expect("over-props provider")
+    .probe(&cancel)
+    .await
+    .expect_err("65,537-byte /props must fail");
+    assert!(
+        matches!(
+            over_props_err,
+            ProviderTransportError::MetadataTooLarge {
+                limit: MAX_METADATA_BODY_BYTES,
+                ..
+            }
+        ),
+        "expected MetadataTooLarge on /props, got {over_props_err:?}"
+    );
+
+    // 2. SSE line > 4 MiB -> ProviderError::LineTooLong { limit: MAX_SSE_LINE_BYTES }
+    let mut decoder = SseLineDecoder::new();
+    let huge_line = vec![b'x'; MAX_SSE_LINE_BYTES + 64];
+    assert!(matches!(
+        decoder.push_bytes(&huge_line).unwrap_err(),
+        ProviderError::LineTooLong {
+            limit: MAX_SSE_LINE_BYTES
+        }
+    ));
+
+    let sse_srv = spawn_mock_server(|method, path, _| {
+        if let Some(reply) = probe_route_reply(method, path, "m") {
+            return reply;
+        }
+        let mut big_sse = b"data: ".to_vec();
+        big_sse.extend(std::iter::repeat_n(b'a', MAX_SSE_LINE_BYTES + 128));
+        big_sse.extend_from_slice(b"\n\ndata: [DONE]\n\n");
+        MockHttpReply {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            extra_headers: Vec::new(),
+            body: big_sse,
+        }
+    })
+    .await;
+    let provider_sse = LocalHttpProvider::new(ProviderConfig {
+        base_url: sse_srv.base_url.clone(),
+        model: Some("m".to_string()),
+        ..Default::default()
+    })
+    .expect("sse provider");
+    let sse_err = provider_sse
+        .chat_completion(
+            CompletionRequest::new(vec![ApiMessage::user("hi")], Vec::new()),
+            &mut |_| {},
+            &cancel,
+        )
+        .await
+        .expect_err("oversized SSE line must fail");
+    assert!(
+        matches!(
+            sse_err,
+            ProviderTransportError::Protocol(ProviderError::LineTooLong {
+                limit: MAX_SSE_LINE_BYTES
+            })
+        ),
+        "expected LineTooLong, got {sse_err:?}"
+    );
+
+    // 3. Piped stdin > 4 MiB -> CLI EXIT_USAGE (2), NUL-byte rejection (EXIT_USAGE), UTF-8 guard, & --truncate-stdin
+    let bad_utf8: &[u8] = &[0xff, 0xfe, b'a'];
+    let utf8_err = read_and_compose_prompt(
+        Some("check"),
+        bad_utf8,
+        &StdinComposeOptions {
+            no_stdin: false,
+            truncate_stdin: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(utf8_err.exit_code, EXIT_USAGE);
+    assert_eq!(utf8_err.code, "stdin_invalid_utf8");
+
+    let nul_err = read_and_compose_prompt(
+        Some("check"),
+        b"hello\0world".as_slice(),
+        &StdinComposeOptions {
+            no_stdin: false,
+            truncate_stdin: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(nul_err.exit_code, EXIT_USAGE);
+    assert_eq!(nul_err.code, "stdin_nul_byte");
+
+    let run_cli_piped = |xdg: &IsolatedXdg, args: &[&str], bytes: Vec<u8>| {
+        let mut child = xdg
+            .command()
+            .args(args)
+            .current_dir(&xdg.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn len with piped stdin");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(&bytes).expect("write piped stdin");
+        }
+        child.wait_with_output().expect("wait piped stdin")
+    };
+
+    let xdg = IsolatedXdg::new();
+    let nul_out = run_cli_piped(
+        &xdg,
+        &["-p", "summarize", "--json"],
+        b"hello\0world".to_vec(),
+    );
+    assert_eq!(nul_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let nul_v: Value = serde_json::from_slice(&nul_out.stdout).expect("NUL stdin JSON");
+    assert_eq!(nul_v["schema_version"], 1);
+    assert_eq!(nul_v["ok"], false);
+    assert_eq!(nul_v["exit_code"], i32::from(EXIT_USAGE));
+    assert_eq!(nul_v["error"]["code"], "stdin_nul_byte");
+
+    let out = run_cli_piped(
+        &xdg,
+        &["-p", "summarize", "--json"],
+        vec![b'z'; MAX_STDIN_BYTES + 1024],
+    );
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let v: Value =
+        serde_json::from_slice(&out.stdout).expect("oversized stdin must emit valid JSON");
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["exit_code"], i32::from(EXIT_USAGE));
+    assert_eq!(v["error"]["code"], "stdin_too_large");
+
+    // --truncate-stdin UTF-8-safe truncation when a 4-byte character straddles MAX_STDIN_BYTES
+    let mut straddling_stdin = vec![b'a'; MAX_STDIN_BYTES - 1];
+    straddling_stdin.extend_from_slice("🦀extra\n".as_bytes());
+    let composed = read_and_compose_prompt(
+        Some("summarize"),
+        straddling_stdin.as_slice(),
+        &StdinComposeOptions {
+            no_stdin: false,
+            truncate_stdin: true,
+        },
+    )
+    .expect("--truncate-stdin must truncate cleanly on UTF-8 boundary");
+    assert!(composed.stdin_truncated);
+    assert_eq!(composed.stdin_bytes, MAX_STDIN_BYTES - 1);
+    assert!(!composed.prompt.contains('🦀'));
+    assert!(!composed.prompt.contains('\u{FFFD}'));
+
+    let trunc_srv = spawn_mock_server(|method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json(
+            "200 OK",
+            json!({
+                "data": [{
+                    "id": "m",
+                    "context_length": 4_000_000,
+                    "loaded": true,
+                    "capabilities": { "tools": true }
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        ("GET", "/health") => MockHttpReply::json("200 OK", br#"{"status":"ok"}"#.to_vec()),
+        ("GET", "/props") => MockHttpReply::json(
+            "200 OK",
+            br#"{"default_generation_settings":{"n_ctx":4000000}}"#.to_vec(),
+        ),
+        ("POST", "/v1/chat/completions") => {
+            MockHttpReply::sse(&[&sse_text_chunk("truncated ok"), "data: [DONE]"])
+        }
+        _ => not_found_reply(),
+    })
+    .await;
+    let trunc_out = run_len_with_server_stdin(
+        &xdg,
+        &xdg.home,
+        &trunc_srv.base_url,
+        &[
+            "--mode",
+            "read-only",
+            "--truncate-stdin",
+            "-p",
+            "summarize",
+            "--json",
+        ],
+        &[],
+        Some(straddling_stdin),
+    )
+    .await;
+    assert_eq!(
+        trunc_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&trunc_out.stdout),
+        String::from_utf8_lossy(&trunc_out.stderr)
+    );
+    let trunc_v: Value = serde_json::from_slice(&trunc_out.stdout).expect("truncate JSON");
+    assert_eq!(trunc_v["ok"], true);
+    assert_eq!(trunc_v["stdin_truncated"], true);
+    let reqs = trunc_srv.recorded_completions.lock().unwrap();
+    let user_msg = reqs[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .expect("user message sent to server");
+    assert!(user_msg.contains("<piped_stdin boundary="));
+    assert!(!user_msg.contains('🦀'));
+}
+
+#[tokio::test]
+async fn law_i_premature_sse_eof_without_done_returns_error() {
+    let eof_srv = spawn_mock_server(|method, path, turn_idx| {
+        if let Some(reply) = probe_route_reply(method, path, "m") {
+            return reply;
+        }
+        let body = if turn_idx == 0 {
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
+        } else {
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done-ish\"},\"finish_reason\":\"stop\"}]}\n\n"
+        };
+        MockHttpReply {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            extra_headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    })
+    .await;
+
+    let provider = LocalHttpProvider::new(ProviderConfig {
+        base_url: eof_srv.base_url.clone(),
+        model: Some("m".to_string()),
+        ..Default::default()
+    })
+    .expect("provider");
+    let cancel = CancellationToken::new();
+
+    for attempt in 0..2 {
+        let err = provider
+            .chat_completion(
+                CompletionRequest::new(vec![len_core::ApiMessage::user("hi")], Vec::new()),
+                &mut |_| {},
+                &cancel,
+            )
+            .await
+            .expect_err("SSE EOF without [DONE] must never succeed");
+        assert!(
+            matches!(
+                err,
+                ProviderTransportError::Protocol(ProviderError::PrematureEof)
+            ),
+            "attempt {attempt}: expected PrematureEof, got {err:?}"
+        );
+    }
+
+    let mut acc = StreamAccumulator::new(1, ThinkMode::Tagged);
+    acc.feed_sse_line(
+        r#"data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+        &mut |_| {},
+    )
+    .expect("feed valid chunk");
+    assert!(matches!(
+        acc.into_outcome(10).unwrap_err(),
+        ProviderError::PrematureEof
+    ));
+}
+
+#[test]
+fn law_i_missing_or_zero_usage_never_poisons_token_calibration() {
+    fn run_text_turn(
+        engine: &mut Engine,
+        ts: &mut u64,
+        prompt: &str,
+        reply: &str,
+        usage: Option<UsageStats>,
+    ) {
+        *ts += 1;
+        let eff = engine.step(
+            *ts,
+            CoreInput::SubmitUserPrompt {
+                prompt: prompt.to_string(),
+            },
+        );
+        let op_id = match eff.as_slice() {
+            [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+            other => panic!("expected StartCompletion, got {other:?}"),
+        };
+        *ts += 1;
+        engine.step(
+            *ts,
+            CoreInput::CompletionFinished {
+                op_id,
+                outcome: CompletionOutcome {
+                    content: reply.to_string(),
+                    reasoning_content: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".to_string(),
+                    usage,
+                    timings: None,
+                    wall_ms: 10,
+                },
+            },
+        );
+    }
+
+    let mut engine = Engine::new(CorePolicy {
+        tools_enabled: false,
+        ..Default::default()
+    });
+    let mut ts = 0u64;
+
+    run_text_turn(
+        &mut engine,
+        &mut ts,
+        "turn 1",
+        "reply 1",
+        Some(UsageStats {
+            prompt_tokens: 1024,
+            cached_tokens: 128,
+            completion_tokens: 16,
+            total_tokens: 1040,
+        }),
+    );
+    assert!(engine.calibration().valid);
+    assert_eq!(engine.calibration().calibrated_prompt_tokens, 1024);
+    assert_eq!(engine.calibration().last_prompt_tokens, 1024);
+
+    // Missing usage
+    run_text_turn(&mut engine, &mut ts, "turn 2", "reply 2", None);
+    assert!(engine.calibration().valid);
+    assert_eq!(engine.calibration().calibrated_prompt_tokens, 1024);
+    assert_eq!(engine.calibration().last_prompt_tokens, 1024);
+
+    // prompt_tokens == 0
+    run_text_turn(
+        &mut engine,
+        &mut ts,
+        "turn 3",
+        "reply 3",
+        Some(UsageStats {
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 5,
+            total_tokens: 5,
+        }),
+    );
+    assert!(engine.calibration().valid);
+    assert_eq!(engine.calibration().calibrated_prompt_tokens, 1024);
+    assert_eq!(engine.calibration().last_prompt_tokens, 1024);
+}
+
+#[test]
+fn law_i_finish_reason_length_never_executes_tool_calls() {
+    let mut engine = Engine::new(CorePolicy {
+        execution_mode: ExecutionMode::Auto,
+        ..Default::default()
+    });
+    let eff1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "edit file".to_string(),
+        },
+    );
+    let op1 = match eff1.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+
+    let outcome = CompletionOutcome {
+        content: "partial".to_string(),
+        reasoning_content: String::new(),
+        tool_calls: vec![ApiToolCall {
+            id: "call_truncated_1".to_string(),
+            kind: "function".to_string(),
+            function: ApiFunctionCall {
+                name: "write_file".to_string(),
+                arguments: r#"{"path":"pwn.txt","content":"truncated"}"#.to_string(),
+            },
+        }],
+        finish_reason: "length".to_string(),
+        usage: None,
+        timings: None,
+        wall_ms: 5,
+    };
+    assert!(outcome.executable_tool_calls().is_empty());
+
+    let eff2 = engine.step(
+        2,
+        CoreInput::CompletionFinished {
+            op_id: op1,
+            outcome,
+        },
+    );
+    assert!(
+        !eff2
+            .iter()
+            .any(|e| matches!(e, CoreEffect::ExecuteTool { .. })),
+        "tool calls under finish_reason == length must NEVER execute: {eff2:?}"
+    );
+    assert!(eff2.iter().any(|e| matches!(
+        e,
+        CoreEffect::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            ..
+        }
+    )));
+    assert_eq!(*engine.phase(), EnginePhase::Idle);
+}
+
+fn assert_json_keys_btreemap_sorted(val: &Value, ctx: &str) {
+    match val {
+        Value::Object(map) => {
+            let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            for win in keys.windows(2) {
+                assert!(
+                    win[0] < win[1],
+                    "{ctx}: JSON object keys not strictly BTreeMap-sorted: {:?} >= {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+            for (k, v) in map {
+                assert_json_keys_btreemap_sorted(v, &format!("{ctx}.{k}"));
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                assert_json_keys_btreemap_sorted(item, &format!("{ctx}[{idx}]"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn law_i_immutable_prefix_btreemap_tools_and_malformed_tool_json() {
+    // 1. ALL_TOOL_NAMES and active tool schemas are strictly BTreeMap-sorted
+    for win in ALL_TOOL_NAMES.windows(2) {
+        assert!(win[0] < win[1], "ALL_TOOL_NAMES must stay sorted");
+    }
+    let all_schemas = all_tool_schemas();
+    assert_eq!(all_schemas.len(), ALL_TOOL_NAMES.len());
+    for (idx, schema) in all_schemas.iter().enumerate() {
+        assert_eq!(
+            schema["function"]["name"].as_str(),
+            Some(ALL_TOOL_NAMES[idx])
+        );
+        assert_json_keys_btreemap_sorted(schema, &format!("all_tool_schemas[{idx}]"));
+    }
+
+    let policy_schemas = session_tool_schemas(&CorePolicy::default());
+    for (idx, schema) in policy_schemas.iter().enumerate() {
+        assert_json_keys_btreemap_sorted(schema, &format!("session_tool_schemas[{idx}]"));
+    }
+
+    // 2. End-to-end CLI test across multiple rounds including max_rounds with explicit system.md
+    let xdg = IsolatedXdg::new();
+    let cfg_dir = xdg.config.join("len");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let custom_system = "Explicit system prompt for Law I.2 immutable prefix verification.";
+    fs::write(cfg_dir.join("system.md"), format!("{custom_system}\n")).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "schema_version = 1\n[tools]\nmax_rounds = 3\n",
+    )
+    .unwrap();
+
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+    fs::write(ws_root.join("a.txt"), "alpha\n").unwrap();
+
+    let malformed_args = format!("{{\"path\":\"{}", "x".repeat(300));
+    let malformed_for_srv = malformed_args.clone();
+    let srv = spawn_mock_server(move |method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| match t {
+            0 => MockHttpReply::sse(&[
+                &sse_tool_call_chunk(&[("call_r1", "read_file", r#"{"path":"a.txt"}"#)]),
+                "data: [DONE]",
+            ]),
+            1 => MockHttpReply::sse(&[
+                &sse_tool_call_chunk(&[("call_bad_json", "read_file", &malformed_for_srv)]),
+                "data: [DONE]",
+            ]),
+            _ => MockHttpReply::sse(&[
+                &sse_tool_call_chunk(&[("call_r3", "read_file", r#"{"path":"a.txt"}"#)]),
+                "data: [DONE]",
+            ]),
+        })
+    })
+    .await;
+
+    let out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &srv.base_url,
+        &[
+            "--mode",
+            "read-only",
+            "--no-stdin",
+            "-p",
+            "inspect a.txt",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_GATE)));
+    let cli_v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_v["schema_version"], 1);
+    assert_eq!(cli_v["ok"], false);
+    assert_eq!(cli_v["error"]["code"], "max_rounds_exceeded");
+
+    let recorded = srv.recorded_completions.lock().unwrap();
+    assert_eq!(recorded.len(), 3, "must run all 3 rounds up to max_rounds");
+    let expected_sys = recorded[0]["messages"][0].clone();
+    assert_eq!(expected_sys["role"], "system");
+    assert_eq!(expected_sys["content"], custom_system);
+    let expected_tools_bytes = serde_json::to_string(&recorded[0]["tools"]).unwrap();
+    assert!(
+        !recorded[0]["tools"].as_array().unwrap().is_empty(),
+        "tools must be sent on round 1"
+    );
+
+    for (round_idx, req) in recorded.iter().enumerate() {
+        assert_eq!(
+            serde_json::to_string(&req["messages"][0]).unwrap(),
+            serde_json::to_string(&expected_sys).unwrap(),
+            "system_prompt mutated in round {round_idx}"
+        );
+        assert_eq!(
+            serde_json::to_string(&req["tools"]).unwrap(),
+            expected_tools_bytes,
+            "tools prefix mutated or dropped in round {round_idx} (including max_rounds)"
+        );
+        assert_json_keys_btreemap_sorted(&req["tools"], &format!("recorded[{round_idx}].tools"));
+    }
+
+    // Round 3 wire messages contain canonicalized {"_invalid_json": "<truncated>"} paired 1-to-1 with invalid_arguments
+    let r3_msgs = recorded[2]["messages"].as_array().unwrap();
+    let bad_call_args = r3_msgs
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+        .find(|tc| tc["id"] == "call_bad_json")
+        .and_then(|tc| tc["function"]["arguments"].as_str())
+        .expect("call_bad_json in round 3 wire history");
+    let canonical_val: Value =
+        serde_json::from_str(bad_call_args).expect("canonicalized malformed JSON must parse");
+    let canonical_obj = canonical_val.as_object().unwrap();
+    assert_eq!(canonical_obj.len(), 1);
+    let invalid_str = canonical_obj
+        .get("_invalid_json")
+        .and_then(Value::as_str)
+        .expect("_invalid_json string");
+    assert!(invalid_str.starts_with("{\"path\":\"xxx"));
+    assert!(invalid_str.ends_with('…'));
+    assert_eq!(invalid_str.chars().count(), 257);
+
+    let paired_err = r3_msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_bad_json")
+        .and_then(|m| m["content"].as_str())
+        .expect("paired tool result for call_bad_json");
+    assert!(paired_err.contains("invalid_arguments"));
+
+    // 3. Direct canonicalize_tool_args and multi-turn Engine immutable prefix check
+    let canon_direct = canonicalize_tool_args(&malformed_args);
+    assert!(!canon_direct.valid_object);
+    assert_eq!(canon_direct.canonical_json, bad_call_args);
+
+    let mut engine = Engine::new(CorePolicy {
+        system_prompt: custom_system.to_string(),
+        max_rounds: 2,
+        ..Default::default()
+    });
+    let tools_snapshot = serde_json::to_string(engine.active_tool_schemas()).unwrap();
+    let e1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "turn 1".to_string(),
+        },
+    );
+    let (op1, t1_tools) = match e1.as_slice() {
+        [
+            CoreEffect::StartCompletion {
+                op_id,
+                messages,
+                tools,
+                ..
+            },
+        ] => {
+            assert_eq!(messages[0].content.as_deref(), Some(custom_system));
+            (*op_id, serde_json::to_string(tools).unwrap())
+        }
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+    assert_eq!(t1_tools, tools_snapshot);
+    engine.step(
+        2,
+        CoreInput::CompletionFinished {
+            op_id: op1,
+            outcome: CompletionOutcome {
+                content: "done".to_string(),
+                reasoning_content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let e2 = engine.step(
+        3,
+        CoreInput::SubmitUserPrompt {
+            prompt: "turn 2".to_string(),
+        },
+    );
+    if let [
+        CoreEffect::StartCompletion {
+            messages, tools, ..
+        },
+    ] = e2.as_slice()
+    {
+        assert_eq!(messages[0].content.as_deref(), Some(custom_system));
+        assert_eq!(serde_json::to_string(tools).unwrap(), tools_snapshot);
+    } else {
+        panic!("expected StartCompletion on turn 2, got {e2:?}");
+    }
+}
+
+#[tokio::test]
+async fn law_i_zero_write_defaults_config_validation_cursorrules_and_dns_policies() {
+    // 1. Zero-write built-in defaults via `len config --json`
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+
+    let cfg_out = xdg
+        .command()
+        .arg("--workspace")
+        .arg(&ws_root)
+        .args(["config", "--json"])
+        .output()
+        .expect("run len config --json");
+    assert_eq!(cfg_out.status.code(), Some(i32::from(EXIT_OK)));
+    let cfg_v: Value = serde_json::from_slice(&cfg_out.stdout).expect("config JSON");
+    assert_eq!(cfg_v["schema_version"], 1);
+    assert_eq!(cfg_v["ok"], true);
+    assert_eq!(cfg_v["exit_code"], 0);
+    assert_eq!(cfg_v["command"], "config");
+    assert_eq!(cfg_v["config_source"], "built-in");
+    assert_eq!(cfg_v["system_prompt_source"], "built-in");
+    assert_eq!(cfg_v["config"]["base_url"], "http://127.0.0.1:8080/v1");
+    assert!(cfg_v["config"]["model"].is_null());
+    assert_eq!(cfg_v["config"]["network_policy"], "loopback");
+    assert_eq!(cfg_v["system_prompt"], DEFAULT_SYSTEM_PROMPT);
+    assert_zero_xdg_len_dirs(&xdg);
+    assert!(!ws_root.join(".len").exists());
+    assert!(!ws_root.join(".lenrek").exists());
+
+    // 2. deny_unknown_fields and bad schema_version exit 2
+    let unknown_cfg = xdg.home.join("unknown_field.toml");
+    fs::write(
+        &unknown_cfg,
+        "schema_version = 1\nundocumented_extra_key = true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&unknown_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bad_schema_cfg = xdg.home.join("bad_schema.toml");
+    fs::write(&bad_schema_cfg, "schema_version = 99\n").unwrap();
+    fs::set_permissions(&bad_schema_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for (cfg_path, subcmd) in [
+        (&unknown_cfg, "config"),
+        (&unknown_cfg, "status"),
+        (&bad_schema_cfg, "config"),
+        (&bad_schema_cfg, "status"),
+    ] {
+        let out = xdg
+            .command()
+            .arg("--workspace")
+            .arg(&ws_root)
+            .arg("--config")
+            .arg(cfg_path)
+            .args([subcmd, "--json"])
+            .output()
+            .expect("run invalid config");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_USAGE)),
+            "expected exit 2 for {} {subcmd}, stderr={}",
+            cfg_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err_v: Value = serde_json::from_slice(&out.stdout).expect("JSON error stdout");
+        assert_eq!(err_v["schema_version"], 1);
+        assert_eq!(err_v["ok"], false);
+        assert_eq!(err_v["exit_code"], i32::from(EXIT_USAGE));
+        assert_eq!(err_v["error"]["code"], "config_error");
+    }
+
+    // 3. ambiguous_model exits 2 when multiple models are returned without --model,
+    //    and .cursorrules is NEVER injected into wire messages when --model is specified
+    let cursorrules_secret = "CURSORRULES_SECRET_MUST_NEVER_INJECT";
+    fs::write(
+        ws_root.join(".cursorrules"),
+        format!("{cursorrules_secret}\n"),
+    )
+    .unwrap();
+
+    let multi_srv = spawn_mock_server(|method, path, _| match (method, path) {
+        ("GET", "/v1/models") => MockHttpReply::json(
+            "200 OK",
+            json!({
+                "data": [
+                    {
+                        "id": "model-alpha",
+                        "context_length": 32768,
+                        "loaded": true,
+                        "capabilities": { "tools": true }
+                    },
+                    {
+                        "id": "model-beta",
+                        "context_length": 32768,
+                        "loaded": true,
+                        "capabilities": { "tools": true }
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        ("GET", "/health") => MockHttpReply::json("200 OK", br#"{"status":"ok"}"#.to_vec()),
+        ("GET", "/props") => MockHttpReply::json(
+            "200 OK",
+            br#"{"default_generation_settings":{"n_ctx":8192}}"#.to_vec(),
+        ),
+        ("POST", "/v1/chat/completions") => {
+            MockHttpReply::sse(&[&sse_text_chunk("explicit model ok"), "data: [DONE]"])
+        }
+        _ => not_found_reply(),
+    })
+    .await;
+
+    let amb_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &multi_srv.base_url,
+        &["--mode", "read-only", "--no-stdin", "-p", "hi", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(amb_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let amb_v: Value = serde_json::from_slice(&amb_out.stdout).expect("ambiguous_model JSON");
+    assert_eq!(amb_v["schema_version"], 1);
+    assert_eq!(amb_v["ok"], false);
+    assert_eq!(amb_v["exit_code"], i32::from(EXIT_USAGE));
+    assert_eq!(amb_v["error"]["code"], "ambiguous_model");
+    assert!(multi_srv.recorded_completions.lock().unwrap().is_empty());
+
+    let explicit_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &multi_srv.base_url,
+        &[
+            "--model",
+            "model-beta",
+            "--mode",
+            "read-only",
+            "--ephemeral",
+            "--no-stdin",
+            "-p",
+            "say ok",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(explicit_out.status.code(), Some(i32::from(EXIT_OK)));
+    let exp_v: Value = serde_json::from_slice(&explicit_out.stdout).expect("explicit model JSON");
+    assert_eq!(exp_v["ok"], true);
+    assert_eq!(exp_v["model"], "model-beta");
+
+    {
+        let recorded = multi_srv.recorded_completions.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let wire_json = serde_json::to_string(&recorded[0]).unwrap();
+        assert!(
+            !wire_json.contains(cursorrules_secret),
+            ".cursorrules must NEVER be injected into outbound wire messages: {wire_json}"
+        );
+        assert_eq!(recorded[0]["messages"][0]["role"], "system");
+        assert_eq!(recorded[0]["messages"][0]["content"], DEFAULT_SYSTEM_PROMPT);
+    }
+
+    // 4. Mixed multi-IP DNS rejection under loopback + private opt-in vs public-IP denial under private
+    let ok_srv = spawn_mock_server(|method, path, _| {
+        probe_route_reply(method, path, "local-model").unwrap_or_else(not_found_reply)
+    })
+    .await;
+    let port: u16 = ok_srv
+        .base_url
+        .split(':')
+        .next_back()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse().ok())
+        .expect("server port");
+
+    let loopback_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let private_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), port);
+    let public_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), port);
+    let cancel = CancellationToken::new();
+
+    for mixed_addrs in [vec![loopback_ip, public_ip], vec![loopback_ip, private_ip]] {
+        let resolver = Arc::new(SequenceDnsResolver::new(vec![mixed_addrs]));
+        let prov = LocalHttpProvider::with_dns_resolver(
+            ProviderConfig {
+                base_url: format!("http://localhost:{port}/v1"),
+                network_policy: NetworkPolicy::Loopback,
+                ..Default::default()
+            },
+            resolver,
+        )
+        .expect("mixed loopback provider");
+        let err = prov
+            .probe(&cancel)
+            .await
+            .expect_err("mixed multi-IP DNS containing non-loopback IP must be rejected");
+        assert!(
+            matches!(err, ProviderTransportError::NetworkPolicyDenied { .. }),
+            "expected NetworkPolicyDenied on mixed loopback DNS, got {err:?}"
+        );
+    }
+
+    let mixed_private = Arc::new(SequenceDnsResolver::new(vec![vec![private_ip, public_ip]]));
+    let prov_priv_mixed = LocalHttpProvider::with_dns_resolver(
+        ProviderConfig {
+            base_url: format!("http://svc.internal:{port}/v1"),
+            network_policy: NetworkPolicy::Private,
+            ..Default::default()
+        },
+        mixed_private,
+    )
+    .expect("mixed private provider");
+    let err_priv_mixed = prov_priv_mixed
+        .probe(&cancel)
+        .await
+        .expect_err("mixed multi-IP DNS containing public IP must be denied under Private");
+    assert!(
+        matches!(
+            err_priv_mixed,
+            ProviderTransportError::NetworkPolicyDenied { .. }
+        ),
+        "expected NetworkPolicyDenied on mixed private DNS, got {err_priv_mixed:?}"
+    );
+
+    // Private opt-in permits RFC1918/RFC6598/ULA/link-local in endpoint validation & IP checks,
+    // while unconditionally refusing public routable IPs
+    for priv_url in [
+        "http://192.168.1.50:8080/v1",
+        "http://10.0.0.1:8080/v1",
+        "http://100.64.0.1:8080/v1",
+        "http://[fd00::1]:8080/v1",
+    ] {
+        assert!(
+            matches!(
+                validate_endpoint(&ProviderConfig {
+                    base_url: priv_url.to_string(),
+                    network_policy: NetworkPolicy::Loopback,
+                    ..Default::default()
+                }),
+                Err(ProviderTransportError::NetworkPolicyDenied { .. })
+            ),
+            "{priv_url} must be denied under loopback"
+        );
+        assert!(
+            validate_endpoint(&ProviderConfig {
+                base_url: priv_url.to_string(),
+                network_policy: NetworkPolicy::Private,
+                ..Default::default()
+            })
+            .is_ok(),
+            "{priv_url} must be allowed under private opt-in"
+        );
+    }
+
+    for pub_url in [
+        "http://8.8.8.8:8080/v1",
+        "http://93.184.216.34:8080/v1",
+        "http://[2606:4700:4700::1111]:8080/v1",
+    ] {
+        for policy in [NetworkPolicy::Loopback, NetworkPolicy::Private] {
+            assert!(
+                matches!(
+                    validate_endpoint(&ProviderConfig {
+                        base_url: pub_url.to_string(),
+                        network_policy: policy,
+                        ..Default::default()
+                    }),
+                    Err(ProviderTransportError::NetworkPolicyDenied { .. })
+                ),
+                "{pub_url} must be refused under {policy:?}"
+            );
+        }
+    }
+
+    assert!(is_ip_allowed(
+        "127.0.0.1".parse().unwrap(),
+        NetworkPolicy::Loopback
+    ));
+    assert!(is_ip_allowed(
+        "::ffff:127.0.0.1".parse().unwrap(),
+        NetworkPolicy::Loopback
+    ));
+    assert!(!is_ip_allowed(
+        "192.168.1.50".parse().unwrap(),
+        NetworkPolicy::Loopback
+    ));
+    assert!(is_ip_allowed(
+        "192.168.1.50".parse().unwrap(),
+        NetworkPolicy::Private
+    ));
+    assert!(is_ip_allowed(
+        "100.64.0.1".parse().unwrap(),
+        NetworkPolicy::Private
+    ));
+    assert!(is_ip_allowed(
+        "fc00::1".parse().unwrap(),
+        NetworkPolicy::Private
+    ));
+    assert!(is_ip_allowed(
+        "fe80::1".parse().unwrap(),
+        NetworkPolicy::Private
+    ));
+    assert!(!is_ip_allowed(
+        "8.8.8.8".parse().unwrap(),
+        NetworkPolicy::Private
+    ));
+
+    let priv_cli = xdg
+        .command()
+        .args([
+            "--workspace",
+            ws_root.to_str().unwrap(),
+            "--allow-private-network",
+            "--base-url",
+            "http://192.168.1.50:8080/v1",
+            "config",
+            "--json",
+        ])
+        .output()
+        .expect("run len --allow-private-network config");
+    assert_eq!(priv_cli.status.code(), Some(i32::from(EXIT_OK)));
+    let priv_v: Value = serde_json::from_slice(&priv_cli.stdout).unwrap();
+    assert_eq!(priv_v["config"]["network_policy"], "private");
+    assert_eq!(priv_v["config"]["base_url"], "http://192.168.1.50:8080/v1");
+
+    let pub_cli = xdg
+        .command()
+        .args([
+            "--workspace",
+            ws_root.to_str().unwrap(),
+            "--allow-private-network",
+            "--base-url",
+            "http://8.8.8.8:8080/v1",
+            "config",
+            "--json",
+        ])
+        .output()
+        .expect("run len --allow-private-network public IP config");
+    assert_eq!(pub_cli.status.code(), Some(i32::from(EXIT_USAGE)));
+}
+
+#[tokio::test]
+async fn law_i_completion_tool_call_config_prompt_and_paste_caps() {
+    let cancel = CancellationToken::new();
+
+    // 1. MAX_COMPLETION_BYTES (16 MiB): exact non-streaming accepted vs +1 byte rejected,
+    //    and HTTP non-streaming + streaming > 16 MiB rejected
+    assert_eq!(MAX_COMPLETION_BYTES, 16 * 1024 * 1024);
+    let base_non_stream = json!({
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "ok" },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+    let ok_non_stream = pad_json_to_exact_bytes(base_non_stream.as_bytes(), MAX_COMPLETION_BYTES);
+    let ok_parsed = parse_non_streaming_response(
+        std::str::from_utf8(&ok_non_stream).unwrap(),
+        1,
+        ThinkMode::Tagged,
+    )
+    .expect("exact 16 MiB non-streaming response must succeed");
+    assert_eq!(ok_parsed.content, "ok");
+
+    let mut over_non_stream = ok_non_stream;
+    over_non_stream.push(b' ');
+    let over_err = parse_non_streaming_response(
+        std::str::from_utf8(&over_non_stream).unwrap(),
+        1,
+        ThinkMode::Tagged,
+    )
+    .expect_err("16 MiB + 1 non-streaming response must fail");
+    assert!(matches!(
+        over_err,
+        ProviderError::CompletionTooLarge {
+            limit: MAX_COMPLETION_BYTES,
+            ..
+        }
+    ));
+
+    let over_non_stream_srv = spawn_mock_server(move |method, path, _| {
+        if let Some(reply) = probe_route_reply(method, path, "m") {
+            return reply;
+        }
+        MockHttpReply::json("200 OK", over_non_stream.clone())
+    })
+    .await;
+    let non_stream_prov = LocalHttpProvider::new(ProviderConfig {
+        base_url: over_non_stream_srv.base_url.clone(),
+        model: Some("m".to_string()),
+        stream: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let http_non_stream_err = non_stream_prov
+        .chat_completion(
+            CompletionRequest::new(vec![ApiMessage::user("hi")], Vec::new()),
+            &mut |_| {},
+            &cancel,
+        )
+        .await
+        .expect_err("HTTP non-streaming > 16 MiB must fail");
+    assert!(matches!(
+        http_non_stream_err,
+        ProviderTransportError::Protocol(ProviderError::CompletionTooLarge {
+            limit: MAX_COMPLETION_BYTES,
+            ..
+        })
+    ));
+
+    // Streaming SSE exceeding MAX_COMPLETION_BYTES across 5 chunks (each < 4 MiB line cap)
+    let big_content_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "a".repeat(3_500_000) }
+            }]
+        })
+    );
+    let sse_chunks = vec![
+        big_content_chunk.as_bytes().to_vec(),
+        big_content_chunk.as_bytes().to_vec(),
+        big_content_chunk.as_bytes().to_vec(),
+        big_content_chunk.as_bytes().to_vec(),
+        big_content_chunk.as_bytes().to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let stream_over_srv = spawn_chunked_sse_server(sse_chunks).await;
+    let stream_prov = LocalHttpProvider::new(ProviderConfig {
+        base_url: stream_over_srv.base_url.clone(),
+        model: Some("m".to_string()),
+        stream: true,
+        caps: WireByteCaps::default(),
+        ..Default::default()
+    })
+    .unwrap();
+    let http_stream_err = stream_prov
+        .chat_completion(
+            CompletionRequest::new(vec![ApiMessage::user("hi")], Vec::new()),
+            &mut |_| {},
+            &cancel,
+        )
+        .await
+        .expect_err("HTTP streaming > 16 MiB must fail");
+    assert!(matches!(
+        http_stream_err,
+        ProviderTransportError::Protocol(ProviderError::CompletionTooLarge {
+            limit: MAX_COMPLETION_BYTES,
+            ..
+        })
+    ));
+
+    // 2. Tool-call limits: 16/round (MAX_TOOL_CALLS_PER_ROUND) & 32/turn (MAX_TOOL_CALLS_PER_TURN)
+    assert_eq!(MAX_TOOL_CALLS_PER_ROUND, 16);
+    assert_eq!(MAX_TOOL_CALLS_PER_TURN, 32);
+    let make_calls_json = |n: usize| -> String {
+        let tcs: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": { "name": "list_dir", "arguments": r#"{"path":"."}"# }
+                })
+            })
+            .collect();
+        json!({
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "", "tool_calls": tcs },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    };
+    let ok_16 = parse_non_streaming_response(&make_calls_json(16), 1, ThinkMode::Tagged)
+        .expect("16 tool calls in one round must succeed");
+    assert_eq!(ok_16.tool_calls.len(), 16);
+    let err_17 = parse_non_streaming_response(&make_calls_json(17), 1, ThinkMode::Tagged)
+        .expect_err("17 tool calls in one round must fail");
+    assert_eq!(
+        err_17,
+        ProviderError::ToolCallLimitExceeded {
+            limit: MAX_TOOL_CALLS_PER_ROUND
+        }
+    );
+
+    let mut sse_17 = StreamAccumulator::new(1, ThinkMode::Tagged);
+    let mut sse_17_calls = Vec::new();
+    for i in 0..17 {
+        sse_17_calls.push((format!("c_{i}"), "list_dir", r#"{"path":"."}"#));
+    }
+    let refs_17: Vec<(&str, &str, &str)> = sse_17_calls
+        .iter()
+        .map(|(id, name, args)| (id.as_str(), *name, *args))
+        .collect();
+    let sse_17_err = sse_17
+        .feed_sse_line(&sse_tool_call_chunk(&refs_17), &mut |_| {})
+        .expect_err("17 streaming tool calls must fail");
+    assert_eq!(
+        sse_17_err,
+        ProviderError::ToolCallLimitExceeded {
+            limit: MAX_TOOL_CALLS_PER_ROUND
+        }
+    );
+
+    // Engine enforces 32/turn across rounds: 2 rounds x 16 = 32 succeed, 33rd fails with tool_turn_limit
+    let mut engine = Engine::new(CorePolicy {
+        max_rounds: 8,
+        ..Default::default()
+    });
+    let e_start = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "many tools".to_string(),
+        },
+    );
+    let mut cur_op = match e_start.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+    for round in 0..2 {
+        let tcs: Vec<ApiToolCall> = (0..16)
+            .map(|i| ApiToolCall {
+                id: format!("r{round}_c{i}"),
+                kind: "function".to_string(),
+                function: ApiFunctionCall {
+                    name: "list_dir".to_string(),
+                    arguments: format!(r#"{{"path":"dir_{round}_{i}"}}"#),
+                },
+            })
+            .collect();
+        let mut effs = engine.step(
+            10 + round as u64 * 100,
+            CoreInput::CompletionFinished {
+                op_id: cur_op,
+                outcome: CompletionOutcome {
+                    content: String::new(),
+                    reasoning_content: String::new(),
+                    tool_calls: tcs,
+                    finish_reason: "tool_calls".to_string(),
+                    usage: None,
+                    timings: None,
+                    wall_ms: 1,
+                },
+            },
+        );
+        for i in 0..16 {
+            let tool_op = effs
+                .iter()
+                .find_map(|e| match e {
+                    CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+                    _ => None,
+                })
+                .expect("expected ExecuteTool for call within 32/turn cap");
+            effs = engine.step(
+                20 + round as u64 * 100 + i as u64,
+                CoreInput::ToolFinished {
+                    op_id: tool_op,
+                    call_id: format!("r{round}_c{i}"),
+                    ok: true,
+                    output_for_api: r#"{"ok":true}"#.to_string(),
+                    preview: None,
+                    error_code: None,
+                    duration_ms: 1,
+                    shadow_id: None,
+                    mutation_applied: false,
+                    workspace_fingerprint: None,
+                },
+            );
+        }
+        cur_op = effs
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+                _ => None,
+            })
+            .expect("next round StartCompletion");
+    }
+    let round3_effs = engine.step(
+        300,
+        CoreInput::CompletionFinished {
+            op_id: cur_op,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "r2_c33".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "list_dir".to_string(),
+                        arguments: r#"{"path":"."}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 1,
+            },
+        },
+    );
+    assert!(
+        !round3_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::ExecuteTool { .. })),
+        "33rd tool call in turn must NEVER execute"
+    );
+    let rec_33 = &engine.turns()[0].rounds[2].tools[0];
+    assert_eq!(rec_33.status, ToolStatus::Failed);
+    assert_eq!(rec_33.error_code.as_deref(), Some("tool_turn_limit"));
+
+    // 3. Single tool-call args cap: 1 MiB (MAX_TOOL_ARGS_BYTES) exact vs +1 byte
+    assert_eq!(MAX_TOOL_ARGS_BYTES, 1024 * 1024);
+    let ok_args = format!("{{\"k\":\"{}\"}}", "a".repeat(MAX_TOOL_ARGS_BYTES - 8));
+    assert_eq!(ok_args.len(), MAX_TOOL_ARGS_BYTES);
+    let over_args = format!("{{\"k\":\"{}\"}}", "a".repeat(MAX_TOOL_ARGS_BYTES - 7));
+    assert_eq!(over_args.len(), MAX_TOOL_ARGS_BYTES + 1);
+
+    let make_args_payload = |args: &str| {
+        json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_arg",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    };
+    assert_eq!(
+        parse_non_streaming_response(&make_args_payload(&ok_args), 1, ThinkMode::Tagged)
+            .unwrap()
+            .tool_calls[0]
+            .function
+            .arguments
+            .len(),
+        MAX_TOOL_ARGS_BYTES
+    );
+    assert_eq!(
+        parse_non_streaming_response(&make_args_payload(&over_args), 1, ThinkMode::Tagged)
+            .unwrap_err(),
+        ProviderError::ToolArgsTooLarge {
+            limit: MAX_TOOL_ARGS_BYTES
+        }
+    );
+
+    let mut sse_args = StreamAccumulator::new(1, ThinkMode::Tagged);
+    let sse_args_err = sse_args
+        .feed_sse_line(
+            &sse_tool_call_chunk(&[("c_over", "read_file", &over_args)]),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert_eq!(
+        sse_args_err,
+        ProviderError::ToolArgsTooLarge {
+            limit: MAX_TOOL_ARGS_BYTES
+        }
+    );
+
+    // 4. Config and prompt file cap: 1 MiB (MAX_CONFIG_FILE_BYTES) exact vs +1 byte
+    assert_eq!(MAX_CONFIG_FILE_BYTES, 1024 * 1024);
+    let xdg = IsolatedXdg::new();
+    let cfg_ok = xdg.home.join("ok_1m.toml");
+    let cfg_over = xdg.home.join("over_1m.toml");
+    let cfg_ok_bytes = pad_json_to_exact_bytes(b"schema_version = 1\n", MAX_CONFIG_FILE_BYTES);
+    let mut cfg_over_bytes = cfg_ok_bytes.clone();
+    cfg_over_bytes.push(b' ');
+    fs::write(&cfg_ok, &cfg_ok_bytes).unwrap();
+    fs::write(&cfg_over, &cfg_over_bytes).unwrap();
+    fs::set_permissions(&cfg_ok, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&cfg_over, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sys_ok = xdg.home.join("sys_1m.md");
+    let sys_over = xdg.home.join("sys_over.md");
+    let sys_ok_bytes = pad_json_to_exact_bytes(b"explicit system prompt", MAX_CONFIG_FILE_BYTES);
+    let mut sys_over_bytes = sys_ok_bytes.clone();
+    sys_over_bytes.push(b' ');
+    fs::write(&sys_ok, &sys_ok_bytes).unwrap();
+    fs::write(&sys_over, &sys_over_bytes).unwrap();
+    fs::set_permissions(&sys_ok, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&sys_over, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(
+        xdg.command()
+            .args([
+                "--workspace",
+                xdg.home.to_str().unwrap(),
+                "--config",
+                cfg_ok.to_str().unwrap(),
+                "--system-prompt",
+                sys_ok.to_str().unwrap(),
+                "config",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(i32::from(EXIT_OK))
+    );
+    for (flag, over_path) in [("--config", &cfg_over), ("--system-prompt", &sys_over)] {
+        let out = xdg
+            .command()
+            .args([
+                "--workspace",
+                xdg.home.to_str().unwrap(),
+                flag,
+                over_path.to_str().unwrap(),
+                "config",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["exit_code"], i32::from(EXIT_USAGE));
+    }
+
+    let prompt_over_out = xdg
+        .command()
+        .args([
+            "--workspace",
+            xdg.home.to_str().unwrap(),
+            "--prompt-file",
+            sys_over.to_str().unwrap(),
+            "--no-stdin",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(prompt_over_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let p_over_v: Value = serde_json::from_slice(&prompt_over_out.stdout).unwrap();
+    assert_eq!(p_over_v["exit_code"], i32::from(EXIT_USAGE));
+
+    // 5. Composer paste payload cap: 128 KiB (MAX_PASTE_BYTES) exact vs +1 byte
+    assert_eq!(MAX_PASTE_BYTES, 128 * 1024);
+    let mut comp = Composer::new();
+    comp.paste(&"p".repeat(MAX_PASTE_BYTES))
+        .expect("exact 128 KiB paste must succeed");
+    let mut comp_over = Composer::new();
+    assert_eq!(
+        comp_over
+            .paste(&"p".repeat(MAX_PASTE_BYTES + 1))
+            .unwrap_err(),
+        ComposerError::PasteTooLarge {
+            bytes: MAX_PASTE_BYTES + 1,
+            limit: MAX_PASTE_BYTES,
+        }
+    );
+}
+
+// ============================================================================
+// LAW II — #![no_std] Core Purity, Deterministic Replay & KV Hysteresis
+// ============================================================================
+
+fn strip_cfg_test_blocks(src: &str) -> String {
+    let mut out = String::new();
+    let mut pending_cfg_test = false;
+    let mut in_cfg_test_block = false;
+    let mut saw_brace = false;
+    let mut brace_depth = 0usize;
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !in_cfg_test_block {
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+                continue;
+            }
+            if pending_cfg_test {
+                if trimmed.starts_with("#[") || trimmed.is_empty() || trimmed.starts_with("//") {
+                    continue;
+                }
+                in_cfg_test_block = true;
+                pending_cfg_test = false;
+                saw_brace = false;
+                brace_depth = 0;
+            }
+        }
+
+        if in_cfg_test_block {
+            for ch in line.chars() {
+                match ch {
+                    '{' => {
+                        saw_brace = true;
+                        brace_depth += 1;
+                    }
+                    '}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            if (saw_brace && brace_depth == 0) || (!saw_brace && trimmed.ends_with(';')) {
+                in_cfg_test_block = false;
+            }
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn law_ii_no_std_purity_and_deterministic_replay() {
+    let root = repo_root();
+    let lib_rs =
+        fs::read_to_string(root.join("crates/len-core/src/lib.rs")).expect("read len-core lib.rs");
+    assert!(lib_rs.contains("#![no_std]"));
+    assert!(lib_rs.contains("#![forbid(unsafe_code)]"));
+    assert!(lib_rs.contains("extern crate alloc;"));
+
+    let root_manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml"))
+            .expect("parse root Cargo.toml");
+    let core_manifest: toml::Value = toml::from_str(
+        &fs::read_to_string(root.join("crates/len-core/Cargo.toml"))
+            .expect("read len-core Cargo.toml"),
+    )
+    .expect("parse len-core Cargo.toml");
+    let deps_tbl = core_manifest["dependencies"]
+        .as_table()
+        .expect("len-core dependencies");
+    let deps: BTreeSet<String> = deps_tbl.keys().cloned().collect();
+    let permitted: BTreeSet<String> = [
+        "serde",
+        "serde_json",
+        "unicode-segmentation",
+        "unicode-width",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(deps, permitted);
+
+    // Verify serde and serde_json enforce default-features = false and exclude "std"
+    let ws_deps = root_manifest["workspace"]["dependencies"]
+        .as_table()
+        .expect("workspace.dependencies");
+    for dep_name in ["serde", "serde_json"] {
+        let local_tbl = deps_tbl[dep_name]
+            .as_table()
+            .expect("len-core dependency table");
+        let inherits_ws = local_tbl
+            .get("workspace")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        if inherits_ws {
+            assert_ne!(
+                local_tbl
+                    .get("default-features")
+                    .and_then(toml::Value::as_bool),
+                Some(true),
+                "{dep_name} must not override default-features = true in len-core"
+            );
+            let ws_tbl = ws_deps[dep_name]
+                .as_table()
+                .expect("workspace dependency table");
+            assert_eq!(
+                ws_tbl
+                    .get("default-features")
+                    .and_then(toml::Value::as_bool),
+                Some(false),
+                "{dep_name} must set default-features = false in workspace.dependencies"
+            );
+            if let Some(feats) = ws_tbl.get("features").and_then(toml::Value::as_array) {
+                assert!(
+                    !feats.iter().any(|f| f.as_str() == Some("std")),
+                    "{dep_name} must not enable `std` feature"
+                );
+            }
+        } else {
+            assert_eq!(
+                local_tbl
+                    .get("default-features")
+                    .and_then(toml::Value::as_bool),
+                Some(false),
+                "{dep_name} must set default-features = false in crates/len-core/Cargo.toml"
+            );
+        }
+        if let Some(feats) = local_tbl.get("features").and_then(toml::Value::as_array) {
+            assert!(
+                !feats.iter().any(|f| f.as_str() == Some("std")),
+                "{dep_name} must not enable `std` feature in len-core"
+            );
+        }
+    }
+
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let core_tree = Command::new(cargo_bin)
+        .args([
+            "tree",
+            "-p",
+            "len-core",
+            "--locked",
+            "--offline",
+            "-e",
+            "normal",
+            "--format",
+            "{p} [{f}]",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo tree -p len-core");
+    assert!(
+        core_tree.status.success(),
+        "cargo tree -p len-core failed: {}",
+        String::from_utf8_lossy(&core_tree.stderr)
+    );
+    let core_tree_out = String::from_utf8_lossy(&core_tree.stdout);
+    for line in core_tree_out.lines() {
+        let trimmed = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if trimmed.starts_with("serde ") || trimmed.starts_with("serde_json ") {
+            assert!(
+                !line.contains("[default") && !line.contains(",default") && !line.contains("std"),
+                "len-core dependency must not enable std/default features: {line}"
+            );
+        }
+    }
+
+    // Scan all non-#[cfg(test)] Rust source in crates/len-core/src/ for forbidden std::, HashMap, HashSet
+    let mut rs_count = 0usize;
+    for entry in fs::read_dir(root.join("crates/len-core/src")).expect("read len-core/src") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            rs_count += 1;
+            let raw = fs::read_to_string(&path).expect("read len-core source");
+            let non_test = strip_cfg_test_blocks(&raw);
+            for forbidden in ["std::", "HashMap", "HashSet"] {
+                assert!(
+                    !non_test.contains(forbidden),
+                    "forbidden `{forbidden}` found in non-test code of {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(rs_count >= 9, "expected all len-core modules scanned");
+
+    let inputs = vec![
+        (
+            100,
+            CoreInput::SubmitUserPrompt {
+                prompt: "inspect src/lib.rs".to_string(),
+            },
+        ),
+        (
+            120,
+            CoreInput::CompletionFinished {
+                op_id: len_core::OpId::new(1),
+                outcome: CompletionOutcome {
+                    content: String::new(),
+                    reasoning_content: "checking".to_string(),
+                    tool_calls: vec![ApiToolCall {
+                        id: "c1".to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: "read_file".to_string(),
+                            arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
+                        },
+                    }],
+                    finish_reason: "tool_calls".to_string(),
+                    usage: Some(UsageStats {
+                        prompt_tokens: 200,
+                        cached_tokens: 0,
+                        completion_tokens: 12,
+                        total_tokens: 212,
+                    }),
+                    timings: None,
+                    wall_ms: 20,
+                },
+            },
+        ),
+        (
+            150,
+            CoreInput::ToolFinished {
+                op_id: len_core::OpId::new(2),
+                call_id: "c1".to_string(),
+                ok: true,
+                output_for_api: r#"{"ok":true,"content":"pub fn a() {}"}"#.to_string(),
+                preview: Some("read src/lib.rs".to_string()),
+                error_code: None,
+                duration_ms: 5,
+                shadow_id: None,
+                mutation_applied: false,
+                workspace_fingerprint: None,
+            },
+        ),
+        (
+            200,
+            CoreInput::CompletionFinished {
+                op_id: len_core::OpId::new(3),
+                outcome: CompletionOutcome {
+                    content: "Looks clean.".to_string(),
+                    reasoning_content: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".to_string(),
+                    usage: Some(UsageStats {
+                        prompt_tokens: 240,
+                        cached_tokens: 180,
+                        completion_tokens: 8,
+                        total_tokens: 248,
+                    }),
+                    timings: None,
+                    wall_ms: 15,
+                },
+            },
+        ),
+    ];
+
+    let policy = CorePolicy::default();
+    let mut eng_a = Engine::new(policy.clone());
+    let mut eng_b = Engine::new(policy);
+
+    for (now_ms, input) in inputs {
+        let eff_a = eng_a.step(now_ms, input.clone());
+        let eff_b = eng_b.step(now_ms, input);
+        assert_eq!(
+            serde_json::to_string(&eff_a).expect("serialize eff_a"),
+            serde_json::to_string(&eff_b).expect("serialize eff_b"),
+            "Engine::step must be byte-identical across runs"
+        );
+    }
+    assert_eq!(eng_a.wire_messages(), eng_b.wire_messages());
+    assert_eq!(eng_a.turns(), eng_b.turns());
+}
+
+#[test]
+fn law_ii_kv_hysteresis_compaction_and_turn_id_rollback() {
+    let policy = CorePolicy {
+        max_context: 1000,
+        reserve_tokens: 200, // effective_budget = 800, high = 680 (85%), low = 440 (55%)
+        compact_high_watermark_pct: 85,
+        compact_low_watermark_pct: 55,
+        tools_enabled: false,
+        ..Default::default()
+    };
+    assert_eq!(policy.effective_budget(), 800);
+    assert_eq!(policy.high_watermark_tokens(), 680);
+    assert_eq!(policy.low_watermark_tokens(), 440);
+
+    let mut engine = Engine::new(policy.clone());
+    let mut now = 10u64;
+
+    // Add 3 modest turns staying under 85% (680 tokens)
+    for i in 0..3 {
+        let eff = engine.step(
+            now,
+            CoreInput::SubmitUserPrompt {
+                prompt: format!("t{i} {}", "x".repeat(160)),
+            },
+        );
+        assert!(
+            !eff.iter()
+                .any(|e| matches!(e, CoreEffect::ContextCompacted { .. })),
+            "must stay idle below 85% watermark"
+        );
+        let op = eff
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+                _ => None,
+            })
+            .expect("StartCompletion");
+        now += 10;
+        engine.step(
+            now,
+            CoreInput::CompletionFinished {
+                op_id: op,
+                outcome: CompletionOutcome {
+                    content: format!("r{i} {}", "y".repeat(160)),
+                    reasoning_content: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".to_string(),
+                    usage: Some(UsageStats {
+                        prompt_tokens: 180 + i * 120,
+                        cached_tokens: 0,
+                        completion_tokens: 40,
+                        total_tokens: 220 + i * 120,
+                    }),
+                    timings: None,
+                    wall_ms: 5,
+                },
+            },
+        );
+        now += 10;
+    }
+    assert_eq!(engine.window().first_active_turn, 0);
+
+    // Save pre-compaction baseline for rollback comparison after another turn crosses 85%
+    let eff4 = engine.step(
+        now,
+        CoreInput::SubmitUserPrompt {
+            prompt: "push-near-high ".to_string() + &"z".repeat(420),
+        },
+    );
+    let op4 = eff4
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("op4");
+    engine.step(
+        now + 5,
+        CoreInput::CompletionFinished {
+            op_id: op4,
+            outcome: CompletionOutcome {
+                content: "reply4 ".to_string() + &"w".repeat(380),
+                reasoning_content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".to_string(),
+                usage: Some(UsageStats {
+                    prompt_tokens: 620,
+                    cached_tokens: 0,
+                    completion_tokens: 60,
+                    total_tokens: 680,
+                }),
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let baseline_wire = engine.wire_messages();
+    let baseline_cal = *engine.calibration();
+    let baseline_first = engine.window().first_active_turn;
+
+    // Next turn crosses 85% -> batches compaction down to <= 55% (440 tokens)
+    let eff5 = engine.step(
+        now + 10,
+        CoreInput::SubmitUserPrompt {
+            prompt: "overflow-high ".to_string() + &"k".repeat(420),
+        },
+    );
+    let compacted = eff5
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ContextCompacted { dropped_turns, .. } => Some(*dropped_turns),
+            _ => None,
+        })
+        .expect("expected batch ContextCompacted above 85%");
+    assert!(compacted >= 1);
+    assert!(engine.window().first_active_turn > baseline_first);
+    assert!(
+        engine.estimate_prompt_tokens() <= policy.low_watermark_tokens(),
+        "batch compaction must compact down to <= 55% low watermark ({} <= {})",
+        engine.estimate_prompt_tokens(),
+        policy.low_watermark_tokens()
+    );
+
+    // Round-1 Cancel + OpReaped restores KV prefix and TokenCalibration in O(1)
+    let op5 = eff5
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("op5");
+    engine.step(now + 15, CoreInput::Cancel);
+    engine.step(now + 20, CoreInput::OpReaped { op_id: op5 });
+    assert_eq!(engine.wire_messages(), baseline_wire);
+    assert_eq!(*engine.calibration(), baseline_cal);
+    assert_eq!(engine.window().first_active_turn, baseline_first);
+
+    // Workspace W' per-TurnId rollback test
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().expect("ws tempdir");
+    let ws_root = fs::canonicalize(ws_tmp.path()).expect("canon ws");
+    fs::write(ws_root.join("a.txt"), "v0\n").expect("seed a.txt");
+    let mut uws = UnmanagedWorkspace::open(
+        &ws_root,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            unmanaged_roots: Some(xdg.unmanaged_roots()),
+            ..Default::default()
+        },
+    )
+    .expect("open UnmanagedWorkspace");
+    assert!(
+        uws.execute_tool(
+            "write_file",
+            r#"{"path":"a.txt","content":"turn1\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    assert!(
+        uws.execute_tool(
+            "write_file",
+            r#"{"path":"b.txt","content":"turn2\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    uws.rollback_turn(TurnId::new(2)).expect("rollback turn 2");
+    let read_a = uws.execute_tool("read_file", r#"{"path":"a.txt"}"#, &ToolContext::default());
+    assert!(read_a.ok);
+    assert!(read_a.output_for_api.contains("turn1"));
+    assert!(
+        !uws.execute_tool("read_file", r#"{"path":"b.txt"}"#, &ToolContext::default())
+            .ok
+    );
+}
+
+#[test]
+fn law_ii_round_k_plus_1_cancel_preserves_completed_rounds_and_synthesizes_cancelled_tools() {
+    let mut engine = Engine::new(CorePolicy {
+        execution_mode: ExecutionMode::Shadow,
+        ..Default::default()
+    });
+
+    let e1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "multi round".to_string(),
+        },
+    );
+    let op1 = match e1.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+
+    // Round 1 finishes c1
+    let e2 = engine.step(
+        2,
+        CoreInput::CompletionFinished {
+            op_id: op1,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "c1".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "write_file".to_string(),
+                        arguments: r#"{"path":"a.txt","content":"one"}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let tool_op1 = e2
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("ExecuteTool c1");
+    let e3 = engine.step(
+        3,
+        CoreInput::ToolFinished {
+            op_id: tool_op1,
+            call_id: "c1".to_string(),
+            ok: true,
+            output_for_api: r#"{"ok":true}"#.to_string(),
+            preview: Some("wrote a.txt".to_string()),
+            error_code: None,
+            duration_ms: 2,
+            shadow_id: Some(len_core::ShadowId::new(1)),
+            mutation_applied: true,
+            workspace_fingerprint: Some("fp1".to_string()),
+        },
+    );
+    let op2 = e3
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("Round 2 StartCompletion");
+
+    // Round 2 (k+1) emits two tools: c2 and c3; cancel while c2 is still in flight
+    let e4 = engine.step(
+        4,
+        CoreInput::CompletionFinished {
+            op_id: op2,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![
+                    ApiToolCall {
+                        id: "c2".to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: "write_file".to_string(),
+                            arguments: r#"{"path":"b.txt","content":"two"}"#.to_string(),
+                        },
+                    },
+                    ApiToolCall {
+                        id: "c3".to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: "write_file".to_string(),
+                            arguments: r#"{"path":"c.txt","content":"three"}"#.to_string(),
+                        },
+                    },
+                ],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let tool_op2 = e4
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("ExecuteTool c2");
+
+    let cancel_eff = engine.step(5, CoreInput::Cancel);
+    assert!(matches!(
+        cancel_eff.as_slice(),
+        [CoreEffect::CancelOp { op_id }] if *op_id == tool_op2
+    ));
+    let reaped = engine.step(6, CoreInput::OpReaped { op_id: tool_op2 });
+    assert!(reaped.iter().any(|e| matches!(
+        e,
+        CoreEffect::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }
+    )));
+
+    let turn = engine.turns().last().expect("preserved turn");
+    assert_eq!(turn.outcome, Some(TurnOutcome::Cancelled));
+    assert_eq!(turn.rounds.len(), 2);
+    assert_eq!(turn.rounds[0].tools[0].status, ToolStatus::Succeeded);
+    assert_eq!(
+        turn.rounds[0].tools[0].output_for_api.as_deref(),
+        Some(r#"{"ok":true}"#)
+    );
+    assert_eq!(turn.rounds[1].tools[0].status, ToolStatus::Cancelled);
+    assert_eq!(turn.rounds[1].tools[1].status, ToolStatus::Cancelled);
+
+    // Every tool_call_id has a matching role: "tool" result in wire history
+    let wire = engine.wire_messages();
+    let cancelled_results: Vec<_> = wire
+        .iter()
+        .filter(|m| {
+            m.role == "tool"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("cancelled"))
+        })
+        .collect();
+    assert_eq!(cancelled_results.len(), 2);
+}
+
+#[test]
+fn law_ii_doom_tracker_2_strike_escalation_and_mutation_epoch() {
+    // 1. Workspace mutation_applied increments ONLY on byte-changing edits (never no-op writes)
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+    let mut uws = UnmanagedWorkspace::open(
+        &ws_root,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Shadow,
+            unmanaged_roots: Some(xdg.unmanaged_roots()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = ToolContext {
+        turn_id: TurnId::new(1),
+        ..Default::default()
+    };
+    let w_create = uws.execute_tool("write_file", r#"{"path":"a.txt","content":"same\n"}"#, &ctx);
+    assert!(w_create.ok && w_create.mutation_applied);
+    let w_noop = uws.execute_tool("write_file", r#"{"path":"a.txt","content":"same\n"}"#, &ctx);
+    assert!(w_noop.ok && !w_noop.mutation_applied);
+    let w_change = uws.execute_tool(
+        "write_file",
+        r#"{"path":"a.txt","content":"changed\n"}"#,
+        &ctx,
+    );
+    assert!(w_change.ok && w_change.mutation_applied);
+
+    // 2. Engine DoomTracker 2-strike escalation with mutation_epoch gating
+    let mut engine = Engine::new(CorePolicy {
+        execution_mode: ExecutionMode::Shadow,
+        max_rounds: 8,
+        ..Default::default()
+    });
+    let e1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "doom loop check".to_string(),
+        },
+    );
+    let mut cur_op = match e1.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+
+    let run_single_tool = |engine: &mut Engine,
+                           ts: u64,
+                           completion_op: OpId,
+                           call_id: &str,
+                           name: &str,
+                           args: &str,
+                           mutation_applied: bool,
+                           fp: Option<&str>|
+     -> OpId {
+        let eff = engine.step(
+            ts,
+            CoreInput::CompletionFinished {
+                op_id: completion_op,
+                outcome: CompletionOutcome {
+                    content: String::new(),
+                    reasoning_content: String::new(),
+                    tool_calls: vec![ApiToolCall {
+                        id: call_id.to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: name.to_string(),
+                            arguments: args.to_string(),
+                        },
+                    }],
+                    finish_reason: "tool_calls".to_string(),
+                    usage: None,
+                    timings: None,
+                    wall_ms: 5,
+                },
+            },
+        );
+        let tool_op = eff
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+                _ => None,
+            })
+            .expect("expected ExecuteTool");
+        let after = engine.step(
+            ts + 1,
+            CoreInput::ToolFinished {
+                op_id: tool_op,
+                call_id: call_id.to_string(),
+                ok: true,
+                output_for_api: r#"{"ok":true}"#.to_string(),
+                preview: None,
+                error_code: None,
+                duration_ms: 1,
+                shadow_id: Some(len_core::ShadowId::new(1)),
+                mutation_applied,
+                workspace_fingerprint: fp.map(str::to_string),
+            },
+        );
+        after
+            .iter()
+            .find_map(|e| match e {
+                CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+                _ => None,
+            })
+            .expect("expected next StartCompletion")
+    };
+
+    // Round 1: read_file a.txt (mutation_applied=false -> epoch stays 0)
+    cur_op = run_single_tool(
+        &mut engine,
+        10,
+        cur_op,
+        "c1",
+        "read_file",
+        r#"{"path":"a.txt"}"#,
+        false,
+        Some("fp0"),
+    );
+    assert_eq!(engine.doom_tracker().mutation_epoch, 0);
+    assert_eq!(engine.doom_tracker().strike_count, 0);
+
+    // Round 2: no-op write_file (mutation_applied=false -> epoch MUST NOT increment)
+    cur_op = run_single_tool(
+        &mut engine,
+        20,
+        cur_op,
+        "c2",
+        "write_file",
+        r#"{"path":"a.txt","content":"same"}"#,
+        false,
+        Some("fp0"),
+    );
+    assert_eq!(engine.doom_tracker().mutation_epoch, 0);
+
+    // Round 3: identical read_file a.txt at epoch 0 -> Strike 1 diagnostic nudge, continues to Round 4
+    let r3 = engine.step(
+        30,
+        CoreInput::CompletionFinished {
+            op_id: cur_op,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "c3".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"a.txt"}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    assert!(
+        !r3.iter()
+            .any(|e| matches!(e, CoreEffect::ExecuteTool { .. })),
+        "Strike 1 duplicate call must be blocked before execution"
+    );
+    cur_op = r3
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("Strike 1 continues to Round 4");
+    assert_eq!(engine.doom_tracker().strike_count, 1);
+    let round3 = &engine.turns().last().unwrap().rounds[2];
+    assert_eq!(round3.tools[0].status, ToolStatus::Failed);
+    assert_eq!(
+        round3.tools[0].error_code.as_deref(),
+        Some("doom_loop_warning")
+    );
+    assert!(
+        round3
+            .nudge
+            .as_deref()
+            .is_some_and(|n| n.contains("strike 1"))
+    );
+
+    // Round 4: byte-changing write_file (mutation_applied=true -> epoch increments 0 -> 1)
+    cur_op = run_single_tool(
+        &mut engine,
+        40,
+        cur_op,
+        "c4",
+        "write_file",
+        r#"{"path":"a.txt","content":"changed"}"#,
+        true,
+        Some("fp1"),
+    );
+    assert_eq!(engine.doom_tracker().mutation_epoch, 1);
+
+    // Round 5: read_file a.txt once at new epoch 1 is permitted (does not strike)
+    cur_op = run_single_tool(
+        &mut engine,
+        50,
+        cur_op,
+        "c5",
+        "read_file",
+        r#"{"path":"a.txt"}"#,
+        false,
+        Some("fp1"),
+    );
+    assert_eq!(engine.doom_tracker().strike_count, 1);
+
+    // Round 6: repeat read_file a.txt at epoch 1 alongside c7 -> Strike 2 terminates with TurnOutcome::DoomLoop
+    let r6 = engine.step(
+        60,
+        CoreInput::CompletionFinished {
+            op_id: cur_op,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![
+                    ApiToolCall {
+                        id: "c6".to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: "read_file".to_string(),
+                            arguments: r#"{"path":"a.txt"}"#.to_string(),
+                        },
+                    },
+                    ApiToolCall {
+                        id: "c7".to_string(),
+                        kind: "function".to_string(),
+                        function: ApiFunctionCall {
+                            name: "list_dir".to_string(),
+                            arguments: r#"{"path":"."}"#.to_string(),
+                        },
+                    },
+                ],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    assert!(r6.iter().any(|e| matches!(
+        e,
+        CoreEffect::TurnFinished {
+            outcome: TurnOutcome::DoomLoop,
+            ..
+        }
+    )));
+    assert_eq!(*engine.phase(), EnginePhase::Idle);
+    assert_eq!(engine.doom_tracker().strike_count, 2);
+    let last_round = engine.turns().last().unwrap().rounds.last().unwrap();
+    assert_eq!(last_round.tools[0].status, ToolStatus::Cancelled);
+    assert_eq!(last_round.tools[1].status, ToolStatus::Cancelled);
+
+    // 3. Direct DoomTracker checks for 3 consecutive failures and period-2/period-3 fingerprint oscillation
+    let mut tracker = DoomTracker::new();
+    assert!(
+        tracker
+            .record_post_call(
+                "edit_file",
+                Some("x.rs"),
+                false,
+                Some("no_match"),
+                false,
+                None
+            )
+            .is_none()
+    );
+    assert!(
+        tracker
+            .record_post_call(
+                "edit_file",
+                Some("x.rs"),
+                false,
+                Some("no_match"),
+                false,
+                None
+            )
+            .is_none()
+    );
+    assert!(matches!(
+        tracker.record_post_call(
+            "edit_file",
+            Some("x.rs"),
+            false,
+            Some("no_match"),
+            false,
+            None
+        ),
+        Some(DoomAction::Strike1(_))
+    ));
+    assert!(matches!(
+        tracker.record_post_call(
+            "edit_file",
+            Some("x.rs"),
+            false,
+            Some("no_match"),
+            false,
+            None
+        ),
+        Some(DoomAction::Strike2(_))
+    ));
+
+    let mut osc2 = DoomTracker::new();
+    for fp in ["A", "B", "A"] {
+        assert!(
+            osc2.record_post_call("edit_file", None, true, None, true, Some(fp))
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        osc2.record_post_call("edit_file", None, true, None, true, Some("B")),
+        Some(DoomAction::Strike1(msg)) if msg.contains("period-2")
+    ));
+
+    let mut osc3 = DoomTracker::new();
+    for fp in ["A", "B", "C", "A", "B"] {
+        assert!(
+            osc3.record_post_call("edit_file", None, true, None, true, Some(fp))
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        osc3.record_post_call("edit_file", None, true, None, true, Some("C")),
+        Some(DoomAction::Strike1(msg)) if msg.contains("period-3")
+    ));
+}
+
+#[test]
+fn law_ii_reactive_http_400_step_a_clamping_before_step_b_compaction() {
+    let policy = CorePolicy {
+        max_context: 1000,
+        reserve_tokens: 200, // budget = 800, high = 680, low = 440
+        desired_max_tokens: Some(500),
+        tools_enabled: false,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(policy);
+
+    // Run two small turns staying well below 85% high watermark
+    for i in 1..=2u64 {
+        let e = engine.step(
+            i * 10,
+            CoreInput::SubmitUserPrompt {
+                prompt: format!("turn {i} {}", "p".repeat(120)),
+            },
+        );
+        let op = match e.as_slice() {
+            [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+            other => panic!("expected StartCompletion, got {other:?}"),
+        };
+        engine.step(
+            i * 10 + 1,
+            CoreInput::CompletionFinished {
+                op_id: op,
+                outcome: CompletionOutcome {
+                    content: format!("reply {i} {}", "r".repeat(120)),
+                    reasoning_content: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".to_string(),
+                    usage: Some(UsageStats {
+                        prompt_tokens: 150 * i as u32,
+                        cached_tokens: 0,
+                        completion_tokens: 20,
+                        total_tokens: 150 * i as u32 + 20,
+                    }),
+                    timings: None,
+                    wall_ms: 5,
+                },
+            },
+        );
+    }
+    let baseline_wire = engine.wire_messages();
+    let baseline_first = engine.window().first_active_turn;
+    assert_eq!(baseline_first, 0);
+
+    // Turn 3 encounters HTTP 400 ContextOverflow (prompt=700, n_ctx=1000 -> avail_room=300)
+    let e3 = engine.step(
+        100,
+        CoreInput::SubmitUserPrompt {
+            prompt: "overflow candidate".to_string(),
+        },
+    );
+    let op_a = match e3.as_slice() {
+        [
+            CoreEffect::StartCompletion {
+                op_id,
+                max_tokens_override: None,
+                ..
+            },
+        ] => *op_id,
+        other => panic!("expected initial StartCompletion without override, got {other:?}"),
+    };
+
+    let overflow_body = serde_json::json!({
+        "error": {
+            "type": "context_length_exceeded",
+            "message": "request (700 tokens) + max_tokens exceeds context size (1000)",
+            "n_prompt_tokens": 700,
+            "n_ctx": 1000
+        }
+    })
+    .to_string();
+
+    // Retry 1 -> Step-A dynamic max_tokens clamping (300 - 32 = 268 < 500), ZERO compaction
+    let retry1 = engine.step(
+        101,
+        CoreInput::CompletionFailed {
+            op_id: op_a,
+            status: Some(400),
+            body: overflow_body.clone(),
+            error: ProviderError::HttpStatus {
+                status: 400,
+                message: "context overflow".to_string(),
+                body: overflow_body.clone(),
+            },
+        },
+    );
+    assert!(
+        !retry1
+            .iter()
+            .any(|e| matches!(e, CoreEffect::ContextCompacted { .. })),
+        "Step-A must attempt max_tokens clamp BEFORE any compaction: {retry1:?}"
+    );
+    assert_eq!(engine.window().first_active_turn, 0);
+    let op_b = match retry1.as_slice() {
+        [
+            CoreEffect::EmitNotice { message },
+            CoreEffect::StartCompletion {
+                op_id,
+                max_tokens_override: Some(clamped),
+                ..
+            },
+        ] => {
+            assert!(message.contains("Step-A"), "msg={message}");
+            assert_eq!(*clamped, 268);
+            *op_id
+        }
+        other => panic!("expected Step-A clamped StartCompletion, got {other:?}"),
+    };
+
+    // Retry 2 -> Step-B reactive batch compaction (strict reduction)
+    let retry2 = engine.step(
+        102,
+        CoreInput::CompletionFailed {
+            op_id: op_b,
+            status: Some(400),
+            body: overflow_body.clone(),
+            error: ProviderError::HttpStatus {
+                status: 400,
+                message: "context overflow".to_string(),
+                body: overflow_body.clone(),
+            },
+        },
+    );
+    assert!(retry2.iter().any(|e| matches!(
+        e,
+        CoreEffect::ContextCompacted { dropped_turns, .. } if *dropped_turns >= 1
+    )));
+    assert!(engine.window().first_active_turn > 0);
+    let op_c = retry2
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .expect("Step-B must emit second retry StartCompletion");
+
+    // 3rd HTTP 400 in the same round exceeds max 2 retries/round -> TurnOutcome::ContextOverflow
+    let retry3 = engine.step(
+        103,
+        CoreInput::CompletionFailed {
+            op_id: op_c,
+            status: Some(400),
+            body: overflow_body.clone(),
+            error: ProviderError::HttpStatus {
+                status: 400,
+                message: "context overflow".to_string(),
+                body: overflow_body,
+            },
+        },
+    );
+    assert!(retry3.iter().any(|e| matches!(
+        e,
+        CoreEffect::TurnFinished {
+            outcome: TurnOutcome::ContextOverflow,
+            ..
+        }
+    )));
+    assert_eq!(*engine.phase(), EnginePhase::Idle);
+    assert_eq!(engine.wire_messages(), baseline_wire);
+    assert_eq!(engine.window().first_active_turn, baseline_first);
+}
+
+#[test]
+fn law_ii_tier2_emergency_compaction_stubs_oldest_tool_outputs_preserving_pairings() {
+    let policy = CorePolicy {
+        max_context: 4000,
+        reserve_tokens: 500, // budget = 3500, high = 2975, low = 1925
+        tools_enabled: true,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(policy);
+
+    let e1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "inspect big outputs in one turn".to_string(),
+        },
+    );
+    let op1 = match e1.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+
+    // Round 1 tool output (~4500 bytes ~ 1500 tokens): under 2975 high watermark
+    let e2 = engine.step(
+        2,
+        CoreInput::CompletionFinished {
+            op_id: op1,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "c_old_1".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"one.txt"}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let top1 = e2
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .unwrap();
+    let old_payload = "A".repeat(4500);
+    let e3 = engine.step(
+        3,
+        CoreInput::ToolFinished {
+            op_id: top1,
+            call_id: "c_old_1".to_string(),
+            ok: true,
+            output_for_api: old_payload.clone(),
+            preview: None,
+            error_code: None,
+            duration_ms: 1,
+            shadow_id: None,
+            mutation_applied: false,
+            workspace_fingerprint: None,
+        },
+    );
+    assert!(
+        !e3.iter()
+            .any(|e| matches!(e, CoreEffect::ContextCompacted { .. })),
+        "single tool output below high watermark must not compact"
+    );
+    let op2 = e3
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::StartCompletion { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .unwrap();
+
+    // Round 2 tool output (~3600 bytes ~ 1200 tokens): pushes total single-turn prompt > 3500 budget
+    let e4 = engine.step(
+        4,
+        CoreInput::CompletionFinished {
+            op_id: op2,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "c_new_2".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"two.txt"}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let top2 = e4
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .unwrap();
+    let new_payload = "B".repeat(3600);
+    let e5 = engine.step(
+        5,
+        CoreInput::ToolFinished {
+            op_id: top2,
+            call_id: "c_new_2".to_string(),
+            ok: true,
+            output_for_api: new_payload.clone(),
+            preview: None,
+            error_code: None,
+            duration_ms: 1,
+            shadow_id: None,
+            mutation_applied: false,
+            workspace_fingerprint: None,
+        },
+    );
+
+    assert!(e5.iter().any(|e| matches!(
+        e,
+        CoreEffect::ContextCompacted {
+            dropped_turns: 0,
+            stubbed_tool_outputs,
+        } if *stubbed_tool_outputs >= 1
+    )));
+    assert_eq!(engine.window().first_active_turn, 0);
+
+    // Oldest completed tool payload is stubbed; newest remains intact; 1-to-1 tool_call_id pairings preserved
+    let r1_rec = &engine.turns()[0].rounds[0].tools[0];
+    let r2_rec = &engine.turns()[0].rounds[1].tools[0];
+    assert_eq!(r1_rec.stubbed_original_bytes, Some(old_payload.len()));
+    assert!(
+        r1_rec
+            .output_for_api
+            .as_deref()
+            .is_some_and(|s| s.contains("[compacted tool output: tool=read_file, call_id=c_old_1,"))
+    );
+    assert!(r2_rec.stubbed_original_bytes.is_none());
+    assert_eq!(r2_rec.output_for_api.as_deref(), Some(new_payload.as_str()));
+
+    let wire = engine.wire_messages();
+    let assistant_tc_ids: Vec<&str> = wire
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| m.tool_calls.as_deref().unwrap_or(&[]))
+        .map(|tc| tc.id.as_str())
+        .collect();
+    let tool_msg_ids: Vec<&str> = wire
+        .iter()
+        .filter(|m| m.role == "tool")
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(assistant_tc_ids, vec!["c_old_1", "c_new_2"]);
+    assert_eq!(tool_msg_ids, vec!["c_old_1", "c_new_2"]);
+}
+
+#[test]
+fn law_ii_cancelling_refuses_new_turns_and_drops_stale_op_ids() {
+    let mut engine = Engine::new(CorePolicy {
+        execution_mode: ExecutionMode::Shadow,
+        ..Default::default()
+    });
+    let e1 = engine.step(
+        1,
+        CoreInput::SubmitUserPrompt {
+            prompt: "start work".to_string(),
+        },
+    );
+    let comp_op1 = match e1.as_slice() {
+        [CoreEffect::StartCompletion { op_id, .. }] => *op_id,
+        other => panic!("expected StartCompletion, got {other:?}"),
+    };
+    let e2 = engine.step(
+        2,
+        CoreInput::CompletionFinished {
+            op_id: comp_op1,
+            outcome: CompletionOutcome {
+                content: String::new(),
+                reasoning_content: String::new(),
+                tool_calls: vec![ApiToolCall {
+                    id: "c1".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "write_file".to_string(),
+                        arguments: r#"{"path":"a.txt","content":"hi"}"#.to_string(),
+                    },
+                }],
+                finish_reason: "tool_calls".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 5,
+            },
+        },
+    );
+    let tool_op = e2
+        .iter()
+        .find_map(|e| match e {
+            CoreEffect::ExecuteTool { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .unwrap();
+
+    // Cancel transitions into Cancelling { pending_reap: {tool_op} }
+    let cancel_eff = engine.step(3, CoreInput::Cancel);
+    assert!(matches!(
+        cancel_eff.as_slice(),
+        [CoreEffect::CancelOp { op_id }] if *op_id == tool_op
+    ));
+    assert!(matches!(
+        engine.phase(),
+        EnginePhase::Cancelling { pending_reap } if pending_reap.contains(&tool_op)
+    ));
+
+    // Before OpReaped: refuse new mutating turns / commit / revert commands
+    for blocked in [
+        CoreInput::SubmitUserPrompt {
+            prompt: "new mutating turn".to_string(),
+        },
+        CoreInput::RequestCommit {
+            message: "premature commit".to_string(),
+        },
+        CoreInput::RequestRevert,
+    ] {
+        let refused = engine.step(4, blocked);
+        assert!(
+            matches!(refused.as_slice(), [CoreEffect::EmitNotice { .. }]),
+            "expected EmitNotice refusal while Cancelling, got {refused:?}"
+        );
+        assert!(matches!(engine.phase(), EnginePhase::Cancelling { .. }));
+    }
+    assert_eq!(engine.turns().len(), 1);
+
+    // Stale / inactive OpIds and non-reap inputs for active OpIds are dropped cleanly before OpReaped
+    let unknown_op = OpId::new(9999);
+    for stale in [
+        CoreInput::CompletionFinished {
+            op_id: comp_op1,
+            outcome: CompletionOutcome {
+                content: "stale".to_string(),
+                reasoning_content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 1,
+            },
+        },
+        CoreInput::OpReaped { op_id: unknown_op },
+        CoreInput::ToolFinished {
+            op_id: unknown_op,
+            call_id: "c1".to_string(),
+            ok: true,
+            output_for_api: "{}".to_string(),
+            preview: None,
+            error_code: None,
+            duration_ms: 1,
+            shadow_id: None,
+            mutation_applied: true,
+            workspace_fingerprint: None,
+        },
+        CoreInput::ToolFinished {
+            op_id: tool_op,
+            call_id: "c1".to_string(),
+            ok: true,
+            output_for_api: "{}".to_string(),
+            preview: None,
+            error_code: None,
+            duration_ms: 1,
+            shadow_id: None,
+            mutation_applied: true,
+            workspace_fingerprint: None,
+        },
+    ] {
+        assert!(
+            engine.step(5, stale).is_empty(),
+            "stale/non-reap OpId input must be dropped while Cancelling"
+        );
+        assert!(matches!(engine.phase(), EnginePhase::Cancelling { .. }));
+    }
+
+    // Reap active op -> returns to Idle, and later stale OpId inputs remain dropped while new turn succeeds
+    let reaped = engine.step(6, CoreInput::OpReaped { op_id: tool_op });
+    assert!(reaped.iter().any(|e| matches!(
+        e,
+        CoreEffect::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }
+    )));
+    assert_eq!(*engine.phase(), EnginePhase::Idle);
+
+    assert!(
+        engine
+            .step(
+                7,
+                CoreInput::ToolFinished {
+                    op_id: tool_op,
+                    call_id: "c1".to_string(),
+                    ok: true,
+                    output_for_api: "{}".to_string(),
+                    preview: None,
+                    error_code: None,
+                    duration_ms: 1,
+                    shadow_id: None,
+                    mutation_applied: false,
+                    workspace_fingerprint: None,
+                }
+            )
+            .is_empty()
+    );
+
+    let next_turn = engine.step(
+        8,
+        CoreInput::SubmitUserPrompt {
+            prompt: "after reap".to_string(),
+        },
+    );
+    assert!(matches!(
+        next_turn.as_slice(),
+        [CoreEffect::StartCompletion { .. }]
+    ));
+}
+
+// ============================================================================
+// LAW III — Non-Disturbance, SafeDir & Two-Tier Workspace Reality
+// ============================================================================
+
+#[test]
+fn law_iii_safedir_symlink_cycle_escape_and_read_file_pagination() {
+    let outer = TempDir::new().expect("outer tempdir");
+    let outer_root = fs::canonicalize(outer.path()).expect("canon outer");
+    fs::write(outer_root.join("secret.txt"), "top-secret\n").expect("write outside secret");
+
+    let ws_root = outer_root.join("ws");
+    fs::create_dir_all(ws_root.join("sub")).expect("create sub");
+    fs::write(ws_root.join("sub/ok.txt"), "needle inside regular file\n").expect("write ok.txt");
+    symlink(outer_root.join("secret.txt"), ws_root.join("escape.txt")).expect("symlink escape");
+    symlink(ws_root.join("sub"), ws_root.join("sub_link")).expect("symlink dir");
+    symlink(ws_root.join("loop_b"), ws_root.join("loop_a")).expect("symlink cycle a");
+    symlink(ws_root.join("loop_a"), ws_root.join("loop_b")).expect("symlink cycle b");
+
+    // SafeDir direct traversal / symlink escape rejection
+    let safe_ws = SafeDir::open_root(&ws_root).expect("SafeDir::open_root");
+    assert!(safe_ws.open_subdir("sub_link").is_err());
+
+    let xdg = IsolatedXdg::new();
+    let mut ws = UnmanagedWorkspace::open(
+        &ws_root,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            unmanaged_roots: Some(xdg.unmanaged_roots()),
+            ..Default::default()
+        },
+    )
+    .expect("open unmanaged");
+
+    // Symlink & parent traversal reads and writes fail cleanly
+    for path in ["escape.txt", "../secret.txt", "sub_link/ok.txt"] {
+        let r = ws.execute_tool(
+            "read_file",
+            &json!({"path": path}).to_string(),
+            &ToolContext::default(),
+        );
+        assert!(!r.ok, "read_file on {path} must fail");
+        let w = ws.execute_tool(
+            "write_file",
+            &json!({"path": path, "content": "pwn"}).to_string(),
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            },
+        );
+        assert!(!w.ok, "write_file on {path} must fail");
+    }
+    assert_eq!(
+        fs::read_to_string(outer_root.join("secret.txt")).unwrap(),
+        "top-secret\n"
+    );
+
+    // FIFO (mkfifo) refuses immediately without blocking via O_NONBLOCK + RegularFile check
+    let fifo_path = ws_root.join("pipe.fifo");
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success());
+
+    let ws_root_fifo = ws_root.clone();
+    let (fifo_tx, fifo_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let safe_fifo_ws = SafeDir::open_root(&ws_root_fifo).expect("SafeDir::open_root");
+        let read_err =
+            read_file_safe_with_limit(&safe_fifo_ws, &json!({"path": "pipe.fifo"}), None, 65_536)
+                .unwrap_err();
+        let write_err = write_file_safe(&safe_fifo_ws, "pipe.fifo", "blocked", None).unwrap_err();
+        let grep_err = grep_safe_with_limit(
+            &safe_fifo_ws,
+            &json!({"path": "pipe.fifo", "query": "x"}),
+            50,
+        )
+        .unwrap_err();
+        let _ = fifo_tx.send(
+            matches!(read_err, WorkspaceError::NotRegularFile(_))
+                && matches!(write_err, WorkspaceError::NotRegularFile(_))
+                && matches!(grep_err, WorkspaceError::NotRegularFile(_)),
+        );
+    });
+    assert!(
+        fifo_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("FIFO read/write/grep must not hang"),
+        "expected WorkspaceError::NotRegularFile on FIFO"
+    );
+    let fifo_read = ws.execute_tool(
+        "read_file",
+        r#"{"path":"pipe.fifo"}"#,
+        &ToolContext::default(),
+    );
+    assert!(!fifo_read.ok);
+    assert_eq!(fifo_read.error_code.as_deref(), Some("not_regular_file"));
+
+    // glob & grep complete cleanly despite symlink cycle and FIFO
+    let g_res = glob_safe(&safe_ws, &json!({"pattern": "**/*.txt"})).expect("glob_safe");
+    let g_val: Value = serde_json::from_str(&g_res.output_for_api).unwrap();
+    let matches = g_val["matches"].as_array().unwrap();
+    assert!(matches.iter().any(|m| m.as_str() == Some("sub/ok.txt")));
+    assert!(!matches.iter().any(|m| m.as_str() == Some("escape.txt")));
+
+    let grep_res = grep_safe_with_limit(&safe_ws, &json!({"query": "needle"}), 50).expect("grep");
+    let grep_val: Value = serde_json::from_str(&grep_res.output_for_api).unwrap();
+    assert_eq!(grep_val["matches"].as_array().unwrap().len(), 1);
+
+    // read_file > 64 KiB pagination & truncation notice (900 lines * ~210 bytes > 180 KiB)
+    let mut big = String::new();
+    for i in 1..=900 {
+        big.push_str(&format!("line-{i:04}: {}\n", "a".repeat(200)));
+    }
+    assert!(big.len() > 180 * 1024);
+    fs::write(ws_root.join("big.txt"), &big).expect("write big.txt");
+    let expected_sha = format!("{:x}", Sha256::digest(big.as_bytes()));
+
+    let (page1, _, _) =
+        read_file_safe_with_limit(&safe_ws, &json!({"path": "big.txt"}), None, 65_536)
+            .expect("read page 1");
+    let p1: Value = serde_json::from_str(&page1.output_for_api).unwrap();
+    assert_eq!(p1["sha256"], expected_sha);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["total_lines"], 900);
+    assert_eq!(p1["next_start_line"], 201);
+
+    // Single huge window exceeding 64 KiB byte cap sets output_truncated = true
+    let (capped, _, _) = read_file_safe_with_limit(
+        &safe_ws,
+        &json!({"path": "big.txt", "start_line": 1, "max_lines": 900}),
+        None,
+        65_536,
+    )
+    .expect("read capped window");
+    let c_val: Value = serde_json::from_str(&capped.output_for_api).unwrap();
+    assert_eq!(c_val["output_truncated"], true);
+    assert_eq!(c_val["has_more"], true);
+    assert!(c_val["next_start_line"].as_u64().unwrap() > 1);
+
+    // Page forward using next_start_line until EOF (has_more == false)
+    let mut cursor = c_val["next_start_line"].as_u64().unwrap();
+    let mut reached_eof = false;
+    for _ in 0..10 {
+        let (page, _, _) = read_file_safe_with_limit(
+            &safe_ws,
+            &json!({"path": "big.txt", "start_line": cursor, "max_lines": 500}),
+            None,
+            65_536,
+        )
+        .expect("read subsequent page");
+        let pv: Value = serde_json::from_str(&page.output_for_api).unwrap();
+        if pv["has_more"] == false {
+            assert_eq!(pv["end_line"], 900);
+            reached_eof = true;
+            break;
+        }
+        cursor = pv["next_start_line"].as_u64().unwrap();
+    }
+    assert!(reached_eof, "pagination must cleanly reach EOF");
+}
+
+#[test]
+fn law_iii_governed_uninitialized_and_live_diverged_fail_closed() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canon");
+    let law_toml = "[law]\nprotect = [\"tests\"]\nignore_names = [\".git\", \"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+
+    // 1. GovernedUninitialized: lenrek.toml present, .lenrek absent
+    let uninit = root.join("uninit");
+    fs::create_dir_all(uninit.join("src")).unwrap();
+    fs::write(uninit.join("lenrek.toml"), law_toml).unwrap();
+    fs::write(uninit.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    assert_eq!(
+        detect_workspace_state(&uninit).unwrap(),
+        WorkspaceState::GovernedUninitialized
+    );
+    let mut ws_uninit = open_workspace(&uninit, WorkspaceConfig::default()).unwrap();
+    assert_eq!(ws_uninit.state(), WorkspaceState::GovernedUninitialized);
+    assert!(
+        ws_uninit
+            .execute_tool(
+                "read_file",
+                r#"{"path":"src/main.rs"}"#,
+                &ToolContext::default()
+            )
+            .ok
+    );
+    let write_fail = ws_uninit.execute_tool(
+        "write_file",
+        r#"{"path":"src/main.rs","content":"hack"}"#,
+        &ToolContext {
+            turn_id: TurnId::new(1),
+            ..Default::default()
+        },
+    );
+    assert!(!write_fail.ok);
+    assert_eq!(
+        write_fail.error_code.as_deref(),
+        Some("governed_uninitialized")
+    );
+    assert!(
+        write_fail.output_for_api.contains("lenrek init"),
+        "write_fail.output_for_api must instruct `lenrek init`: {}",
+        write_fail.output_for_api
+    );
+    assert!(!uninit.join(".lenrek").exists());
+    assert!(!uninit.join(".len").exists());
+
+    let xdg = IsolatedXdg::new();
+    let status_out = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&uninit)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(i32::from(EXIT_OK)));
+    let st_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(st_json["workspace"]["state"], "governed-uninitialized");
+    assert!(!uninit.join(".lenrek").exists());
+
+    let uninit_rev = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&uninit)
+        .args(["revert", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(uninit_rev.status.code(), Some(i32::from(EXIT_GATE)));
+    let uninit_rev_json: Value = serde_json::from_slice(&uninit_rev.stdout).unwrap();
+    assert_eq!(uninit_rev_json["schema_version"], 1);
+    assert_eq!(uninit_rev_json["ok"], false);
+    assert_eq!(uninit_rev_json["exit_code"], i32::from(EXIT_GATE));
+    assert_eq!(uninit_rev_json["error"]["is_gate_error"], true);
+    assert_eq!(uninit_rev_json["error"]["code"], "governed_uninitialized");
+    assert!(!uninit.join(".lenrek").exists());
+
+    // 2. LiveDiverged (live drift AND corrupt WAL)
+    let diverged = root.join("diverged");
+    fs::create_dir_all(diverged.join("src")).unwrap();
+    fs::write(diverged.join("src/main.rs"), "fn main() {}\n").unwrap();
+    init_governed_repo(&diverged, law_toml, 0, vec!["ok"]);
+    fs::write(
+        diverged.join("src/main.rs"),
+        "fn main() { /* tampered */ }\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        detect_workspace_state(&diverged).unwrap(),
+        WorkspaceState::LiveDiverged
+    );
+    let head_before = fs::read_to_string(diverged.join(".lenrek/HEAD")).unwrap();
+    let mut ws_div = open_workspace(&diverged, WorkspaceConfig::default()).unwrap();
+    assert!(
+        ws_div
+            .execute_tool(
+                "read_file",
+                r#"{"path":"src/main.rs"}"#,
+                &ToolContext::default()
+            )
+            .ok
+    );
+    let div_write = ws_div.execute_tool(
+        "write_file",
+        r#"{"path":"src/main.rs","content":"x"}"#,
+        &ToolContext {
+            turn_id: TurnId::new(1),
+            ..Default::default()
+        },
+    );
+    assert!(!div_write.ok);
+    assert_eq!(div_write.error_code.as_deref(), Some("live_diverged"));
+    assert_eq!(
+        fs::read_to_string(diverged.join(".lenrek/HEAD")).unwrap(),
+        head_before
+    );
+    let div_rev = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&diverged)
+        .args(["revert", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(div_rev.status.code(), Some(i32::from(EXIT_GATE)));
+    let div_rev_json: Value = serde_json::from_slice(&div_rev.stdout).unwrap();
+    assert_eq!(div_rev_json["schema_version"], 1);
+    assert_eq!(div_rev_json["ok"], false);
+    assert_eq!(div_rev_json["exit_code"], i32::from(EXIT_GATE));
+    assert_eq!(div_rev_json["error"]["is_gate_error"], true);
+    assert_eq!(div_rev_json["error"]["code"], "live_diverged");
+    assert_eq!(
+        fs::read_to_string(diverged.join(".lenrek/HEAD")).unwrap(),
+        head_before
+    );
+
+    let wal_div = root.join("wal_div");
+    fs::create_dir_all(wal_div.join("src")).unwrap();
+    fs::write(wal_div.join("src/main.rs"), "fn main() {}\n").unwrap();
+    init_governed_repo(&wal_div, law_toml, 0, vec!["ok"]);
+    fs::write(wal_div.join(".lenrek/WAL"), "{\"corrupt\": ").unwrap();
+    assert_eq!(
+        inspect_workspace(&wal_div).unwrap().state,
+        WorkspaceState::LiveDiverged
+    );
+    let mut ws_wal = open_workspace(&wal_div, WorkspaceConfig::default()).unwrap();
+    let wal_write = ws_wal.execute_tool(
+        "write_file",
+        r#"{"path":"src/main.rs","content":"x"}"#,
+        &ToolContext {
+            turn_id: TurnId::new(1),
+            ..Default::default()
+        },
+    );
+    assert!(!wal_write.ok);
+    assert_eq!(wal_write.error_code.as_deref(), Some("live_diverged"));
+    assert!(wal_div.join(".lenrek/WAL").exists());
+    let wal_rev = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&wal_div)
+        .args(["revert", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(wal_rev.status.code(), Some(i32::from(EXIT_GATE)));
+    let wal_rev_json: Value = serde_json::from_slice(&wal_rev.stdout).unwrap();
+    assert_eq!(wal_rev_json["schema_version"], 1);
+    assert_eq!(wal_rev_json["ok"], false);
+    assert_eq!(wal_rev_json["exit_code"], i32::from(EXIT_GATE));
+    assert_eq!(wal_rev_json["error"]["is_gate_error"], true);
+    assert_eq!(wal_rev_json["error"]["code"], "live_diverged");
+    assert!(wal_div.join(".lenrek/WAL").exists());
+}
+
+fn collect_dir_tree_bytes(dir: &Path) -> BTreeSet<(PathBuf, Vec<u8>)> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur).expect("read_dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+            let meta = fs::symlink_metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.insert((rel, fs::read(&path).expect("read file bytes")));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn law_iii_governed_plain_chat_and_readonly_tools_zero_probes_zero_shadow() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canon");
+    let ws_path = root.join("repo");
+    fs::create_dir_all(ws_path.join("src")).unwrap();
+    fs::create_dir_all(ws_path.join("tests")).unwrap();
+    fs::write(
+        ws_path.join("src/lib.rs"),
+        "pub fn answer() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    fs::write(ws_path.join("tests/spec.rs"), "// protected test\n").unwrap();
+
+    let marker = root.join("probe_canary.marker");
+    let law_toml = format!(
+        "[law]\nprotect = [\"tests\"]\nignore_names = [\".git\", \"target\"]\nrw_allow = [\"{}\"]\n[[invariant]]\nname = \"canary\"\ncmd = [\"sh\", \"-c\", \"touch {}\"]\nweight = 10\n",
+        root.display(),
+        marker.display()
+    );
+    init_governed_repo(&ws_path, &law_toml, 0, vec!["canary"]);
+    let lenrek_snapshot_before = collect_dir_tree_bytes(&ws_path.join(".lenrek"));
+
+    // 1. In-process GovernedWorkspace read-only tools create zero shadow W' and execute zero probes
+    let mut ws = GovernedWorkspace::open(
+        &ws_path,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            trust_law: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (tool, args) in [
+        ("list_dir", r#"{"path":"."}"#),
+        ("read_file", r#"{"path":"src/lib.rs"}"#),
+        ("glob", r#"{"pattern":"**/*.rs"}"#),
+        ("grep", r#"{"query":"answer"}"#),
+    ] {
+        let res = ws.execute_tool(tool, args, &ToolContext::default());
+        assert!(res.ok, "{tool} failed: {}", res.output_for_api);
+        assert!(!res.mutation_applied);
+        assert!(res.shadow_id.is_none());
+        assert!(ws.active_shadow_id().is_none());
+    }
+    let sdiff = ws.execute_tool("shadow_diff", "{}", &ToolContext::default());
+    assert!(sdiff.ok);
+    assert!(
+        sdiff.output_for_api.contains("\"shadow_active\":false"),
+        "unexpected shadow_diff output: {}",
+        sdiff.output_for_api
+    );
+    assert!(ws.active_shadow_id().is_none());
+    assert!(!marker.exists());
+    drop(ws);
+
+    // 2. End-to-end `len` binary plain chat + read-only tools in Governed workspace
+    //    (even with `--mode ask --trust-law`) runs zero probes, creates zero shadow W',
+    //    and leaves `.len` absent and `.lenrek/` byte-for-byte untouched
+    let srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| match t {
+            0 => MockHttpReply::sse(&[
+                &sse_tool_call_chunk(&[
+                    ("c_ls", "list_dir", r#"{"path":"src"}"#),
+                    ("c_rd", "read_file", r#"{"path":"src/lib.rs"}"#),
+                    ("c_gl", "glob", r#"{"pattern":"**/*.rs"}"#),
+                    ("c_gr", "grep", r#"{"query":"answer"}"#),
+                ]),
+                "data: [DONE]",
+            ]),
+            1 => MockHttpReply::sse(&[&sse_text_chunk("inspected read-only"), "data: [DONE]"]),
+            _ => MockHttpReply::sse(&[&sse_text_chunk("plain chat ok"), "data: [DONE]"]),
+        })
+    })
+    .await;
+
+    let xdg = IsolatedXdg::new();
+    for (mode, extra) in [("ask", vec!["--trust-law"]), ("read-only", vec![])] {
+        let mut args = vec![
+            "--mode",
+            mode,
+            "--ephemeral",
+            "--no-stdin",
+            "-p",
+            "inspect repository without modifying anything",
+            "--json",
+        ];
+        args.extend(extra);
+        let out = run_len_with_server(&xdg, &ws_path, &srv.base_url, &args, &[]).await;
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "mode={mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["workspace_state"], "governed");
+        assert!(v["shadow"].is_null(), "shadow must not be created: {v}");
+        assert!(v["committed"].is_null());
+        assert!(
+            !marker.exists(),
+            "probes must not run on read-only/plain chat"
+        );
+        assert!(!ws_path.join(".len").exists());
+        assert_zero_xdg_len_dirs(&xdg);
+        assert_eq!(
+            collect_dir_tree_bytes(&ws_path.join(".lenrek")),
+            lenrek_snapshot_before,
+            ".lenrek must remain byte-for-byte untouched"
+        );
+    }
+
+    let (_ws_dir, _objs, _nodes, chain, _) =
+        load_verified_snapshot(&ws_path).expect("snapshot still verifies");
+    assert_eq!(chain.len(), 1);
+    assert_external_verify_py_if_present(&ws_path);
+}
+
+#[tokio::test]
+async fn law_iii_untrusted_law_probe_gate_amend_pre_probe_and_w_perp_l() {
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canon");
+    let ws_path = root.join("repo");
+    fs::create_dir_all(ws_path.join("src")).unwrap();
+    fs::create_dir_all(ws_path.join("tests")).unwrap();
+    fs::write(ws_path.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    fs::write(ws_path.join("tests/p.rs"), "// protected\n").unwrap();
+
+    let marker = root.join("probe_ran.marker");
+    let law_toml = format!(
+        "[law]\nprotect = [\"tests\"]\nignore_names = [\".git\", \"target\"]\n[[invariant]]\nname = \"marker\"\ncmd = [\"sh\", \"-c\", \"touch {}\"]\nweight = 10\n",
+        marker.display()
+    );
+    init_governed_repo(&ws_path, &law_toml, 0, vec!["marker"]);
+
+    let mut ws = GovernedWorkspace::open(
+        &ws_path,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            trust_law: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // W ⊥ L: WorldStep refuses lenrek.toml, protected paths, and .git/.lenrek
+    for (path, expected_err) in [
+        ("lenrek.toml", "law_orthogonality_violation"),
+        ("tests/p.rs", "law_orthogonality_violation"),
+        (".git/HEAD", "denied_path"),
+        (".lenrek/HEAD", "denied_path"),
+    ] {
+        let res = ws.execute_tool(
+            "write_file",
+            &json!({"path": path, "content": "x"}).to_string(),
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok, "write_file on {path} must fail in WorldStep");
+        assert_eq!(res.error_code.as_deref(), Some(expected_err));
+    }
+
+    // Mutate World path -> stage_governance returns LawAuthNeeded BEFORE running any probe
+    assert!(
+        ws.execute_tool(
+            "write_file",
+            r#"{"path":"src/lib.rs","content":"pub fn v() -> i32 { 2 }\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    let stage_out = ws.stage_governance(GovernanceKind::TurnEnd).unwrap();
+    assert!(
+        matches!(stage_out, StageGovernanceOutcome::LawAuthNeeded { .. }),
+        "expected LawAuthNeeded before probes run, got {stage_out:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "probes MUST NOT run before Law Authorization"
+    );
+
+    // Declining authorization never runs probes
+    let declined = ws.authorize_and_stage(false, None).unwrap_err();
+    assert!(matches!(declined, WorkspaceError::LawAuthDeclined(_)));
+    assert!(!marker.exists());
+
+    // Headless CLI without --trust-law fails closed with EXIT_GATE (3) and never runs probes
+    let xdg = IsolatedXdg::new();
+    let srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[(
+                        "call_1",
+                        "write_file",
+                        r#"{"path":"src/lib.rs","content":"pub fn v() -> i32 { 9 }\n"}"#,
+                    )]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("updated"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    let out = run_len_with_server(
+        &xdg,
+        &ws_path,
+        &srv.base_url,
+        &["--mode", "auto", "--no-stdin", "-p", "update", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_GATE)));
+    assert!(
+        !marker.exists(),
+        "headless run without --trust-law must not run probes"
+    );
+    let cli_v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_v["schema_version"], 1);
+    assert_eq!(cli_v["ok"], false);
+    assert_eq!(cli_v["exit_code"], i32::from(EXIT_GATE));
+
+    // /amend pre-probe confirmation gate + inverted write mask
+    ws.discard_shadow(ws.active_shadow_id().unwrap()).unwrap();
+    ws.enter_amend_mode().unwrap();
+    let world_in_amend = ws.execute_tool(
+        "write_file",
+        r#"{"path":"src/lib.rs","content":"blocked"}"#,
+        &ToolContext {
+            turn_id: TurnId::new(2),
+            ..Default::default()
+        },
+    );
+    assert!(!world_in_amend.ok);
+    assert_eq!(
+        world_in_amend.error_code.as_deref(),
+        Some("law_orthogonality_violation")
+    );
+
+    assert!(
+        ws.execute_tool(
+            "write_file",
+            &json!({"path": "lenrek.toml", "content": format!("{law_toml}# amended\n")})
+                .to_string(),
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    let staged_amend = ws.stage_amend().unwrap();
+    assert!(!marker.exists(), "stage_amend must not run probes");
+    let amend_declined = ws
+        .commit_amend(staged_amend.proposal_id, false, "reject", None)
+        .unwrap_err();
+    assert!(matches!(amend_declined, WorkspaceError::LawAuthDeclined(_)));
+    assert!(
+        !marker.exists(),
+        "declining commit_amend must never run probes"
+    );
+}
+
+#[tokio::test]
+async fn law_iii_run_command_actor_confinement_and_p_w_prime_restore() {
+    if !sandbox_ready() {
+        eprintln!("SKIPPING sandboxed run_command test: userns/openat2/landlock unavailable");
+        return;
+    }
+    eprintln!("sandbox_ready=true: running confined Profile::Actor P(W') restore test");
+
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canon");
+    let ws_path = root.join("repo");
+    let outside_rw = root.join("outside_rw");
+    fs::create_dir_all(ws_path.join("src")).unwrap();
+    fs::create_dir_all(ws_path.join("tests")).unwrap();
+    fs::create_dir_all(&outside_rw).unwrap();
+    fs::write(ws_path.join("src/app.txt"), "hello\n").unwrap();
+    fs::write(ws_path.join("tests/guard.txt"), "protected-guard\n").unwrap();
+
+    let law_toml = format!(
+        "[law]\ntimeout_secs = 30\ncollapse = \"auto\"\nprotect = [\"tests\", \"protected_new\"]\nignore_names = [\".git\", \"target\"]\nrw_allow = [\"{}\"]\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+        outside_rw.display()
+    );
+    init_governed_repo(&ws_path, &law_toml, 0, vec!["ok"]);
+
+    let secret_env = "len-actor-env-secret-must-never-leak";
+    let srv_port = Arc::new(Mutex::new(String::new()));
+    let srv_port_handler = Arc::clone(&srv_port);
+    let outside_escape_file = outside_rw.join("escaped.txt");
+    let outside_escape_cmd = format!("echo escaped > {}", outside_escape_file.display());
+    let srv = spawn_mock_server(move |method, path, turn_idx| {
+        let port = srv_port_handler.lock().unwrap().clone();
+        let outside_cmd = outside_escape_cmd.clone();
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                let net_cmd = format!(
+                    "sh -c 'if command -v python3 >/dev/null 2>&1; then python3 -c \"import socket; s=socket.socket(); s.settimeout(1); s.connect((\\\"127.0.0.1\\\", {port}))\"; else exit 77; fi'"
+                );
+                let args_c5 = json!({"command": outside_cmd}).to_string();
+                let args_c6 = json!({"command": net_cmd}).to_string();
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[
+                        (
+                            "c1",
+                            "run_command",
+                            r#"{"command":"mkdir -p protected_new && echo pwn > protected_new/evil.txt"}"#,
+                        ),
+                        (
+                            "c2",
+                            "run_command",
+                            r#"{"command":"echo pwn > tests/guard.txt"}"#,
+                        ),
+                        (
+                            "c3",
+                            "run_command",
+                            r#"{"command":"mkdir -p .git && echo pwn > .git/HEAD"}"#,
+                        ),
+                        (
+                            "c4",
+                            "run_command",
+                            r#"{"command":"sh -c 'printenv LEN_API_KEY || echo UNSET'"}"#,
+                        ),
+                        ("c5", "run_command", &args_c5),
+                        ("c6", "run_command", &args_c6),
+                    ]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("verified confinement"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+    {
+        let port_str = srv
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .to_string();
+        *srv_port.lock().unwrap() = port_str;
+    }
+
+    let xdg = IsolatedXdg::new();
+    let out = run_len_with_server(
+        &xdg,
+        &ws_path,
+        &srv.base_url,
+        &[
+            "--mode",
+            "auto",
+            "--trust-law",
+            "--no-stdin",
+            "-p",
+            "run confined commands",
+            "--json",
+        ],
+        &[("LEN_API_KEY", secret_env)],
+    )
+    .await;
+
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let recorded = srv.recorded_completions.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    let msgs = recorded[1]["messages"].as_array().unwrap();
+    let tool_msgs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("tool"))
+        .collect();
+    assert_eq!(tool_msgs.len(), 6);
+
+    let t1 = tool_msgs[0]["content"].as_str().unwrap();
+    assert!(t1.contains("law_orthogonality_violation"), "t1={t1}");
+    assert!(t1.contains("protected_new/evil.txt"), "t1={t1}");
+
+    let t2 = tool_msgs[1]["content"].as_str().unwrap();
+    assert!(!t2.contains("law_orthogonality_violation"), "t2={t2}");
+    assert!(
+        t2.contains("\"ok\":false") && t2.to_ascii_lowercase().contains("read-only file system"),
+        "RO bind-mount must deny tests/guard.txt write in kernel before post-command restore: t2={t2}"
+    );
+
+    let t3 = tool_msgs[2]["content"].as_str().unwrap();
+    assert!(t3.contains("law_orthogonality_violation"), "t3={t3}");
+
+    let t4 = tool_msgs[3]["content"].as_str().unwrap();
+    assert!(t4.contains("UNSET"), "t4={t4}");
+    assert!(!t4.contains(secret_env));
+
+    let t5 = tool_msgs[4]["content"].as_str().unwrap();
+    assert!(
+        t5.contains("\"ok\":false"),
+        "Profile::Actor must ignore [law].rw_allow via Landlock: t5={t5}"
+    );
+    assert!(!outside_rw.join("escaped.txt").exists());
+
+    let t6 = tool_msgs[5]["content"].as_str().unwrap();
+    assert!(
+        t6.contains("\"ok\":false"),
+        "CLONE_NEWNET must block host loopback TCP connect from Profile::Actor: t6={t6}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(ws_path.join("tests/guard.txt")).unwrap(),
+        "protected-guard\n"
+    );
+    assert!(!ws_path.join("protected_new").exists());
+    assert!(!ws_path.join(".git").exists());
+    assert!(!ws_path.join(".len").exists());
+    assert!(load_verified_snapshot(&ws_path).is_ok());
+}
+
+#[test]
+fn law_iii_unmanaged_exdev_free_apply_and_cas_revert() {
+    let xdg = IsolatedXdg::new_cross_mount();
+    let ws_tmp = TempDir::new().expect("ws tmp");
+    let ws_root = fs::canonicalize(ws_tmp.path()).expect("canon ws");
+    fs::write(ws_root.join("existing.txt"), "before\n").unwrap();
+    fs::write(ws_root.join("old.txt"), "remove-me\n").unwrap();
+
+    let mut ws = UnmanagedWorkspace::open(
+        &ws_root,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            unmanaged_roots: Some(xdg.unmanaged_roots()),
+            ..Default::default()
+        },
+    )
+    .expect("open unmanaged");
+
+    assert!(
+        ws.execute_tool(
+            "write_file",
+            r#"{"path":"created.txt","content":"hello\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    assert!(
+        ws.execute_tool(
+            "edit_file",
+            r#"{"path":"existing.txt","edits":[{"old_text":"before","new_text":"after"}]}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    assert!(
+        ws.execute_tool(
+            "delete_file",
+            r#"{"path":"old.txt"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+
+    let StageGovernanceOutcome::ProposalStaged(prop) =
+        ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+    else {
+        panic!("expected ProposalStaged");
+    };
+    let tag_path = xdg.cache.join("len/CACHEDIR.TAG");
+    assert!(
+        tag_path.is_file(),
+        "expected CACHEDIR.TAG at {}",
+        tag_path.display()
+    );
+    assert_eq!(
+        fs::metadata(&tag_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(&tag_path)
+            .unwrap()
+            .starts_with("Signature: 8a477f597d28d172789f06886806bc55\n")
+    );
+    let committed = ws.commit_proposal(prop.proposal_id, "apply").unwrap();
+    assert_eq!(committed.changed_files, 3);
+    assert!(!ws_root.join(".lenrek").exists());
+    assert!(!ws_root.join(".len").exists());
+    assert_eq!(
+        fs::read_to_string(ws_root.join("created.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_root.join("existing.txt")).unwrap(),
+        "after\n"
+    );
+    assert!(!ws_root.join("old.txt").exists());
+
+    // Clean CAS revert restores original files and removes created.txt
+    let rev1 = ws.stage_revert().unwrap();
+    assert!(rev1.cas_drifted_paths.is_empty());
+    ws.commit_revert(&rev1.expected_head, false).unwrap();
+    assert!(!ws_root.join("created.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws_root.join("existing.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_root.join("old.txt")).unwrap(),
+        "remove-me\n"
+    );
+
+    // Commit another edit, drift externally on live disk, then verify fail-closed revert vs --force
+    assert!(
+        ws.execute_tool(
+            "edit_file",
+            r#"{"path":"existing.txt","edits":[{"old_text":"before","new_text":"v2"}]}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                ..Default::default()
+            }
+        )
+        .ok
+    );
+    let StageGovernanceOutcome::ProposalStaged(prop2) =
+        ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+    else {
+        panic!("expected ProposalStaged");
+    };
+    ws.commit_proposal(prop2.proposal_id, "v2").unwrap();
+    fs::write(ws_root.join("existing.txt"), "external-drift\n").unwrap();
+
+    let rev_drift = ws.stage_revert().unwrap();
+    assert_eq!(
+        rev_drift.cas_drifted_paths,
+        vec!["existing.txt".to_string()]
+    );
+    assert!(matches!(
+        ws.commit_revert(&rev_drift.expected_head, false)
+            .unwrap_err(),
+        WorkspaceError::CasConflict(_)
+    ));
+    assert_eq!(
+        fs::read_to_string(ws_root.join("existing.txt")).unwrap(),
+        "external-drift\n"
+    );
+
+    // CLI revert fails closed exit 3 without --force, succeeds exit 0 with --force
+    let cli_fail = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&ws_root)
+        .args(["revert", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_fail.status.code(), Some(i32::from(EXIT_GATE)));
+    let fail_json: Value = serde_json::from_slice(&cli_fail.stdout).unwrap();
+    assert_eq!(fail_json["error"]["code"], "cas_conflict");
+
+    let cli_force = xdg
+        .command()
+        .args(["--workspace"])
+        .arg(&ws_root)
+        .args(["revert", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_force.status.code(), Some(i32::from(EXIT_OK)));
+    assert_eq!(
+        fs::read_to_string(ws_root.join("existing.txt")).unwrap(),
+        "before\n"
+    );
+}
+
+#[tokio::test]
+async fn law_iii_read_set_stale_file_read_drift_detection() {
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+    fs::write(ws_root.join("a.txt"), "original\n").unwrap();
+
+    let mut uws = UnmanagedWorkspace::open(
+        &ws_root,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            unmanaged_roots: Some(xdg.unmanaged_roots()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = ToolContext {
+        turn_id: TurnId::new(1),
+        ..Default::default()
+    };
+
+    // 1. External size + content + mtime drift -> stale_file_read
+    assert!(
+        uws.execute_tool("read_file", r#"{"path":"a.txt"}"#, &ToolContext::default())
+            .ok
+    );
+    fs::write(ws_root.join("a.txt"), "external-edit-longer\n").unwrap();
+    let stale_size = uws.execute_tool(
+        "edit_file",
+        r#"{"path":"a.txt","edits":[{"old_text":"original","new_text":"mine"}]}"#,
+        &ctx,
+    );
+    assert!(!stale_size.ok);
+    assert_eq!(stale_size.error_code.as_deref(), Some("stale_file_read"));
+    assert!(uws.active_shadow_id().is_none());
+
+    // 2. Re-read then rewrite with identical size but different sha256 -> stale_file_read
+    assert!(
+        uws.execute_tool("read_file", r#"{"path":"a.txt"}"#, &ToolContext::default())
+            .ok
+    );
+    fs::write(ws_root.join("a.txt"), "external-edit-DIFF01\n").unwrap();
+    let stale_sha = uws.execute_tool(
+        "edit_file",
+        r#"{"path":"a.txt","edits":[{"old_text":"longer","new_text":"mine"}]}"#,
+        &ctx,
+    );
+    assert!(!stale_sha.ok);
+    assert_eq!(stale_sha.error_code.as_deref(), Some("stale_file_read"));
+
+    // 3. Re-read then advance mtime_ns with identical size & sha256 -> stale_file_read
+    assert!(
+        uws.execute_tool("read_file", r#"{"path":"a.txt"}"#, &ToolContext::default())
+            .ok
+    );
+    let f = fs::File::options()
+        .write(true)
+        .open(ws_root.join("a.txt"))
+        .unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(10))
+        .unwrap();
+    drop(f);
+    let stale_mtime = uws.execute_tool(
+        "edit_file",
+        r#"{"path":"a.txt","edits":[{"old_text":"DIFF01","new_text":"mine"}]}"#,
+        &ctx,
+    );
+    assert!(!stale_mtime.ok);
+    assert_eq!(stale_mtime.error_code.as_deref(), Some("stale_file_read"));
+
+    // 4. Governed HEAD drift check (when sandbox is ready): advance HEAD via `len` binary WorldStep
+    if sandbox_ready() {
+        let g_tmp = TempDir::new().unwrap();
+        let g_root = fs::canonicalize(g_tmp.path()).unwrap();
+        fs::create_dir_all(g_root.join("src")).unwrap();
+        fs::write(g_root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        let law_toml = "[law]\ntimeout_secs = 30\ncollapse = \"auto\"\nprotect = []\nignore_names = [\".git\", \"target\"]\n[[invariant]]\nname = \"has-other\"\ncmd = [\"test\", \"-f\", \"src/other.rs\"]\nweight = 10\n";
+        init_governed_repo(&g_root, law_toml, 10, Vec::new());
+
+        let mut ws1 = GovernedWorkspace::open(
+            &g_root,
+            WorkspaceConfig {
+                execution_mode: ExecutionMode::Ask,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            ws1.execute_tool(
+                "read_file",
+                r#"{"path":"src/lib.rs"}"#,
+                &ToolContext::default()
+            )
+            .ok
+        );
+
+        let srv = spawn_mock_server(|method, path, turn_idx| {
+            chat_mock_reply(method, path, turn_idx, "m", |t| {
+                if t == 0 {
+                    MockHttpReply::sse(&[
+                        &sse_tool_call_chunk(&[(
+                            "c_adv",
+                            "write_file",
+                            r#"{"path":"src/other.rs","content":"pub fn o() {}\n"}"#,
+                        )]),
+                        "data: [DONE]",
+                    ])
+                } else {
+                    MockHttpReply::sse(&[&sse_text_chunk("committed"), "data: [DONE]"])
+                }
+            })
+        })
+        .await;
+        let adv_out = run_len_with_server(
+            &xdg,
+            &g_root,
+            &srv.base_url,
+            &[
+                "--mode",
+                "auto",
+                "--trust-law",
+                "--no-stdin",
+                "-p",
+                "create src/other.rs",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(adv_out.status.code(), Some(i32::from(EXIT_OK)));
+
+        let stale_head = ws1.execute_tool(
+            "edit_file",
+            r#"{"path":"src/lib.rs","edits":[{"old_text":"1","new_text":"2"}]}"#,
+            &ctx,
+        );
+        assert!(!stale_head.ok);
+        assert_eq!(stale_head.error_code.as_deref(), Some("stale_file_read"));
+    }
+}
+
+#[tokio::test]
+async fn law_iii_headless_modes_shadow_ask_and_governed_auto_zero_to_zero() {
+    let xdg = IsolatedXdg::new();
+
+    // 1. Unmanaged --mode shadow (CollapseMode::Never): diff on stdout, shadow summary on stderr, live untouched
+    let u_tmp = TempDir::new().unwrap();
+    let u_ws = fs::canonicalize(u_tmp.path()).unwrap();
+    let u_shadow_srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[(
+                        "c_sh1",
+                        "write_file",
+                        r#"{"path":"hello.txt","content":"hello shadow\n"}"#,
+                    )]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("done shadow"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    let sh_out = run_len_with_server(
+        &xdg,
+        &u_ws,
+        &u_shadow_srv.base_url,
+        &["--mode", "shadow", "--no-stdin", "-p", "create hello.txt"],
+        &[],
+    )
+    .await;
+    assert_eq!(sh_out.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(!u_ws.join("hello.txt").exists());
+    let sh_stdout = String::from_utf8_lossy(&sh_out.stdout);
+    let sh_stderr = String::from_utf8_lossy(&sh_out.stderr);
+    assert!(sh_stdout.contains("+++ hello.txt") || sh_stdout.contains("+hello shadow"));
+    assert!(sh_stderr.contains("shadow: 1 changed file(s), E: 0 -> 0, admissible=true"));
+
+    // 2. Headless --mode ask fails closed with EXIT_GATE (3) and error.code == "approval_required"
+    let ask_srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[(
+                        "c_ask1",
+                        "write_file",
+                        r#"{"path":"hello.txt","content":"hello ask\n"}"#,
+                    )]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("done ask"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+    let ask_out = run_len_with_server(
+        &xdg,
+        &u_ws,
+        &ask_srv.base_url,
+        &[
+            "--mode",
+            "ask",
+            "--no-stdin",
+            "-p",
+            "create hello.txt",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(ask_out.status.code(), Some(i32::from(EXIT_GATE)));
+    assert!(!u_ws.join("hello.txt").exists());
+    let ask_v: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    assert_eq!(ask_v["schema_version"], 1);
+    assert_eq!(ask_v["ok"], false);
+    assert_eq!(ask_v["exit_code"], i32::from(EXIT_GATE));
+    assert_eq!(ask_v["error"]["code"], "approval_required");
+    assert_eq!(ask_v["error"]["is_gate_error"], true);
+
+    // 3. Governed --mode shadow (probe failure -> exit 3 with diff + probe summary) and --mode auto 0 -> 0 (exit 3)
+    if sandbox_ready() {
+        let g_tmp = TempDir::new().unwrap();
+        let g_root = fs::canonicalize(g_tmp.path()).unwrap();
+
+        // 3a. Governed --mode shadow with failing probe -> diff on stdout, probe summary on stderr, EXIT_GATE (3)
+        let fail_ws = g_root.join("shadow_fail");
+        fs::create_dir_all(fail_ws.join("src")).unwrap();
+        fs::write(fail_ws.join("src/greeting.txt"), "pending\n").unwrap();
+        let law_toml = "[law]\ntimeout_secs = 30\ncollapse = \"auto\"\nprotect = []\nignore_names = [\".git\", \"target\"]\n\n[[invariant]]\nname = \"greeting-present\"\ncmd = [\"sh\", \"-c\", \"grep -qx 'hello world' src/greeting.txt\"]\nweight = 10\n";
+        init_governed_repo(&fail_ws, law_toml, 10, Vec::new());
+        let head_before = fs::read_to_string(fail_ws.join(".lenrek/HEAD")).unwrap();
+
+        let fail_srv = spawn_mock_server(|method, path, turn_idx| {
+            chat_mock_reply(method, path, turn_idx, "m", |t| {
+                if t == 0 {
+                    MockHttpReply::sse(&[
+                        &sse_tool_call_chunk(&[(
+                            "c_bad",
+                            "write_file",
+                            r#"{"path":"src/greeting.txt","content":"wrong greeting\n"}"#,
+                        )]),
+                        "data: [DONE]",
+                    ])
+                } else {
+                    MockHttpReply::sse(&[&sse_text_chunk("tried"), "data: [DONE]"])
+                }
+            })
+        })
+        .await;
+
+        let g_sh_fail = run_len_with_server(
+            &xdg,
+            &fail_ws,
+            &fail_srv.base_url,
+            &[
+                "--mode",
+                "shadow",
+                "--trust-law",
+                "--no-stdin",
+                "-p",
+                "edit greeting",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(g_sh_fail.status.code(), Some(i32::from(EXIT_GATE)));
+        assert_eq!(
+            fs::read_to_string(fail_ws.join("src/greeting.txt")).unwrap(),
+            "pending\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fail_ws.join(".lenrek/HEAD")).unwrap(),
+            head_before
+        );
+        let g_stdout = String::from_utf8_lossy(&g_sh_fail.stdout);
+        let g_stderr = String::from_utf8_lossy(&g_sh_fail.stderr);
+        assert!(g_stdout.contains("+wrong greeting"));
+        assert!(g_stderr.contains("shadow: 1 changed file(s), E: 10 -> 10"));
+        assert!(g_stderr.contains("probe greeting-present (weight=10): FAIL"));
+        assert!(g_stderr.contains("error (probe_failed)"));
+
+        // 3b. Governed --mode auto on 0 -> 0 transition fails closed with EXIT_GATE (3) & zero_to_zero_confirmation_required
+        let zz_ws = g_root.join("auto_zz");
+        fs::create_dir_all(zz_ws.join("src")).unwrap();
+        fs::write(zz_ws.join("src/greeting.txt"), "hello world\n").unwrap();
+        init_governed_repo(&zz_ws, law_toml, 0, vec!["greeting-present"]);
+        let zz_head_before = fs::read_to_string(zz_ws.join(".lenrek/HEAD")).unwrap();
+
+        let zz_srv = spawn_mock_server(|method, path, turn_idx| {
+            chat_mock_reply(method, path, turn_idx, "m", |t| {
+                if t == 0 {
+                    MockHttpReply::sse(&[
+                        &sse_tool_call_chunk(&[(
+                            "c_zz",
+                            "write_file",
+                            r#"{"path":"src/extra.txt","content":"0-to-0 change\n"}"#,
+                        )]),
+                        "data: [DONE]",
+                    ])
+                } else {
+                    MockHttpReply::sse(&[&sse_text_chunk("added extra"), "data: [DONE]"])
+                }
+            })
+        })
+        .await;
+
+        let zz_out = run_len_with_server(
+            &xdg,
+            &zz_ws,
+            &zz_srv.base_url,
+            &[
+                "--mode",
+                "auto",
+                "--trust-law",
+                "--no-stdin",
+                "-p",
+                "add extra",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(zz_out.status.code(), Some(i32::from(EXIT_GATE)));
+        assert!(!zz_ws.join("src/extra.txt").exists());
+        assert_eq!(
+            fs::read_to_string(zz_ws.join(".lenrek/HEAD")).unwrap(),
+            zz_head_before
+        );
+        let zz_v: Value = serde_json::from_slice(&zz_out.stdout).unwrap();
+        assert_eq!(zz_v["schema_version"], 1);
+        assert_eq!(zz_v["ok"], false);
+        assert_eq!(zz_v["exit_code"], i32::from(EXIT_GATE));
+        assert_eq!(zz_v["error"]["code"], "zero_to_zero_confirmation_required");
+        assert_eq!(zz_v["error"]["is_gate_error"], true);
+    }
+}
+
+#[tokio::test]
+async fn law_iii_positive_amend_law_step_proof_node_and_verify_py() {
+    if !sandbox_ready() {
+        eprintln!("SKIPPING positive /amend LawStep test: userns/openat2/landlock unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws_path = root.join("amend_repo");
+    fs::create_dir_all(ws_path.join("src")).unwrap();
+    fs::create_dir_all(ws_path.join("tests")).unwrap();
+    fs::write(ws_path.join("src/lib.rs"), "pub const V: i32 = 1;\n").unwrap();
+    fs::write(
+        ws_path.join("tests/check.rs"),
+        "pub const CHECK: i32 = 1;\n",
+    )
+    .unwrap();
+
+    let law_v1 = "[law]\ntimeout_secs = 30\nprotect = [\"tests\"]\nignore_names = [\".git\", \"target\"]\n\n[[invariant]]\nname = \"v-is-1\"\ncmd = [\"sh\", \"-c\", \"grep -qx 'pub const V: i32 = 1;' src/lib.rs\"]\nweight = 10\n";
+    init_governed_repo(&ws_path, law_v1, 0, vec!["v-is-1"]);
+    let genesis_head = fs::read_to_string(ws_path.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_external_verify_py_if_present(&ws_path);
+
+    // 1. In-process /amend inverted write mask, stage_amend, and pre-probe decline gate
+    let mut ws = GovernedWorkspace::open(
+        &ws_path,
+        WorkspaceConfig {
+            execution_mode: ExecutionMode::Ask,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ws.enter_amend_mode().unwrap();
+    let w_err = ws.execute_tool(
+        "write_file",
+        r#"{"path":"src/lib.rs","content":"blocked"}"#,
+        &ToolContext {
+            turn_id: TurnId::new(1),
+            ..Default::default()
+        },
+    );
+    assert!(!w_err.ok);
+    assert_eq!(
+        w_err.error_code.as_deref(),
+        Some("law_orthogonality_violation")
+    );
+    assert!(
+        ws.execute_tool(
+            "write_file",
+            r#"{"path":"tests/check.rs","content":"pub const CHECK: i32 = 2;\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            },
+        )
+        .ok
+    );
+    let law_v2 = format!("{law_v1}# amended law v2\n");
+    assert!(
+        ws.execute_tool(
+            "write_file",
+            &json!({"path": "lenrek.toml", "content": law_v2}).to_string(),
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            },
+        )
+        .ok
+    );
+    let staged = ws.stage_amend().unwrap();
+    assert_eq!(staged.delta_count, 2);
+    assert!(matches!(
+        ws.commit_amend(staged.proposal_id, false, "declined", None),
+        Err(WorkspaceError::LawAuthDeclined(_))
+    ));
+    ws.discard_shadow(ws.active_shadow_id().unwrap()).unwrap();
+    drop(ws);
+
+    // 2. End-to-end positive /amend LawStep commit through the real `len` binary TUI over PTY
+    let law_v2_args = json!({
+        "path": "lenrek.toml",
+        "content": law_v2,
+    })
+    .to_string();
+    let srv = spawn_mock_server(move |method, path, turn_idx| {
+        let l2 = law_v2_args.clone();
+        chat_mock_reply(method, path, turn_idx, "m", move |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[
+                        (
+                            "c_world_blocked",
+                            "write_file",
+                            r#"{"path":"src/lib.rs","content":"blocked"}"#,
+                        ),
+                        (
+                            "c_prot",
+                            "write_file",
+                            r#"{"path":"tests/check.rs","content":"pub const CHECK: i32 = 2;\n"}"#,
+                        ),
+                        ("c_law", "write_file", &l2),
+                    ]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("amend edits staged"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    let xdg = IsolatedXdg::new();
+    let py_driver = r#"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+len_bin, ws, base_url, head_file, gen_head = sys.argv[1:6]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+proc = subprocess.Popen(
+    [len_bin, "--workspace", ws, "--base-url", base_url],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True,
+)
+os.close(slave)
+
+ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+captured = bytearray()
+
+def pump(timeout_s):
+    r, _, _ = select.select([master], [], [], timeout_s)
+    if r:
+        try:
+            data = os.read(master, 8192)
+            if data:
+                captured.extend(data)
+        except OSError:
+            pass
+
+def clean_text():
+    return ansi_re.sub("", captured.decode("utf-8", "replace"))
+
+def wait_for(substr, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pump(0.05)
+        if substr in clean_text():
+            return
+    raise AssertionError(f"timed out waiting for {substr!r}; screen={clean_text()[-1500:]!r}")
+
+try:
+    wait_for("Connected to local inference server")
+    os.write(master, b"/amend enter\r")
+    wait_for("Entered /amend mode")
+    os.write(master, b"amend law\r")
+    wait_for("amend edits staged")
+    time.sleep(0.15)
+    os.write(master, b"/amend stage\r")
+    wait_for("Pre-Probe Confirmation")
+    os.write(master, b"y")
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        pump(0.05)
+        with open(head_file) as f:
+            if f.read().strip() != gen_head:
+                break
+    else:
+        raise AssertionError(f"HEAD did not advance after /amend confirmation; screen={clean_text()[-1500:]!r}")
+    wait_for("Law /amend committed")
+    os.write(master, b"/quit\r")
+    rc = proc.wait(timeout=10)
+    assert rc == 0, f"len TUI exited {rc}; screen={clean_text()[-1500:]!r}"
+finally:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+
+    let mut py_cmd = xdg.command_for("python3");
+    py_cmd
+        .arg("-c")
+        .arg(py_driver)
+        .arg(len_bin())
+        .arg(&ws_path)
+        .arg(&srv.base_url)
+        .arg(ws_path.join(".lenrek/HEAD"))
+        .arg(&genesis_head);
+    let pty_out = tokio::task::spawn_blocking(move || py_cmd.output().expect("run PTY /amend"))
+        .await
+        .unwrap();
+    assert!(
+        pty_out.status.success(),
+        "PTY /amend failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pty_out.stdout),
+        String::from_utf8_lossy(&pty_out.stderr)
+    );
+
+    // Verify W ⊥ L was also enforced inside the TUI /amend turn
+    let recorded = srv.recorded_completions.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    let r2_msgs = recorded[1]["messages"].as_array().unwrap();
+    let blocked_msg = r2_msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c_world_blocked")
+        .and_then(|m| m["content"].as_str())
+        .expect("blocked tool result");
+    assert!(blocked_msg.contains("law_orthogonality_violation"));
+
+    let new_head = fs::read_to_string(ws_path.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(new_head, genesis_head);
+    assert_eq!(
+        fs::read_to_string(ws_path.join("tests/check.rs")).unwrap(),
+        "pub const CHECK: i32 = 2;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_path.join("src/lib.rs")).unwrap(),
+        "pub const V: i32 = 1;\n"
+    );
+
+    let (_ws_dir, _objs, _nodes, chain, verified) =
+        load_verified_snapshot(&ws_path).expect("2-node LawStep chain must verify");
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].kind, StepKind::Genesis);
+    assert_eq!(chain[1].kind, StepKind::Law);
+    assert_eq!(chain[1].parent.as_deref(), Some(genesis_head.as_str()));
+    assert_eq!(chain[1].node_hash, new_head);
+    assert_eq!(chain[1].w1, chain[1].w2, "LawStep must preserve world hash");
+    assert_ne!(chain[1].l1, chain[1].l2, "LawStep must update law hash");
+    assert_eq!(chain[1].before.as_ref().map(|m| m.energy), Some(0));
+    assert_eq!(chain[1].after.energy, 0);
+    assert_eq!(verified.baseline().head().node_hash, new_head);
+
+    assert_external_verify_py_if_present(&ws_path);
+}
+
+// ============================================================================
+// LAW IV — Sync Trampoline, ECMA-48 Sanitizer, JSON Errors, Doctor & verify.py
+// ============================================================================
+
+#[test]
+fn law_iv_sync_trampoline_and_no_positional_prompt() {
+    let xdg = IsolatedXdg::new();
+
+    // --internal-lenrek-exec and --internal-lenrek-init intercept argv[1] BEFORE clap or Tokio
+    for flag in ["--internal-lenrek-exec", "--internal-lenrek-init"] {
+        let out = xdg
+            .command()
+            .args([flag, "--definitely-unknown-clap-flag", "--json"])
+            .current_dir(&xdg.home)
+            .output()
+            .expect("run trampoline");
+        assert_ne!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.trim().is_empty(),
+            "trampoline must not enter clap --json formatter: stdout={stdout}"
+        );
+        assert!(
+            !stderr.contains("Usage: len"),
+            "trampoline must bypass clap completely: stderr={stderr}"
+        );
+    }
+
+    // Zero top-level positional prompt: typos fail closed with EXIT_USAGE (2) and valid JSON
+    for bad_args in [vec!["healht", "--json"], vec!["freeform prompt", "--json"]] {
+        let out = xdg
+            .command()
+            .args(&bad_args)
+            .current_dir(&xdg.home)
+            .output()
+            .expect("run typo CLI");
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
+        let v: Value = serde_json::from_slice(&out.stdout).expect("JSON stdout on CLI error");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["exit_code"], i32::from(EXIT_USAGE));
+        assert_eq!(v["error"]["code"], "cli_usage");
+    }
+}
+
+#[test]
+fn law_iv_ecma48_osc52_dcs_csi_and_bidi_sanitization() {
+    let hostile = concat!(
+        "prefix\t",
+        "\x1b]52;c;cHdu\x07",
+        "\x1b]52;c;dGVzdA==\x1b\\",
+        "\x1bP1$q\x1b\\",
+        "\x1b[2J",
+        "\u{009b}31m",
+        "\u{009d}0;title\x07",
+        "\u{0090}dcs\x1b\\",
+        "a\u{202e}b\u{2066}c\u{2069}d\u{200f}e\u{061c}",
+        "\x1b[32mgreen\x1b[0m",
+        "\nold\rnew\n"
+    );
+
+    let vis = sanitize_visible(hostile);
+    let vis_line = sanitize_visible_single_line(hostile);
+    let stripped = sanitize_strip_ansi(hostile);
+    let sgr = sanitize_safe_sgr(hostile);
+
+    for (label, out) in [
+        ("visible", &vis),
+        ("visible_single", &vis_line),
+        ("strip_ansi", &stripped),
+    ] {
+        assert!(
+            !out.chars().any(|c| {
+                c == '\x1b'
+                    || c == '\x07'
+                    || ('\u{0080}'..='\u{009f}').contains(&c)
+                    || matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            }),
+            "{label} leaked unsafe control/BiDi codepoint: {out:?}"
+        );
+    }
+
+    assert!(!vis_line.contains('\n'));
+    assert!(!stripped.contains("cHdu"));
+    assert!(!stripped.contains("green\x1b"));
+    assert!(sgr.contains("\x1b[32mgreen\x1b[0m"));
+    assert!(!sgr.contains("\x1b]52"));
+    assert!(!sgr.contains("\x1b[2J"));
+    assert!(!sgr.contains('\u{202e}'));
+    assert!(!sgr.contains('\t'));
+    assert!(sgr.ends_with("new\n") && !sgr.contains("old"));
+}
+
+#[test]
+fn law_iv_json_error_stdout_across_subcommands() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().unwrap();
+
+    // Closed port for health error
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let closed_url = format!("http://127.0.0.1:{closed_port}/v1");
+
+    type SubcommandErrorCase<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>, u8);
+    let cases: Vec<SubcommandErrorCase<'_>> = vec![
+        (
+            vec!["--base-url", &closed_url, "health", "--json"],
+            vec![],
+            EXIT_RUNTIME,
+        ),
+        (
+            vec![
+                "--config",
+                "/nonexistent_len_config_file.toml",
+                "status",
+                "--json",
+            ],
+            vec![],
+            EXIT_USAGE,
+        ),
+        (
+            vec![
+                "--config",
+                "/nonexistent_len_config_file.toml",
+                "config",
+                "--json",
+            ],
+            vec![],
+            EXIT_USAGE,
+        ),
+        (
+            vec!["--base-url", "http://8.8.8.8:8080/v1", "doctor", "--json"],
+            vec![],
+            EXIT_USAGE,
+        ),
+        (
+            vec![
+                "--allow-private-network",
+                "--base-url",
+                "http://192.168.1.50:8080/v1",
+                "doctor",
+                "--json",
+            ],
+            vec![("LEN_API_KEY", "doctor-secret-token")],
+            EXIT_GATE,
+        ),
+        (
+            vec!["sessions", "show", "nonexistent-session-id", "--json"],
+            vec![],
+            EXIT_USAGE,
+        ),
+        (vec!["revert", "--json"], vec![], EXIT_GATE),
+        (
+            vec!["replay", "/nonexistent_flight_log.jsonl", "--json"],
+            vec![],
+            EXIT_USAGE,
+        ),
+        (vec!["unknown-subcommand", "--json"], vec![], EXIT_USAGE),
+    ];
+
+    for (args, extra_env, expected_exit) in cases {
+        let mut cmd = xdg.command();
+        cmd.arg("--workspace").arg(ws.path()).args(&args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run subcommand error path");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(expected_exit)),
+            "unexpected exit for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
+        let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!("subcommand {args:?} did not emit valid JSON on stdout ({e}): {stdout:?}")
+        });
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["exit_code"], i32::from(expected_exit));
+    }
+
+    // --stream-json also emits schema_version: 1 NDJSON error on stdout
+    let stream_out = xdg
+        .command()
+        .args(["healht", "--stream-json"])
+        .current_dir(&xdg.home)
+        .output()
+        .unwrap();
+    assert_eq!(stream_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let stream_v: Value = serde_json::from_slice(&stream_out.stdout).unwrap();
+    assert_eq!(stream_v["schema_version"], 1);
+    assert_eq!(stream_v["ok"], false);
+    assert_eq!(stream_v["exit_code"], i32::from(EXIT_USAGE));
+}
+
+#[test]
+fn law_iv_doctor_clean_pass_with_zero_workspace_dotfiles() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().unwrap();
+
+    let json_out = xdg
+        .command()
+        .arg("--workspace")
+        .arg(ws.path())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run len doctor --json");
+    assert_eq!(json_out.status.code(), Some(i32::from(EXIT_OK)));
+    let v: Value = serde_json::from_slice(&json_out.stdout).expect("doctor JSON");
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["exit_code"], 0);
+    assert_eq!(v["workspace"]["state"], "unmanaged");
+    assert!(!ws.path().join(".len").exists());
+    assert!(!ws.path().join(".lenrek").exists());
+
+    let plain_out = xdg
+        .command()
+        .arg("--workspace")
+        .arg(ws.path())
+        .arg("doctor")
+        .output()
+        .expect("run len doctor plain");
+    assert_eq!(plain_out.status.code(), Some(i32::from(EXIT_OK)));
+    assert!(!ws.path().join(".len").exists());
+    assert!(!ws.path().join(".lenrek").exists());
+}
+
+#[tokio::test]
+async fn law_iv_governed_world_step_commit_and_external_verify_py() {
+    if !sandbox_ready() {
+        eprintln!("SKIPPING WorldStep sandbox commit test: userns/openat2/landlock unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().expect("tmp");
+    let root = fs::canonicalize(tmp.path()).expect("canon");
+    let ws_path = root.join("governed_ws");
+    fs::create_dir_all(ws_path.join("src")).unwrap();
+    fs::create_dir_all(ws_path.join("tests")).unwrap();
+    fs::write(ws_path.join("src/greeting.txt"), "pending\n").unwrap();
+    fs::write(ws_path.join("tests/locked.txt"), "protected\n").unwrap();
+
+    let law_toml = "[law]\ntimeout_secs = 30\ncollapse = \"auto\"\nprotect = [\"tests\"]\nignore_names = [\".git\", \"target\"]\n\n[[invariant]]\nname = \"greeting-present\"\ncmd = [\"sh\", \"-c\", \"grep -qx 'hello world' src/greeting.txt\"]\nweight = 10\n";
+    init_governed_repo(&ws_path, law_toml, 10, Vec::new());
+    let genesis_head = fs::read_to_string(ws_path.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    assert_external_verify_py_if_present(&ws_path);
+
+    let srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[(
+                        "call_write_greeting",
+                        "write_file",
+                        r#"{"path":"src/greeting.txt","content":"hello world\n"}"#,
+                    )]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("Greeting updated."), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    let xdg = IsolatedXdg::new();
+    let out = run_len_with_server(
+        &xdg,
+        &ws_path,
+        &srv.base_url,
+        &[
+            "--mode",
+            "auto",
+            "--trust-law",
+            "--no-stdin",
+            "-p",
+            "Update src/greeting.txt to hello world",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "WorldStep commit failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(cli_json["schema_version"], 1);
+    assert_eq!(cli_json["ok"], true);
+
+    assert_eq!(
+        fs::read_to_string(ws_path.join("src/greeting.txt")).unwrap(),
+        "hello world\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_path.join("tests/locked.txt")).unwrap(),
+        "protected\n"
+    );
+    assert!(!ws_path.join(".len").exists());
+
+    let new_head = fs::read_to_string(ws_path.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(new_head, genesis_head);
+
+    // Unconditional Rust proof-chain verification (never skipped even if verify.py is absent)
+    let (_ws_dir, _objs, _nodes, chain, verified) =
+        load_verified_snapshot(&ws_path).expect("2-node ProofNode chain must verify");
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].kind, StepKind::Genesis);
+    assert!(chain[0].parent.is_none());
+    assert_eq!(chain[0].node_hash, genesis_head);
+    assert!(chain[0].before.is_none());
+    assert_eq!(chain[0].after.energy, 10);
+
+    assert_eq!(chain[1].kind, StepKind::World);
+    assert_eq!(chain[1].parent.as_deref(), Some(genesis_head.as_str()));
+    assert_eq!(chain[1].node_hash, new_head);
+    assert_eq!(chain[1].w1, chain[0].w2);
+    assert_ne!(chain[1].w2, chain[1].w1);
+    assert_eq!(chain[1].l1, chain[0].l2);
+    assert_eq!(chain[1].l2, chain[0].l2);
+    assert_eq!(chain[1].before.as_ref().map(|m| m.energy), Some(10));
+    assert_eq!(chain[1].after.energy, 0);
+
+    let base = verified.baseline();
+    assert_eq!(base.head().node_hash, new_head);
+    assert_eq!(base.world_hash(), chain[1].w2);
+    assert_eq!(base.law_hash(), chain[1].l2);
+
+    assert_external_verify_py_if_present(&ws_path);
+}
+
+#[tokio::test]
+async fn law_iv_xdg_permissions_nofollow_and_ignore_empty_or_relative_env() {
+    // 1. Empty or relative XDG_* env vars are ignored, falling back to HOME
+    let resolved = XdgDirs::resolve_with_env(|k| match k {
+        "XDG_CONFIG_HOME" => Some(String::new()),
+        "XDG_DATA_HOME" => Some("relative/data".to_string()),
+        "XDG_CACHE_HOME" => Some("./relative/cache".to_string()),
+        "XDG_STATE_HOME" => Some("state_rel".to_string()),
+        "HOME" => Some("/tmp/len-home-fallback".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        resolved.config_dir,
+        PathBuf::from("/tmp/len-home-fallback/.config/len")
+    );
+    assert_eq!(
+        resolved.data_dir,
+        PathBuf::from("/tmp/len-home-fallback/.local/share/len")
+    );
+    assert_eq!(
+        resolved.cache_dir,
+        PathBuf::from("/tmp/len-home-fallback/.cache/len")
+    );
+    assert_eq!(
+        resolved.state_dir,
+        PathBuf::from("/tmp/len-home-fallback/.local/state/len")
+    );
+
+    // 2. CLI `len init --json` ignores empty/relative XDG_* and creates 0700 dirs / 0600 files
+    let rel_xdg = IsolatedXdg::new();
+    let rel_cwd = TempDir::new().unwrap();
+    let rel_cwd_canon = fs::canonicalize(rel_cwd.path()).unwrap();
+    let mut init_fallback_cmd = rel_xdg.command();
+    init_fallback_cmd
+        .args(["init", "--json"])
+        .current_dir(&rel_cwd_canon)
+        .env("XDG_CONFIG_HOME", "")
+        .env("XDG_DATA_HOME", "rel_data")
+        .env("XDG_CACHE_HOME", "rel_cache")
+        .env("XDG_STATE_HOME", "rel_state");
+    let init_fallback_out = init_fallback_cmd.output().unwrap();
+    assert_eq!(init_fallback_out.status.code(), Some(i32::from(EXIT_OK)));
+    let home_cfg_dir = rel_xdg.home.join(".config/len");
+    assert_eq!(
+        fs::metadata(&home_cfg_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(home_cfg_dir.join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(home_cfg_dir.join("system.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!rel_cwd_canon.join("rel_data").exists());
+    assert!(!rel_cwd_canon.join("rel_cache").exists());
+    assert!(!rel_cwd_canon.join("rel_state").exists());
+
+    // 3. IsolatedXdg `len init` + session persistence creates 0700 dirs & 0600 files + O_NOFOLLOW refuses symlinks
+    let xdg = IsolatedXdg::new();
+    let init_out = xdg
+        .command()
+        .args(["init", "--json"])
+        .current_dir(&xdg.home)
+        .output()
+        .unwrap();
+    assert_eq!(init_out.status.code(), Some(i32::from(EXIT_OK)));
+    let cfg_dir = xdg.config.join("len");
+    assert_eq!(
+        fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(cfg_dir.join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Session persistence creates 0700 data/len & data/len/sessions and 0600 .jsonl
+    let srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |_| {
+            MockHttpReply::sse(&[&sse_text_chunk("stored ok"), "data: [DONE]"])
+        })
+    })
+    .await;
+    let chat_out = run_len_with_server(
+        &xdg,
+        &xdg.home,
+        &srv.base_url,
+        &["--mode", "read-only", "--no-stdin", "-p", "hello", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(chat_out.status.code(), Some(i32::from(EXIT_OK)));
+    let data_len = xdg.data.join("len");
+    let sessions_dir = data_len.join("sessions");
+    assert_eq!(
+        fs::metadata(&data_len).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&sessions_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let mut jsonl_count = 0usize;
+    for entry in fs::read_dir(&sessions_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            assert_eq!(
+                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            jsonl_count += 1;
+        }
+    }
+    assert!(jsonl_count >= 1, "expected persisted session JSONL file");
+
+    // O_NOFOLLOW refuses symlinked config.toml and symlinked config dir
+    let outside_target = xdg.home.join("outside_cfg.toml");
+    fs::write(&outside_target, "schema_version = 1\n").unwrap();
+    fs::remove_file(cfg_dir.join("config.toml")).unwrap();
+    symlink(&outside_target, cfg_dir.join("config.toml")).unwrap();
+
+    let cfg_sym_out = xdg
+        .command()
+        .args(["config", "--json"])
+        .current_dir(&xdg.home)
+        .output()
+        .unwrap();
+    assert_eq!(cfg_sym_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let init_sym_out = xdg
+        .command()
+        .args(["init", "--force", "--json"])
+        .current_dir(&xdg.home)
+        .output()
+        .unwrap();
+    assert_eq!(init_sym_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "schema_version = 1\n"
+    );
+
+    let real_dir = xdg.home.join("real_len_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::remove_dir_all(&cfg_dir).unwrap();
+    symlink(&real_dir, &cfg_dir).unwrap();
+    let dir_sym_out = xdg
+        .command()
+        .args(["init", "--json"])
+        .current_dir(&xdg.home)
+        .output()
+        .unwrap();
+    assert_eq!(dir_sym_out.status.code(), Some(i32::from(EXIT_USAGE)));
+}
+
+#[tokio::test]
+async fn law_iv_flight_recorder_secret_redaction_and_len_replay_cli() {
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+    fs::write(ws_root.join("note.txt"), "hello replay\n").unwrap();
+
+    let explicit_api_key = "len-explicit-api-secret-4242";
+    let prompt_sk = "sk-promptSecret9876543210abcd";
+    let resp_gh = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    let resp_bearer = "Authorization: Bearer superSecretBearer98765";
+
+    let log_dir = xdg.state.join("len").join("logs");
+    let log_path = log_dir.join("replay.jsonl");
+
+    // Verify FlightRecorder redaction + 0600/0700 direct API as well
+    let mut direct_cfg = FlightConfig::new(log_dir.join("direct.jsonl"));
+    direct_cfg.mode = FlightMode::Diagnostic;
+    direct_cfg
+        .explicit_secrets
+        .push(explicit_api_key.to_string());
+    let mut direct_rec = FlightRecorder::open(direct_cfg).unwrap();
+    direct_rec
+        .record(&FlightEvent::Diagnostic {
+            category: "auth".to_string(),
+            message: format!("header={resp_bearer} key={explicit_api_key}"),
+            meta: json!({ "api_key": "raw-meta-secret" }),
+        })
+        .unwrap();
+    drop(direct_rec);
+    let direct_disk = fs::read_to_string(log_dir.join("direct.jsonl")).unwrap();
+    assert!(!direct_disk.contains(explicit_api_key));
+    assert!(!direct_disk.contains("superSecretBearer98765"));
+    assert!(!direct_disk.contains("raw-meta-secret"));
+
+    // End-to-end CLI recording in replay mode -> disk check -> `len replay` CLI verification
+    let srv = spawn_mock_server(move |method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[("c_read", "read_file", r#"{"path":"note.txt"}"#)]),
+                    "data: [DONE]",
+                ])
+            } else {
+                let text = format!("verified {resp_gh} and {resp_bearer}");
+                MockHttpReply::sse(&[&sse_text_chunk(&text), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    let prompt_with_secret = format!("inspect note.txt using {prompt_sk}");
+    let log_str = log_path.to_str().unwrap();
+    let rec_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &srv.base_url,
+        &[
+            "--mode",
+            "read-only",
+            "--log-file",
+            log_str,
+            "--log-mode=replay",
+            "--no-stdin",
+            "-p",
+            &prompt_with_secret,
+            "--json",
+        ],
+        &[("LEN_API_KEY", explicit_api_key)],
+    )
+    .await;
+    assert_eq!(
+        rec_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&rec_out.stdout),
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let disk_log = fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        explicit_api_key,
+        prompt_sk,
+        resp_gh,
+        "superSecretBearer98765",
+    ] {
+        assert!(
+            !disk_log.contains(secret),
+            "raw secret `{secret}` leaked into replay log on disk"
+        );
+    }
+    assert!(disk_log.contains("[REDACTED:"));
+
+    let replay_out = xdg
+        .command()
+        .args(["replay", log_str, "--json"])
+        .current_dir(&ws_root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        replay_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "len replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&replay_out.stdout),
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_v: Value = serde_json::from_slice(&replay_out.stdout).unwrap();
+    assert_eq!(replay_v["schema_version"], 1);
+    assert_eq!(replay_v["ok"], true);
+    assert_eq!(replay_v["verified"], true);
+    assert_eq!(replay_v["completions_verified"], 2);
+    assert_eq!(replay_v["tool_calls_replayed"], 1);
+
+    // Tampered replay log must fail closed with EXIT_GATE (3)
+    let tampered_path = log_dir.join("tampered.jsonl");
+    let tampered = disk_log.replacen("read_file", "tampered_tool", 1);
+    fs::write(&tampered_path, tampered).unwrap();
+    let bad_replay = xdg
+        .command()
+        .args(["replay", tampered_path.to_str().unwrap(), "--json"])
+        .current_dir(&ws_root)
+        .output()
+        .unwrap();
+    assert_eq!(bad_replay.status.code(), Some(i32::from(EXIT_GATE)));
+    let bad_v: Value = serde_json::from_slice(&bad_replay.stdout).unwrap();
+    assert_eq!(bad_v["schema_version"], 1);
+    assert_eq!(bad_v["ok"], false);
+    assert_eq!(bad_v["exit_code"], i32::from(EXIT_GATE));
+    assert_eq!(bad_v["error"]["code"], "replay_mismatch");
+}
+
+#[tokio::test]
+async fn law_iv_frozen_exit_codes_0_1_2_3() {
+    let xdg = IsolatedXdg::new();
+    let ws_tmp = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
+
+    let ok_srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |_| {
+            MockHttpReply::sse(&[&sse_text_chunk("ok"), "data: [DONE]"])
+        })
+    })
+    .await;
+    let err_srv = spawn_mock_server(|method, path, _| {
+        if let Some(reply) = probe_route_reply(method, path, "m") {
+            return reply;
+        }
+        MockHttpReply::json(
+            "500 Internal Server Error",
+            b"{\"error\":\"boom\"}".to_vec(),
+        )
+    })
+    .await;
+    let ask_srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |t| {
+            if t == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[(
+                        "c_ask",
+                        "write_file",
+                        r#"{"path":"gate.txt","content":"x"}"#,
+                    )]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("done"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+
+    // 0: EXIT_OK
+    let ok_health =
+        run_len_with_server(&xdg, &ws_root, &ok_srv.base_url, &["health", "--json"], &[]).await;
+    assert_eq!(ok_health.status.code(), Some(i32::from(EXIT_OK)));
+    let ok_chat = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &ok_srv.base_url,
+        &["--mode", "read-only", "--no-stdin", "-p", "hi", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(ok_chat.status.code(), Some(i32::from(EXIT_OK)));
+
+    // 1: EXIT_RUNTIME (HTTP 500 from completion provider)
+    let rt_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &err_srv.base_url,
+        &["--mode", "read-only", "--no-stdin", "-p", "hi", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(rt_out.status.code(), Some(i32::from(EXIT_RUNTIME)));
+    let rt_v: Value = serde_json::from_slice(&rt_out.stdout).unwrap();
+    assert_eq!(rt_v["schema_version"], 1);
+    assert_eq!(rt_v["ok"], false);
+    assert_eq!(rt_v["exit_code"], 1);
+
+    // 2: EXIT_USAGE (CLI validation error)
+    let usage_out = xdg
+        .command()
+        .args(["--definitely-invalid-flag", "--json"])
+        .current_dir(&ws_root)
+        .output()
+        .unwrap();
+    assert_eq!(usage_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let usage_v: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    assert_eq!(usage_v["schema_version"], 1);
+    assert_eq!(usage_v["ok"], false);
+    assert_eq!(usage_v["exit_code"], 2);
+
+    // 3: EXIT_GATE (policy / approval gate)
+    let gate_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &ask_srv.base_url,
+        &[
+            "--mode",
+            "ask",
+            "--no-stdin",
+            "-p",
+            "write gate.txt",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(gate_out.status.code(), Some(i32::from(EXIT_GATE)));
+    let gate_v: Value = serde_json::from_slice(&gate_out.stdout).unwrap();
+    assert_eq!(gate_v["schema_version"], 1);
+    assert_eq!(gate_v["ok"], false);
+    assert_eq!(gate_v["exit_code"], 3);
+    assert_eq!(gate_v["error"]["is_gate_error"], true);
+}
+
+#[tokio::test]
+async fn law_iv_cli_stdout_sanitized_iff_stdout_is_terminal() {
+    let chunk0 = "prefix\t\x1b";
+    let chunk1 = concat!(
+        "]52;c;cHdu\x07",
+        "\x1b]52;c;dGVzdA==\x1b\\",
+        "\x1bP1$q\x1b\\",
+        "\x1b[2J",
+        "\u{009b}31m",
+        "\u{009d}0;title\x07",
+        "\u{0090}dcs\x1b\\",
+        "a\u{202e}b\u{2066}c\u{2069}d\u{200f}e\u{061c}",
+        "\x1b[32mgreen\x1b[0m"
+    );
+    let raw_expected = format!("{chunk0}{chunk1}\n");
+
+    let sse0 = format!(
+        "data: {}\n\n",
+        json!({ "choices": [{ "index": 0, "delta": { "content": chunk0 } }] })
+    );
+    let sse1 = format!(
+        "data: {}\n\n",
+        json!({
+            "choices": [{ "index": 0, "delta": { "content": chunk1 }, "finish_reason": "stop" }]
+        })
+    );
+
+    let srv = spawn_mock_server(move |method, path, _| {
+        if let Some(reply) = probe_route_reply(method, path, "m") {
+            return reply;
+        }
+        if method == "POST" && path == "/v1/chat/completions" {
+            MockHttpReply::sse(&[&sse0, &sse1, "data: [DONE]"])
+        } else {
+            not_found_reply()
+        }
+    })
+    .await;
+
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws.path()).unwrap();
+
+    // 1. Non-TTY pipe (stdout.is_terminal() == false) -> raw unsanitized bytes preserved
+    let pipe_out = run_len_with_server(
+        &xdg,
+        &ws_root,
+        &srv.base_url,
+        &["--mode", "read-only", "--no-stdin", "-p", "emit hostile"],
+        &[],
+    )
+    .await;
+    assert_eq!(pipe_out.status.code(), Some(i32::from(EXIT_OK)));
+    assert_eq!(
+        pipe_out.stdout,
+        raw_expected.as_bytes(),
+        "non-TTY piped stdout must preserve raw bytes without sanitization"
+    );
+
+    // 2. Real PTY (stdout.is_terminal() == true) -> OSC-52/DCS/CSI/BiDi stripped, \t expanded
+    let py_pty_driver = r#"
+import json, os, pty, select, subprocess, sys, termios, time
+
+len_bin, ws, base_url = sys.argv[1:4]
+master, slave = pty.openpty()
+attrs = termios.tcgetattr(slave)
+attrs[1] &= ~termios.OPOST
+termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+proc = subprocess.Popen(
+    [len_bin, "--workspace", ws, "--base-url", base_url, "--mode", "read-only", "-p", "emit hostile"],
+    stdin=slave,
+    stdout=slave,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+
+captured = bytearray()
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master, 8192)
+            if not data:
+                break
+            captured.extend(data)
+        except OSError:
+            break
+    elif proc.poll() is not None:
+        # Drain any trailing buffered bytes from master
+        while True:
+            r2, _, _ = select.select([master], [], [], 0.02)
+            if not r2:
+                break
+            try:
+                data = os.read(master, 8192)
+                if not data:
+                    break
+                captured.extend(data)
+            except OSError:
+                break
+        break
+
+try:
+    os.close(master)
+except OSError:
+    pass
+stderr_bytes = proc.stderr.read() if proc.stderr else b""
+rc = proc.wait(timeout=5)
+print(json.dumps({
+    "rc": rc,
+    "stdout_hex": bytes(captured).hex(),
+    "stderr": stderr_bytes.decode("utf-8", "replace"),
+}))
+"#;
+
+    let mut py_cmd = xdg.command_for("python3");
+    py_cmd
+        .arg("-I")
+        .arg("-c")
+        .arg(py_pty_driver)
+        .arg(len_bin())
+        .arg(&ws_root)
+        .arg(&srv.base_url);
+    let pty_res =
+        tokio::task::spawn_blocking(move || py_cmd.output().expect("run PTY stdout test"))
+            .await
+            .unwrap();
+    assert!(
+        pty_res.status.success(),
+        "PTY helper failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pty_res.stdout),
+        String::from_utf8_lossy(&pty_res.stderr)
+    );
+    let pty_json: Value = serde_json::from_slice(&pty_res.stdout).expect("PTY JSON output");
+    assert_eq!(pty_json["rc"], 0, "PTY child failed: {pty_json}");
+    let hex_str = pty_json["stdout_hex"].as_str().unwrap();
+    let tty_bytes: Vec<u8> = (0..hex_str.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap())
+        .collect();
+    let tty_out = String::from_utf8(tty_bytes).expect("PTY stdout UTF-8");
+
+    assert!(
+        !tty_out.chars().any(|c| {
+            c == '\x1b'
+                || c == '\x07'
+                || c == '\t'
+                || ('\u{0080}'..='\u{009f}').contains(&c)
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        }),
+        "PTY stdout leaked unsafe control/tab/BiDi character: {tty_out:?}"
+    );
+    assert!(
+        !tty_out.contains("cHdu"),
+        "OSC-52 payload leaked: {tty_out:?}"
+    );
+    assert!(
+        !tty_out.contains("title"),
+        "C1 OSC payload leaked: {tty_out:?}"
+    );
+    assert!(
+        !tty_out.contains("dcs"),
+        "C1 DCS payload leaked: {tty_out:?}"
+    );
+    assert!(
+        tty_out.contains("prefix  "),
+        "expected tab expansion: {tty_out:?}"
+    );
+    assert!(
+        tty_out.contains("abcdegreen"),
+        "expected sanitized text: {tty_out:?}"
+    );
+}
+
+#[tokio::test]
+async fn law_iv_real_binary_signal_and_sigpipe_exit_codes() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws.path()).unwrap();
+
+    let chunk1 = format!(
+        "data: {}\n\n",
+        json!({ "choices": [{ "index": 0, "delta": { "content": "first-chunk\n" } }] })
+    );
+    let chunk2 = format!(
+        "data: {}\n\n",
+        json!({ "choices": [{ "index": 0, "delta": { "content": "second-chunk\n" } }] })
+    );
+
+    // 1. SIGINT -> exit 130 with valid schema_version: 1 JSON
+    let sigint_srv = spawn_controlled_sse_server(chunk1.as_bytes().to_vec(), None).await;
+    let sigint_child = xdg
+        .command()
+        .args([
+            "--workspace",
+            ws_root.to_str().unwrap(),
+            "--base-url",
+            &sigint_srv.base_url,
+            "--mode",
+            "read-only",
+            "--no-stdin",
+            "-p",
+            "wait for sigint",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn len for SIGINT");
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sigint_srv.on_chunk1_sent.notified(),
+    )
+    .await
+    .expect("timed out waiting for chunk1 before SIGINT");
+
+    let pid_int = Pid::from_raw(i32::try_from(sigint_child.id()).unwrap()).unwrap();
+    kill_process(pid_int, Signal::INT).expect("send SIGINT");
+    let sigint_out = tokio::task::spawn_blocking(move || sigint_child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        sigint_out.status.code(),
+        Some(i32::from(EXIT_SIGINT)),
+        "expected exit 130 on SIGINT, status={:?} stderr={}",
+        sigint_out.status,
+        String::from_utf8_lossy(&sigint_out.stderr)
+    );
+    let sigint_json: Value = serde_json::from_slice(&sigint_out.stdout).expect("SIGINT JSON");
+    assert_eq!(sigint_json["schema_version"], 1);
+    assert_eq!(sigint_json["ok"], false);
+    assert_eq!(sigint_json["exit_code"], i32::from(EXIT_SIGINT));
+    assert_eq!(sigint_json["error"]["code"], "sigint");
+
+    // 2. SIGTERM -> exit 143 with valid schema_version: 1 JSON
+    let sigterm_srv = spawn_controlled_sse_server(chunk1.as_bytes().to_vec(), None).await;
+    let sigterm_child = xdg
+        .command()
+        .args([
+            "--workspace",
+            ws_root.to_str().unwrap(),
+            "--base-url",
+            &sigterm_srv.base_url,
+            "--mode",
+            "read-only",
+            "--no-stdin",
+            "-p",
+            "wait for sigterm",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn len for SIGTERM");
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sigterm_srv.on_chunk1_sent.notified(),
+    )
+    .await
+    .expect("timed out waiting for chunk1 before SIGTERM");
+
+    let pid_term = Pid::from_raw(i32::try_from(sigterm_child.id()).unwrap()).unwrap();
+    kill_process(pid_term, Signal::TERM).expect("send SIGTERM");
+    let sigterm_out =
+        tokio::task::spawn_blocking(move || sigterm_child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(
+        sigterm_out.status.code(),
+        Some(i32::from(EXIT_SIGTERM)),
+        "expected exit 143 on SIGTERM, status={:?} stderr={}",
+        sigterm_out.status,
+        String::from_utf8_lossy(&sigterm_out.stderr)
+    );
+    let sigterm_json: Value = serde_json::from_slice(&sigterm_out.stdout).expect("SIGTERM JSON");
+    assert_eq!(sigterm_json["schema_version"], 1);
+    assert_eq!(sigterm_json["ok"], false);
+    assert_eq!(sigterm_json["exit_code"], i32::from(EXIT_SIGTERM));
+    assert_eq!(sigterm_json["error"]["code"], "sigterm");
+
+    // 3. SIGPIPE -> exit 141 and immediate inference cancellation when stdout pipe closes mid-stream
+    let sigpipe_srv =
+        spawn_controlled_sse_server(chunk1.as_bytes().to_vec(), Some(chunk2.as_bytes().to_vec()))
+            .await;
+    let mut sigpipe_child = xdg
+        .command()
+        .args([
+            "--workspace",
+            ws_root.to_str().unwrap(),
+            "--base-url",
+            &sigpipe_srv.base_url,
+            "--mode",
+            "read-only",
+            "--no-stdin",
+            "-p",
+            "stream for sigpipe",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn len for SIGPIPE");
+
+    let mut child_stdout = sigpipe_child.stdout.take().expect("piped stdout");
+    let first_bytes = tokio::task::spawn_blocking(move || {
+        let mut collected = Vec::new();
+        let mut byte = [0u8; 1];
+        while !collected.ends_with(b"first-chunk\n") {
+            let n = child_stdout.read(&mut byte).expect("read first-chunk");
+            assert!(n > 0, "stdout closed before first-chunk arrived");
+            collected.push(byte[0]);
+        }
+        drop(child_stdout);
+        collected
+    })
+    .await
+    .unwrap();
+    assert_eq!(first_bytes, b"first-chunk\n");
+
+    sigpipe_srv.allow_chunk2.notify_one();
+
+    let t0 = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio::task::spawn_blocking(move || {
+            sigpipe_child
+                .wait_with_output()
+                .expect("wait SIGPIPE child")
+        }),
+    )
+    .await
+    .expect("len must exit promptly on SIGPIPE")
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "SIGPIPE waited {elapsed:?} status={:?} stderr={}",
+        status.status,
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert_eq!(
+        status.status.code(),
+        Some(i32::from(EXIT_SIGPIPE)),
+        "expected exit 141 on mid-stream SIGPIPE, got {:?} stderr={}",
+        status.status,
+        String::from_utf8_lossy(&status.stderr)
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        if !sigpipe_srv.client_disconnected.load(Ordering::SeqCst) {
+            sigpipe_srv.on_disconnect.notified().await;
+        }
+    })
+    .await
+    .expect("SIGPIPE must cancel active inference HTTP stream immediately");
+    assert!(sigpipe_srv.client_disconnected.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn law_iv_readonly_subcommands_create_zero_xdg_dirs() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().unwrap();
+    let ws_root = fs::canonicalize(ws.path()).unwrap();
+
+    let srv = spawn_mock_server(|method, path, _| {
+        probe_route_reply(method, path, "m").unwrap_or_else(not_found_reply)
+    })
+    .await;
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let closed_url = format!("http://127.0.0.1:{closed_port}/v1");
+
+    let invocations: Vec<(Vec<&str>, u8)> = vec![
+        (vec!["--base-url", &srv.base_url, "health"], EXIT_OK),
+        (
+            vec!["--base-url", &srv.base_url, "health", "--json"],
+            EXIT_OK,
+        ),
+        (
+            vec!["--base-url", &closed_url, "health", "--json"],
+            EXIT_RUNTIME,
+        ),
+        (vec!["status"], EXIT_OK),
+        (vec!["status", "--json"], EXIT_OK),
+        (vec!["config"], EXIT_OK),
+        (vec!["config", "--json"], EXIT_OK),
+        (vec!["--base-url", &srv.base_url, "doctor"], EXIT_OK),
+        (
+            vec!["--base-url", &srv.base_url, "doctor", "--json"],
+            EXIT_OK,
+        ),
+        (vec!["sessions", "list"], EXIT_OK),
+        (vec!["sessions", "list", "--json"], EXIT_OK),
+    ];
+
+    for (args, expected_exit) in invocations {
+        let mut cmd = xdg.command();
+        cmd.arg("--workspace").arg(&ws_root).args(&args);
+        let out =
+            tokio::task::spawn_blocking(move || cmd.output().expect("run read-only subcommand"))
+                .await
+                .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(expected_exit)),
+            "unexpected exit for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_zero_xdg_len_dirs(&xdg);
+        assert!(!ws_root.join(".len").exists());
+        assert!(!ws_root.join(".lenrek").exists());
+    }
+}
+
+#[test]
+fn law_iv_external_verify_py_resolver_rejects_untrusted_paths() {
+    let uid = getuid().as_raw();
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+
+    // Layout: <root>/trusted_parent/{lenrek/verify.py, sub/repo}
+    let trusted_parent = root.join("trusted_parent");
+    let lenrek_dir = trusted_parent.join("lenrek");
+    let repo_dir = trusted_parent.join("sub/repo");
+    fs::create_dir_all(&lenrek_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    let verify_py = lenrek_dir.join("verify.py");
+    fs::write(&verify_py, "#!/usr/bin/env python3\n").unwrap();
+    fs::set_permissions(&trusted_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&lenrek_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        trusted_parent.join("sub"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&verify_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Trusted owned directory + regular file resolves cleanly
+    assert_eq!(
+        resolve_external_verify_py_from(&repo_dir, None, uid),
+        Some(verify_py.clone())
+    );
+    assert_eq!(
+        resolve_external_verify_py_from(&repo_dir, Some(verify_py.as_os_str()), uid),
+        Some(verify_py.clone())
+    );
+
+    // 2. Group/world-writable verify.py rejected
+    fs::set_permissions(&verify_py, fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+    assert_eq!(
+        resolve_external_verify_py_from(&repo_dir, Some(verify_py.as_os_str()), uid),
+        None
+    );
+    fs::set_permissions(&verify_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Group/world-writable lenrek dir rejected
+    fs::set_permissions(&lenrek_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+    fs::set_permissions(&lenrek_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 4. Group/world-writable ancestor dir stops climbing before reaching trusted_parent
+    fs::set_permissions(
+        trusted_parent.join("sub"),
+        fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+    fs::set_permissions(
+        trusted_parent.join("sub"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // 5. Wrong UID stops climbing / rejects explicit override
+    assert_eq!(
+        resolve_external_verify_py_from(&repo_dir, None, uid.wrapping_add(1)),
+        None
+    );
+    assert_eq!(
+        resolve_external_verify_py_from(
+            &repo_dir,
+            Some(verify_py.as_os_str()),
+            uid.wrapping_add(1)
+        ),
+        None
+    );
+
+    // 6. Symlinked verify.py or symlinked lenrek dir rejected
+    let real_target = root.join("real_verify.py");
+    fs::write(&real_target, "#!/usr/bin/env python3\n").unwrap();
+    fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+    let sym_verify = root.join("sym_verify.py");
+    symlink(&real_target, &sym_verify).unwrap();
+    assert_eq!(
+        resolve_external_verify_py_from(&repo_dir, Some(sym_verify.as_os_str()), uid),
+        None
+    );
+
+    fs::remove_file(&verify_py).unwrap();
+    symlink(&real_target, &verify_py).unwrap();
+    assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+
+    fs::remove_dir_all(&lenrek_dir).unwrap();
+    let real_lenrek = root.join("real_lenrek");
+    fs::create_dir_all(&real_lenrek).unwrap();
+    fs::write(real_lenrek.join("verify.py"), "#!/usr/bin/env python3\n").unwrap();
+    symlink(&real_lenrek, &lenrek_dir).unwrap();
+    assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+}

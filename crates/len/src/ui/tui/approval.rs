@@ -1,0 +1,2099 @@
+//! Full-canvas adaptive Approval Workspace (`W ⊥ L` prioritization, off-thread `-U3` diffs,
+//! Reject-with-Feedback, extra confirmation guardrails) and governance modals
+//! (Law Authorization, Ask-mode `run_command`, `/amend` pre-probe confirmation, `/revert`).
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use len_core::{Composer, ConfirmId, OpId, ProposalId, ProposalUserDecision};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+use crate::engine::{CommandApprovalRequest, LawAuthView, ProposalView, RevertView};
+use crate::workspace::{AmendStageOutput, LawAuthPreview};
+
+use super::highlight::diff_line_style;
+use super::sanitize::{sanitize_visible, sanitize_visible_single_line};
+use super::theme::Theme;
+use super::transcript::TranscriptState;
+
+/// Minimum width for wide 2-column split Approval Workspace; `< 110` switches to tabbed layout.
+pub const WIDE_APPROVAL_MIN_WIDTH: u16 = 110;
+
+/// Active tab in narrow (`width < 110`) Approval Workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalTab {
+    #[default]
+    Files = 0,
+    Diff = 1,
+    Probes = 2,
+    Transcript = 3,
+}
+
+impl ApprovalTab {
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::Files, Self::Diff, Self::Probes, Self::Transcript]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Files => "1:Files",
+            Self::Diff => "2:Diff",
+            Self::Probes => "3:Probes",
+            Self::Transcript => "4:Transcript",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Files => Self::Diff,
+            Self::Diff => Self::Probes,
+            Self::Probes => Self::Transcript,
+            Self::Transcript => Self::Files,
+        }
+    }
+}
+
+/// Focus pane in wide split view (`width >= 110`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WideFocus {
+    Files,
+    #[default]
+    Diff,
+}
+
+/// `W ⊥ L` layer classification ordered strictly `[LAW] < [PROTECTED] < [WORLD]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GovernanceLayer {
+    Law = 0,
+    Protected = 1,
+    World = 2,
+}
+
+impl GovernanceLayer {
+    #[must_use]
+    pub fn from_str_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "law" => Self::Law,
+            "protected" => Self::Protected,
+            _ => Self::World,
+        }
+    }
+
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Law => "[LAW]",
+            Self::Protected => "[PROTECTED]",
+            Self::World => "[WORLD]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileEntry {
+    pub path: String,
+    pub kind: String,
+    pub layer: GovernanceLayer,
+    pub lines: Vec<String>,
+    pub hunk_rows: Vec<usize>,
+}
+
+/// Precomputed off-thread diff bundle for Approval Workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDiffBundle {
+    pub entries: Vec<DiffFileEntry>,
+    pub full_sanitized_diff: String,
+}
+
+/// Action emitted by [`ApprovalWorkspace`] or modals back to `TuiApp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalAction {
+    None,
+    ProposalDecision {
+        confirm_id: ConfirmId,
+        decision: ProposalUserDecision,
+        feedback: Option<String>,
+    },
+    OpenDiffInPager(String),
+    LawDecision {
+        confirm_id: ConfirmId,
+        approved: bool,
+    },
+    CommandDecision {
+        op_id: OpId,
+        approved: bool,
+    },
+    AmendCommitDecision {
+        proposal_id: ProposalId,
+        approved: bool,
+        message: String,
+    },
+    RevertDecision {
+        confirm_id: ConfirmId,
+        approved: bool,
+        force: bool,
+    },
+}
+
+/// Parse and sort [`ProposalView`] diffs off-thread inside `tokio::task::spawn_blocking`.
+pub async fn prepare_proposal_diffs_off_thread(proposal: ProposalView) -> PreparedDiffBundle {
+    tokio::task::spawn_blocking(move || build_prepared_diff_bundle(&proposal))
+        .await
+        .unwrap_or_else(|_| PreparedDiffBundle {
+            entries: Vec::new(),
+            full_sanitized_diff: String::new(),
+        })
+}
+
+/// Build `W ⊥ L`-ordered file diff entries from a [`ProposalView`] with `VisibleEscape` sanitization.
+#[must_use]
+pub fn build_prepared_diff_bundle(proposal: &ProposalView) -> PreparedDiffBundle {
+    let full_sanitized_diff = sanitize_visible(&proposal.preview);
+    let parsed_sections = parse_unified_diff_sections(&full_sanitized_diff);
+
+    let mut entries: Vec<DiffFileEntry> = if let Some(staged) = &proposal.staged
+        && !staged.diff_entries.is_empty()
+    {
+        staged
+            .diff_entries
+            .iter()
+            .map(|de| {
+                let clean_path = sanitize_visible_single_line(&de.path);
+                let lines = parsed_sections
+                    .iter()
+                    .find(|(p, _)| *p == clean_path)
+                    .map(|(_, ls)| ls.clone())
+                    .unwrap_or_else(|| vec![format!("{} ({})", clean_path, de.kind)]);
+                let hunk_rows = find_hunk_rows(&lines);
+                DiffFileEntry {
+                    path: clean_path,
+                    kind: sanitize_visible_single_line(&de.kind),
+                    layer: GovernanceLayer::from_str_label(&de.layer),
+                    lines,
+                    hunk_rows,
+                }
+            })
+            .collect()
+    } else {
+        parsed_sections
+            .into_iter()
+            .map(|(path, lines)| {
+                let hunk_rows = find_hunk_rows(&lines);
+                let layer = if path == "lenrek.toml" {
+                    GovernanceLayer::Law
+                } else {
+                    GovernanceLayer::World
+                };
+                let kind = if lines.first().is_some_and(|l| l.starts_with("+++ "))
+                    || lines
+                        .iter()
+                        .take(5)
+                        .any(|l| l == "--- /dev/null" || l.starts_with("new file mode "))
+                {
+                    "added"
+                } else if lines.first().is_some_and(|l| l.starts_with("--- "))
+                    || lines
+                        .iter()
+                        .take(5)
+                        .any(|l| l == "+++ /dev/null" || l.starts_with("deleted file mode "))
+                {
+                    "deleted"
+                } else {
+                    "modified"
+                }
+                .to_string();
+                DiffFileEntry {
+                    path,
+                    kind,
+                    layer,
+                    lines,
+                    hunk_rows,
+                }
+            })
+            .collect()
+    };
+
+    // Enforce strict W ⊥ L priority order: [LAW] -> [PROTECTED] -> [WORLD], then path.
+    entries.sort_by(|a, b| a.layer.cmp(&b.layer).then_with(|| a.path.cmp(&b.path)));
+
+    PreparedDiffBundle {
+        entries,
+        full_sanitized_diff,
+    }
+}
+
+fn parse_unified_diff_sections(sanitized_diff: &str) -> Vec<(String, Vec<String>)> {
+    let lines: Vec<&str> = sanitized_diff.lines().collect();
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
+    let mut expect_udiff_minus = false;
+    let mut expect_udiff_plus = false;
+    let mut in_git_header = false;
+
+    let flush = |cur_path: &mut Option<String>,
+                 cur_lines: &mut Vec<String>,
+                 sections: &mut Vec<(String, Vec<String>)>| {
+        if let Some(prev_p) = cur_path.take() {
+            sections.push((prev_p, std::mem::take(cur_lines)));
+        }
+    };
+
+    for (i, &line) in lines.iter().enumerate() {
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                cur_lines.push(line.to_string());
+                continue;
+            }
+            if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                cur_lines.push(line.to_string());
+                continue;
+            }
+            if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                cur_lines.push(line.to_string());
+                continue;
+            }
+            if line.starts_with('\\') {
+                cur_lines.push(line.to_string());
+                continue;
+            }
+            // Unexpected non-hunk line ended the hunk early.
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if let Some((o, n)) = parse_hunk_counts(line) {
+            old_rem = o;
+            new_rem = n;
+            expect_udiff_minus = false;
+            expect_udiff_plus = false;
+            in_git_header = false;
+            if cur_path.is_some() {
+                cur_lines.push(line.to_string());
+            }
+            continue;
+        }
+
+        if line.starts_with("diff --git ") {
+            flush(&mut cur_path, &mut cur_lines, &mut sections);
+            cur_path = Some(parse_git_diff_path(line));
+            cur_lines.push(line.to_string());
+            in_git_header = true;
+            expect_udiff_minus = true;
+            expect_udiff_plus = false;
+            continue;
+        }
+
+        if in_git_header
+            && (line.starts_with("index ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode ")
+                || line.starts_with("similarity index ")
+                || line.starts_with("rename from ")
+                || line.starts_with("rename to "))
+        {
+            cur_lines.push(line.to_string());
+            continue;
+        }
+
+        if let Some(raw_p) = line.strip_prefix("~~~ ") {
+            flush(&mut cur_path, &mut cur_lines, &mut sections);
+            cur_path = Some(raw_p.trim().to_string());
+            cur_lines.push(line.to_string());
+            expect_udiff_minus = true;
+            expect_udiff_plus = false;
+            in_git_header = false;
+            continue;
+        }
+
+        if let Some(raw_p) = line.strip_prefix("--- ") {
+            let is_udiff_header = in_git_header
+                || raw_p.trim() == "/dev/null"
+                || (lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+                    && lines.get(i + 2).is_some_and(|n| n.starts_with("@@"))
+                    && (!cur_lines.iter().any(|l| l.starts_with("+++ "))
+                        || cur_path.as_deref().is_some_and(|cp| {
+                            let stripped = raw_p.trim();
+                            stripped.strip_prefix("a/").unwrap_or(stripped) == cp
+                        })));
+            if expect_udiff_minus && is_udiff_header {
+                cur_lines.push(line.to_string());
+                expect_udiff_minus = false;
+                expect_udiff_plus = true;
+                if in_git_header
+                    && cur_path.as_deref().is_some_and(str::is_empty)
+                    && raw_p.trim() != "/dev/null"
+                {
+                    let p = raw_p.trim();
+                    cur_path = Some(p.strip_prefix("a/").unwrap_or(p).to_string());
+                }
+                continue;
+            }
+            flush(&mut cur_path, &mut cur_lines, &mut sections);
+            let is_raw_udiff_pair = lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+                && lines.get(i + 2).is_some_and(|n| n.starts_with("@@"));
+            if is_raw_udiff_pair {
+                let plus_p = lines[i + 1].strip_prefix("+++ ").unwrap_or("").trim();
+                let minus_p = raw_p.trim();
+                let derived = if plus_p != "/dev/null" && !plus_p.is_empty() {
+                    plus_p.strip_prefix("b/").unwrap_or(plus_p).to_string()
+                } else {
+                    minus_p.strip_prefix("a/").unwrap_or(minus_p).to_string()
+                };
+                cur_path = Some(derived);
+                cur_lines.push(line.to_string());
+                expect_udiff_minus = false;
+                expect_udiff_plus = true;
+                in_git_header = false;
+            } else {
+                cur_path = Some(raw_p.trim().to_string());
+                cur_lines.push(line.to_string());
+                expect_udiff_minus = true;
+                expect_udiff_plus = false;
+                in_git_header = false;
+            }
+            continue;
+        }
+
+        if let Some(raw_p) = line.strip_prefix("+++ ") {
+            if expect_udiff_plus {
+                cur_lines.push(line.to_string());
+                expect_udiff_plus = false;
+                if in_git_header && raw_p.trim() != "/dev/null" {
+                    let p = raw_p.trim();
+                    if let Some(stripped) = p.strip_prefix("b/") {
+                        cur_path = Some(stripped.to_string());
+                    }
+                }
+                in_git_header = false;
+                continue;
+            }
+            flush(&mut cur_path, &mut cur_lines, &mut sections);
+            cur_path = Some(raw_p.trim().to_string());
+            cur_lines.push(line.to_string());
+            expect_udiff_minus = true;
+            expect_udiff_plus = false;
+            in_git_header = false;
+            continue;
+        }
+
+        expect_udiff_minus = false;
+        expect_udiff_plus = false;
+        in_git_header = false;
+        if cur_path.is_some() {
+            cur_lines.push(line.to_string());
+        }
+    }
+
+    flush(&mut cur_path, &mut cur_lines, &mut sections);
+    sections
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let space_idx = rest.find(' ')?;
+    let old_part = &rest[..space_idx];
+    let after_old = rest[space_idx + 1..].strip_prefix('+')?;
+    let new_end = after_old.find(' ')?;
+    let new_part = &after_old[..new_end];
+    let old_count = parse_hunk_range_len(old_part)?;
+    let new_count = parse_hunk_range_len(new_part)?;
+    Some((old_count, new_count))
+}
+
+fn parse_hunk_range_len(part: &str) -> Option<usize> {
+    if let Some((_, count)) = part.split_once(',') {
+        count.parse::<usize>().ok()
+    } else {
+        part.parse::<usize>().ok().map(|_| 1)
+    }
+}
+
+fn parse_git_diff_path(line: &str) -> String {
+    let rest = line.strip_prefix("diff --git ").unwrap_or("").trim();
+    if let Some(idx) = rest.find(" b/") {
+        return rest[idx + 3..].trim().to_string();
+    }
+    rest.split_whitespace()
+        .last()
+        .map(|s| s.strip_prefix("b/").unwrap_or(s))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn find_hunk_rows(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| l.starts_with("@@").then_some(idx))
+        .collect()
+}
+
+/// Interactive full-canvas adaptive Approval Workspace.
+#[derive(Debug, Clone)]
+pub struct ApprovalWorkspace {
+    pub proposal: ProposalView,
+    pub files: Vec<DiffFileEntry>,
+    pub full_sanitized_diff: String,
+    pub selected_file: usize,
+    pub diff_v_scroll: usize,
+    pub diff_h_scroll: usize,
+    pub probe_v_scroll: usize,
+    pub wide_focus: WideFocus,
+    pub active_tab: ApprovalTab,
+    pub confirm_arm: Option<String>,
+    pub rejection_input: Option<Composer>,
+}
+
+impl ApprovalWorkspace {
+    #[must_use]
+    pub fn new(proposal: ProposalView) -> Self {
+        let bundle = build_prepared_diff_bundle(&proposal);
+        Self {
+            proposal,
+            files: bundle.entries,
+            full_sanitized_diff: bundle.full_sanitized_diff,
+            selected_file: 0,
+            diff_v_scroll: 0,
+            diff_h_scroll: 0,
+            probe_v_scroll: 0,
+            wide_focus: WideFocus::Diff,
+            active_tab: ApprovalTab::Files,
+            confirm_arm: None,
+            rejection_input: None,
+        }
+    }
+
+    pub fn apply_prepared_diff(&mut self, bundle: PreparedDiffBundle) {
+        self.files = bundle.entries;
+        self.full_sanitized_diff = bundle.full_sanitized_diff;
+        if self.selected_file >= self.files.len() {
+            self.selected_file = self.files.len().saturating_sub(1);
+        }
+    }
+
+    #[must_use]
+    pub fn is_rejection_input_open(&self) -> bool {
+        self.rejection_input.is_some()
+    }
+
+    pub fn close_rejection_input(&mut self) {
+        self.rejection_input = None;
+    }
+
+    /// Returns `Some(reason)` when `[LAW]`, `[PROTECTED]`, `energy_after > 0`, or `0 -> 0`
+    /// confirmation mandates a two-step explicit confirmation guardrail.
+    #[must_use]
+    pub fn extra_confirm_reason(&self) -> Option<String> {
+        if self.files.iter().any(|f| f.layer == GovernanceLayer::Law) {
+            return Some("touches [LAW] (lenrek.toml)".to_string());
+        }
+        if self
+            .files
+            .iter()
+            .any(|f| f.layer == GovernanceLayer::Protected)
+        {
+            return Some("touches [PROTECTED] file(s)".to_string());
+        }
+        if self.proposal.energy_after > 0 {
+            return Some(format!("energy > 0 (E={})", self.proposal.energy_after));
+        }
+        if self.proposal.energy_before == 0
+            && self.proposal.energy_after == 0
+            && self.proposal.needs_confirm
+        {
+            return Some("0 -> 0 governed transition".to_string());
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn is_dry_run(&self) -> bool {
+        self.proposal
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.dry_run_only)
+    }
+
+    #[must_use]
+    pub fn is_admissible(&self) -> bool {
+        self.proposal.staged.as_ref().is_none_or(|s| s.admissible)
+    }
+
+    fn current_diff_lines(&self) -> &[String] {
+        self.files
+            .get(self.selected_file)
+            .map_or(&[], |f| f.lines.as_slice())
+    }
+
+    fn current_diff_line_count(&self) -> usize {
+        let raw = self.current_diff_lines();
+        if raw.is_empty() {
+            sanitize_visible(&self.proposal.preview).lines().count()
+        } else {
+            raw.len()
+        }
+    }
+
+    pub fn jump_next_hunk(&mut self) {
+        let Some(entry) = self.files.get(self.selected_file) else {
+            return;
+        };
+        if let Some(&next_row) = entry.hunk_rows.iter().find(|&&r| r > self.diff_v_scroll) {
+            self.diff_v_scroll = next_row;
+        }
+    }
+
+    pub fn jump_prev_hunk(&mut self) {
+        let Some(entry) = self.files.get(self.selected_file) else {
+            return;
+        };
+        if let Some(&prev_row) = entry
+            .hunk_rows
+            .iter()
+            .rev()
+            .find(|&&r| r < self.diff_v_scroll)
+        {
+            self.diff_v_scroll = prev_row;
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, is_wide: bool) -> ApprovalAction {
+        if let Some(composer) = &mut self.rejection_input {
+            return handle_rejection_composer_key(composer, key, self.proposal.confirm_id)
+                .unwrap_or_else(|| {
+                    self.rejection_input = None;
+                    ApprovalAction::None
+                });
+        }
+
+        if let Some(reason) = &self.confirm_arm {
+            match key.code {
+                KeyCode::Char('y' | 'a') | KeyCode::Enter => {
+                    self.confirm_arm = None;
+                    return ApprovalAction::ProposalDecision {
+                        confirm_id: self.proposal.confirm_id,
+                        decision: ProposalUserDecision::Approve,
+                        feedback: None,
+                    };
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    let _ = reason;
+                    self.confirm_arm = None;
+                    return ApprovalAction::None;
+                }
+                _ => {
+                    self.confirm_arm = None;
+                }
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('1') => {
+                self.active_tab = ApprovalTab::Files;
+            }
+            KeyCode::Char('2') => {
+                self.active_tab = ApprovalTab::Diff;
+            }
+            KeyCode::Char('3') => {
+                self.active_tab = ApprovalTab::Probes;
+            }
+            KeyCode::Char('4') => {
+                self.active_tab = ApprovalTab::Transcript;
+            }
+            KeyCode::Tab => {
+                if is_wide {
+                    self.wide_focus = match self.wide_focus {
+                        WideFocus::Files => WideFocus::Diff,
+                        WideFocus::Diff => WideFocus::Files,
+                    };
+                } else {
+                    self.active_tab = self.active_tab.next();
+                }
+            }
+            KeyCode::Char('a' | 'y') => {
+                if self.is_dry_run() || !self.is_admissible() {
+                    return ApprovalAction::None;
+                }
+                if let Some(reason) = self.extra_confirm_reason() {
+                    self.confirm_arm = Some(reason);
+                    return ApprovalAction::None;
+                }
+                return ApprovalAction::ProposalDecision {
+                    confirm_id: self.proposal.confirm_id,
+                    decision: ProposalUserDecision::Approve,
+                    feedback: None,
+                };
+            }
+            KeyCode::Char('d') | KeyCode::Esc => {
+                return ApprovalAction::ProposalDecision {
+                    confirm_id: self.proposal.confirm_id,
+                    decision: ProposalUserDecision::Defer,
+                    feedback: None,
+                };
+            }
+            KeyCode::Char('r') => {
+                self.rejection_input = Some(Composer::new());
+            }
+            KeyCode::Char('v') => {
+                return ApprovalAction::OpenDiffInPager(self.full_sanitized_diff.clone());
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.diff_h_scroll = self.diff_h_scroll.saturating_sub(4);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.diff_h_scroll = self.diff_h_scroll.saturating_add(4);
+            }
+            KeyCode::Char('{') => self.jump_prev_hunk(),
+            KeyCode::Char('}') => self.jump_next_hunk(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                let step_files = (is_wide && self.wide_focus == WideFocus::Files)
+                    || (!is_wide && self.active_tab == ApprovalTab::Files);
+                if step_files {
+                    if self.selected_file + 1 < self.files.len() {
+                        self.selected_file += 1;
+                        self.diff_v_scroll = 0;
+                        self.diff_h_scroll = 0;
+                    }
+                } else if !is_wide && self.active_tab == ApprovalTab::Probes {
+                    self.probe_v_scroll = self.probe_v_scroll.saturating_add(1);
+                } else {
+                    let max_v = self.current_diff_line_count().saturating_sub(1);
+                    self.diff_v_scroll = (self.diff_v_scroll + 1).min(max_v);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let step_files = (is_wide && self.wide_focus == WideFocus::Files)
+                    || (!is_wide && self.active_tab == ApprovalTab::Files);
+                if step_files {
+                    if self.selected_file > 0 {
+                        self.selected_file -= 1;
+                        self.diff_v_scroll = 0;
+                        self.diff_h_scroll = 0;
+                    }
+                } else if !is_wide && self.active_tab == ApprovalTab::Probes {
+                    self.probe_v_scroll = self.probe_v_scroll.saturating_sub(1);
+                } else {
+                    self.diff_v_scroll = self.diff_v_scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::PageDown => {
+                let max_v = self.current_diff_line_count().saturating_sub(1);
+                self.diff_v_scroll = (self.diff_v_scroll + 10).min(max_v);
+            }
+            KeyCode::PageUp => {
+                self.diff_v_scroll = self.diff_v_scroll.saturating_sub(10);
+            }
+            _ => {}
+        }
+        ApprovalAction::None
+    }
+
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        transcript: &mut TranscriptState,
+    ) {
+        if area.width < 4 || area.height < 4 {
+            return;
+        }
+        frame.render_widget(Clear, area);
+
+        let footer_h = if self.rejection_input.is_some() { 4 } else { 2 };
+        let banner_h = u16::from(self.confirm_arm.is_some());
+        let outer = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(banner_h),
+            Constraint::Min(3),
+            Constraint::Length(footer_h),
+        ])
+        .split(area);
+
+        self.render_header(frame, outer[0], theme);
+        if let Some(reason) = &self.confirm_arm {
+            let warn = Paragraph::new(Line::from(vec![
+                Span::styled(" ⚠ CONFIRM REQUIRED ", theme.danger_badge),
+                Span::styled(
+                    format!(" ({reason}) — press 'y' / Enter to commit, 'Esc' to disarm"),
+                    theme.notice,
+                ),
+            ]));
+            frame.render_widget(warn, outer[1]);
+        }
+
+        if area.width >= WIDE_APPROVAL_MIN_WIDTH {
+            self.render_wide(frame, outer[2], theme);
+        } else {
+            self.render_narrow(frame, outer[2], theme, transcript);
+        }
+
+        self.render_footer(frame, outer[3], theme);
+    }
+
+    fn render_header(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let mut spans = vec![
+            Span::styled(" Approval Workspace ", theme.header_title),
+            Span::styled(
+                format!(
+                    " E: {} -> {} ",
+                    self.proposal.energy_before, self.proposal.energy_after
+                ),
+                if self.proposal.energy_after == 0 {
+                    theme.tool_success
+                } else {
+                    theme.notice
+                },
+            ),
+            Span::styled(format!(" {} file(s) ", self.files.len()), theme.header_meta),
+        ];
+        if self.is_dry_run() {
+            spans.push(Span::styled(" [SHADOW DRY-RUN] ", theme.mode_shadow));
+        }
+        if !self.is_admissible() {
+            spans.push(Span::styled(" [INADMISSIBLE] ", theme.danger_badge));
+        }
+        if let Some(reason) = self.extra_confirm_reason() {
+            spans.push(Span::styled(format!(" [{reason}] "), theme.protected_badge));
+        }
+        let mut lines = vec![Line::from(spans)];
+        if let Some(staged) = &self.proposal.staged
+            && let Some(err) = &staged.admissibility_error
+        {
+            lines.push(Line::from(Span::styled(
+                sanitize_visible_single_line(err),
+                theme.error,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Review W ⊥ L files, -U3 diff, and probe outcomes before admitting.",
+                theme.muted,
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines).style(theme.header_bg), area);
+    }
+
+    fn render_wide(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let cols = Layout::horizontal([Constraint::Length(38), Constraint::Min(40)]).split(area);
+        let right = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(cols[1]);
+
+        let rail_border = if self.wide_focus == WideFocus::Files {
+            theme.composer_focused
+        } else {
+            theme.modal_border
+        };
+        let diff_border = if self.wide_focus == WideFocus::Diff {
+            theme.composer_focused
+        } else {
+            theme.modal_border
+        };
+
+        self.render_file_rail(frame, cols[0], theme, rail_border);
+        self.render_diff_pane(frame, right[0], theme, diff_border);
+        self.render_probes_pane(frame, right[1], theme);
+    }
+
+    fn render_narrow(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        transcript: &mut TranscriptState,
+    ) {
+        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).split(area);
+        let mut tab_spans = Vec::new();
+        for tab in ApprovalTab::all() {
+            let style = if tab == self.active_tab {
+                theme.selected_row
+            } else {
+                theme.muted
+            };
+            tab_spans.push(Span::styled(format!(" [{}] ", tab.label()), style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[0]);
+
+        match self.active_tab {
+            ApprovalTab::Files => self.render_file_rail(frame, rows[1], theme, theme.modal_border),
+            ApprovalTab::Diff => self.render_diff_pane(frame, rows[1], theme, theme.modal_border),
+            ApprovalTab::Probes => self.render_probes_pane(frame, rows[1], theme),
+            ApprovalTab::Transcript => {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(theme.modal_border)
+                    .title(" Transcript ");
+                let inner = block.inner(rows[1]);
+                frame.render_widget(block, rows[1]);
+                transcript.render_to_buffer(inner, frame.buffer_mut(), theme);
+            }
+        }
+    }
+
+    fn render_file_rail(&self, frame: &mut Frame, area: Rect, theme: &Theme, border_style: Style) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(" W ⊥ L Files ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let lines: Vec<Line<'static>> = if self.files.is_empty() {
+            vec![Line::from(Span::styled("(no file entries)", theme.muted))]
+        } else {
+            self.files
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let layer_style = match f.layer {
+                        GovernanceLayer::Law => theme.law_badge,
+                        GovernanceLayer::Protected => theme.protected_badge,
+                        GovernanceLayer::World => theme.world_badge,
+                    };
+                    let kind_sym = match f.kind.as_str() {
+                        "added" => "+",
+                        "deleted" => "-",
+                        _ => "~",
+                    };
+                    let row_style = if idx == self.selected_file {
+                        theme.selected_row
+                    } else {
+                        theme.assistant_body
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{} ", f.layer.badge()), layer_style),
+                        Span::styled(format!("{kind_sym} {}", f.path), row_style),
+                    ])
+                })
+                .collect()
+        };
+        let scroll =
+            self.selected_file
+                .saturating_sub(usize::from(inner.height.saturating_sub(1))) as u16;
+        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+    }
+
+    fn render_diff_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme, border_style: Style) {
+        let title = self.files.get(self.selected_file).map_or_else(
+            || " Diff ".to_string(),
+            |f| {
+                format!(
+                    " {} {} (h={}) ",
+                    f.layer.badge(),
+                    f.path,
+                    self.diff_h_scroll
+                )
+            },
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let raw_lines = self.current_diff_lines();
+        let vis_lines = if raw_lines.is_empty() {
+            let preview_clean = sanitize_visible(&self.proposal.preview);
+            styled_diff_lines(
+                preview_clean.lines(),
+                self.diff_v_scroll,
+                self.diff_h_scroll,
+                usize::from(inner.height),
+                theme,
+            )
+        } else {
+            styled_diff_lines(
+                raw_lines.iter().map(String::as_str),
+                self.diff_v_scroll,
+                self.diff_h_scroll,
+                usize::from(inner.height),
+                theme,
+            )
+        };
+        frame.render_widget(Paragraph::new(vis_lines), inner);
+    }
+
+    fn render_probes_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.modal_border)
+            .title(" Probes ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let mut lines = Vec::new();
+        if let Some(staged) = &self.proposal.staged {
+            if staged.probes.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No governed probes recorded (unmanaged or dry-run).",
+                    theme.muted,
+                )));
+            } else {
+                for p in &staged.probes {
+                    let badge = if p.passed { "PASS" } else { "FAIL" };
+                    let b_style = if p.passed {
+                        theme.tool_success
+                    } else {
+                        theme.tool_error
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("[{badge}] "), b_style),
+                        Span::styled(
+                            format!(
+                                "{} (w={}, exit={})",
+                                sanitize_visible_single_line(&p.name),
+                                p.weight,
+                                p.exit_code
+                            ),
+                            theme.assistant_body,
+                        ),
+                    ]));
+                    if !p.tail.trim().is_empty() {
+                        for tl in sanitize_visible(&p.tail).lines().take(3) {
+                            lines.push(Line::from(Span::styled(format!("  {tl}"), theme.muted)));
+                        }
+                    }
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Energy: {} -> {}",
+                    self.proposal.energy_before, self.proposal.energy_after
+                ),
+                theme.assistant_body,
+            )));
+        }
+
+        let scroll = self.probe_v_scroll.min(lines.len().saturating_sub(1)) as u16;
+        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if let Some(composer) = &self.rejection_input {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.composer_focused)
+                .title(" Reject with Feedback (Enter submit · Esc back) ");
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let laid = composer.layout(usize::from(inner.width.max(4)));
+            let lines: Vec<Line<'static>> = laid
+                .visual_lines
+                .iter()
+                .map(|l| Line::from(Span::styled(l.clone(), theme.composer_text)))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), inner);
+            if inner.width > 0 && inner.height > 0 {
+                let cx = inner.x + (laid.cursor_col as u16).min(inner.width.saturating_sub(1));
+                let cy = inner.y + (laid.cursor_row as u16).min(inner.height.saturating_sub(1));
+                frame.set_cursor_position((cx, cy));
+            }
+            return;
+        }
+
+        let approve_hint = if self.is_dry_run() || !self.is_admissible() {
+            "[shadow/inadmissible]"
+        } else {
+            "[a/y] Approve"
+        };
+        let hint = format!(
+            "{approve_hint} · [d/Esc] Defer · [r] Reject+Feedback · [h/l] HScroll · [{{ / }}] Hunk · [v] Pager · [Tab] Switch"
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint, theme.footer_hint)))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
+}
+
+fn handle_rejection_composer_key(
+    composer: &mut Composer,
+    key: KeyEvent,
+    confirm_id: ConfirmId,
+) -> Option<ApprovalAction> {
+    match key.code {
+        KeyCode::Esc => None,
+        KeyCode::Enter => {
+            let raw = composer.text();
+            let trimmed = raw.trim().to_string();
+            let feedback = if trimmed.is_empty() {
+                "User rejected proposed changes".to_string()
+            } else {
+                trimmed
+            };
+            Some(ApprovalAction::ProposalDecision {
+                confirm_id,
+                decision: ProposalUserDecision::Reject,
+                feedback: Some(feedback),
+            })
+        }
+        KeyCode::Backspace => {
+            composer.backspace();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Delete => {
+            composer.delete_forward();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Left => {
+            composer.move_left();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Right => {
+            composer.move_right();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Home => {
+            composer.move_home();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::End => {
+            composer.move_end();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            composer.delete_word_backward();
+            Some(ApprovalAction::None)
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            composer.insert_char(ch);
+            Some(ApprovalAction::None)
+        }
+        _ => Some(ApprovalAction::None),
+    }
+}
+
+/// Modal prompting strictly per-invocation human Law Authorization before running governed probes.
+#[derive(Debug, Clone)]
+pub struct LawAuthModal {
+    pub view: LawAuthView,
+    pub scroll: u16,
+}
+
+impl LawAuthModal {
+    #[must_use]
+    pub const fn new(view: LawAuthView) -> Self {
+        Self { view, scroll: 0 }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::LawDecision {
+                confirm_id: self.view.confirm_id,
+                approved: true,
+            },
+            KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::LawDecision {
+                confirm_id: self.view.confirm_id,
+                approved: false,
+            },
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.scroll = self.scroll.saturating_add(1);
+                ApprovalAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.scroll = self.scroll.saturating_sub(1);
+                ApprovalAction::None
+            }
+            _ => ApprovalAction::None,
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let popup = centered_modal_rect(area, 86, 80);
+        if popup.width < 10 || popup.height < 6 {
+            return;
+        }
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.modal_border)
+            .style(theme.modal_bg)
+            .title(" Law Authorization Required (Per-Invocation) ");
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
+        let lines = build_law_preview_lines(
+            &self.view.law_hash,
+            self.view.detail.as_ref(),
+            &self.view.formatted_summary,
+            theme,
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0)),
+            rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "[y/Enter] Authorize & Run Probes · [n/Esc] Decline · [j/k] Scroll",
+                theme.footer_hint,
+            ))),
+            rows[1],
+        );
+    }
+}
+
+fn build_law_preview_lines(
+    law_hash: &str,
+    detail: Option<&LawAuthPreview>,
+    formatted_summary: &str,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(vec![
+        Span::styled("law_hash: ", theme.muted),
+        Span::styled(sanitize_visible_single_line(law_hash), theme.law_badge),
+    ])];
+    if let Some(detail) = detail {
+        lines.push(Line::from(vec![
+            Span::styled("world_hash: ", theme.muted),
+            Span::styled(
+                sanitize_visible_single_line(&detail.world_hash),
+                theme.assistant_body,
+            ),
+        ]));
+        if let Some(head) = &detail.head_hash {
+            lines.push(Line::from(vec![
+                Span::styled("head: ", theme.muted),
+                Span::styled(sanitize_visible_single_line(head), theme.assistant_body),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("read_allow: ", theme.muted),
+            Span::styled(
+                format!(
+                    "{:?}",
+                    detail
+                        .read_allow
+                        .iter()
+                        .map(|s| sanitize_visible_single_line(s))
+                        .collect::<Vec<_>>()
+                ),
+                theme.assistant_body,
+            ),
+        ]));
+        if detail.rw_allow.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("rw_allow: ", theme.muted),
+                Span::styled("[] (none)", theme.tool_success),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" DANGER rw_allow ", theme.danger_badge),
+                Span::styled(
+                    format!(
+                        " {:?}",
+                        detail
+                            .rw_allow
+                            .iter()
+                            .map(|s| sanitize_visible_single_line(s))
+                            .collect::<Vec<_>>()
+                    ),
+                    theme.error,
+                ),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("env_allow: ", theme.muted),
+            Span::styled(
+                format!(
+                    "{:?}",
+                    detail
+                        .env_allow
+                        .iter()
+                        .map(|s| sanitize_visible_single_line(s))
+                        .collect::<Vec<_>>()
+                ),
+                theme.assistant_body,
+            ),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Invariants ([[invariant]]):",
+            theme.md_h3,
+        )));
+        for inv in &detail.invariants {
+            let cmd_str = inv
+                .cmd
+                .iter()
+                .map(|c| sanitize_visible_single_line(c))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        " • {} (w={}): ",
+                        sanitize_visible_single_line(&inv.name),
+                        inv.weight
+                    ),
+                    theme.tool_header,
+                ),
+                Span::styled(cmd_str, theme.assistant_body),
+            ]));
+        }
+    } else {
+        for raw_line in sanitize_visible(formatted_summary).lines() {
+            let style = if raw_line.contains("rw_allow") {
+                theme.danger_badge
+            } else {
+                theme.assistant_body
+            };
+            lines.push(Line::from(Span::styled(raw_line.to_string(), style)));
+        }
+    }
+    lines
+}
+
+/// Ask-mode `run_command` execution approval modal.
+#[derive(Debug, Clone)]
+pub struct CommandApprovalModal {
+    pub req: CommandApprovalRequest,
+}
+
+impl CommandApprovalModal {
+    #[must_use]
+    pub const fn new(req: CommandApprovalRequest) -> Self {
+        Self { req }
+    }
+
+    pub fn handle_key(&self, key: KeyEvent) -> ApprovalAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::CommandDecision {
+                op_id: self.req.op_id,
+                approved: true,
+            },
+            KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::CommandDecision {
+                op_id: self.req.op_id,
+                approved: false,
+            },
+            _ => ApprovalAction::None,
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let popup = centered_modal_rect(area, 80, 60);
+        if popup.width < 10 || popup.height < 6 {
+            return;
+        }
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.modal_border)
+            .style(theme.modal_bg)
+            .title(" Confirm Confined Command (Profile::Actor) ");
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let timeout_label = self
+            .req
+            .timeout_secs
+            .map_or_else(|| "default".to_string(), |s| format!("{s}s"));
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("call_id: ", theme.muted),
+                Span::styled(
+                    sanitize_visible_single_line(&self.req.call_id),
+                    theme.assistant_body,
+                ),
+                Span::styled(format!("  timeout: {timeout_label}"), theme.muted),
+            ]),
+            Line::from(Span::styled(
+                "Sandbox: namespaces + Landlock ABI V3 (W' RW only, protected RO)",
+                theme.muted,
+            )),
+            Line::default(),
+            Line::from(Span::styled("Command:", theme.tool_header)),
+            Line::from(Span::styled(
+                sanitize_visible(&self.req.command),
+                theme.notice,
+            )),
+            Line::default(),
+            Line::from(Span::styled(
+                "[y/Enter] Approve Execution · [n/Esc] Deny",
+                theme.footer_hint,
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+}
+
+/// `/amend` pre-probe human confirmation modal displaying full sanitized `lenrek.toml`
+/// + protected diff strictly BEFORE `CommitAmend { approved: true, .. }`.
+#[derive(Debug, Clone)]
+pub struct AmendConfirmModal {
+    pub staged: AmendStageOutput,
+    pub message: Composer,
+    pub editing_message: bool,
+    pub scroll: u16,
+}
+
+impl AmendConfirmModal {
+    #[must_use]
+    pub fn new(staged: AmendStageOutput) -> Self {
+        let mut message = Composer::new();
+        message.insert_str("amend law");
+        Self {
+            staged,
+            message,
+            editing_message: false,
+            scroll: 0,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        if self.editing_message {
+            match key.code {
+                KeyCode::Esc => {
+                    self.editing_message = false;
+                    return ApprovalAction::None;
+                }
+                KeyCode::Enter => {
+                    self.editing_message = false;
+                    return ApprovalAction::None;
+                }
+                KeyCode::Backspace => {
+                    self.message.backspace();
+                    return ApprovalAction::None;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.message.insert_char(c);
+                    return ApprovalAction::None;
+                }
+                _ => return ApprovalAction::None,
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let msg = self.message.text().trim().to_string();
+                let final_msg = if msg.is_empty() {
+                    "amend law".to_string()
+                } else {
+                    msg
+                };
+                ApprovalAction::AmendCommitDecision {
+                    proposal_id: self.staged.proposal_id,
+                    approved: true,
+                    message: final_msg,
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::AmendCommitDecision {
+                proposal_id: self.staged.proposal_id,
+                approved: false,
+                message: String::new(),
+            },
+            KeyCode::Char('m') => {
+                self.editing_message = true;
+                ApprovalAction::None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.scroll = self.scroll.saturating_add(1);
+                ApprovalAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.scroll = self.scroll.saturating_sub(1);
+                ApprovalAction::None
+            }
+            _ => ApprovalAction::None,
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let popup = centered_modal_rect(area, 92, 88);
+        if popup.width < 10 || popup.height < 6 {
+            return;
+        }
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.law_badge)
+            .style(theme.modal_bg)
+            .title(" /amend Pre-Probe Confirmation (LawStep) ");
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).split(inner);
+
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(" [LAW STEP] ", theme.danger_badge),
+                Span::styled(
+                    format!(
+                        " {} delta entry(ies), new law_hash={}",
+                        self.staged.delta_count,
+                        sanitize_visible_single_line(&self.staged.law_preview.law_hash)
+                    ),
+                    theme.law_badge,
+                ),
+            ]),
+            Line::default(),
+            Line::from(Span::styled("Law Execution Preview:", theme.md_h3)),
+        ];
+        lines.extend(build_law_preview_lines(
+            &self.staged.law_preview.law_hash,
+            Some(&self.staged.law_preview),
+            &self.staged.law_preview.formatted_summary,
+            theme,
+        ));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Candidate lenrek.toml:",
+            theme.md_h3,
+        )));
+        for l in sanitize_visible(&self.staged.law_toml_content).lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                theme.assistant_body,
+            )));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Protected Diff Preview:",
+            theme.md_h3,
+        )));
+        for l in sanitize_visible(&self.staged.protected_diff_preview).lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                diff_line_style(l, theme),
+            )));
+        }
+
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0)),
+            rows[0],
+        );
+
+        let msg_label = if self.editing_message {
+            format!("Commit message (editing): {}_ ", self.message.text())
+        } else {
+            format!("Commit message [m to edit]: {}", self.message.text())
+        };
+        let footer = vec![
+            Line::from(Span::styled(msg_label, theme.assistant_body)),
+            Line::from(Span::styled(
+                "[y/Enter] Authorize Law & Run Probes · [n/Esc] Cancel · [j/k] Scroll",
+                theme.footer_hint,
+            )),
+        ];
+        frame.render_widget(Paragraph::new(footer), rows[1]);
+    }
+}
+
+/// `/revert` confirmation modal showing target head, diff preview, and CAS drift warnings.
+#[derive(Debug, Clone)]
+pub struct RevertConfirmModal {
+    pub view: RevertView,
+    pub scroll: u16,
+}
+
+impl RevertConfirmModal {
+    #[must_use]
+    pub const fn new(view: RevertView) -> Self {
+        Self { view, scroll: 0 }
+    }
+
+    #[must_use]
+    pub fn has_cas_drift(&self) -> bool {
+        self.view
+            .detail
+            .as_ref()
+            .is_some_and(|d| !d.cas_drifted_paths.is_empty())
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter if !self.has_cas_drift() => {
+                ApprovalAction::RevertDecision {
+                    confirm_id: self.view.confirm_id,
+                    approved: true,
+                    force: false,
+                }
+            }
+            KeyCode::Char('f') => ApprovalAction::RevertDecision {
+                confirm_id: self.view.confirm_id,
+                approved: true,
+                force: true,
+            },
+            KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::RevertDecision {
+                confirm_id: self.view.confirm_id,
+                approved: false,
+                force: false,
+            },
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.scroll = self.scroll.saturating_add(1);
+                ApprovalAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.scroll = self.scroll.saturating_sub(1);
+                ApprovalAction::None
+            }
+            _ => ApprovalAction::None,
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let popup = centered_modal_rect(area, 86, 80);
+        if popup.width < 10 || popup.height < 6 {
+            return;
+        }
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.modal_border)
+            .style(theme.modal_bg)
+            .title(" Confirm /revert ");
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
+        let mut lines = vec![Line::from(vec![
+            Span::styled("target HEAD: ", theme.muted),
+            Span::styled(
+                sanitize_visible_single_line(&self.view.expected_head),
+                theme.assistant_body,
+            ),
+        ])];
+        if let Some(detail) = &self.view.detail {
+            if let Some(parent) = &detail.parent_head {
+                lines.push(Line::from(vec![
+                    Span::styled("parent HEAD: ", theme.muted),
+                    Span::styled(sanitize_visible_single_line(parent), theme.assistant_body),
+                ]));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("step kind: ", theme.muted),
+                Span::styled(
+                    sanitize_visible_single_line(&detail.step_kind),
+                    theme.tool_header,
+                ),
+            ]));
+            if !detail.cas_drifted_paths.is_empty() {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    " ⚠ CAS DRIFT DETECTED (live files changed outside len): ",
+                    theme.danger_badge,
+                )));
+                for p in &detail.cas_drifted_paths {
+                    lines.push(Line::from(Span::styled(
+                        format!("  • {}", sanitize_visible_single_line(p)),
+                        theme.error,
+                    )));
+                }
+            }
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled("Revert Preview:", theme.md_h3)));
+        for l in sanitize_visible(&self.view.preview).lines() {
+            lines.push(Line::from(Span::styled(l.to_string(), theme.diff_context)));
+        }
+
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0)),
+            rows[0],
+        );
+
+        let hint = if self.has_cas_drift() {
+            "[f] Force-Approve (OVERWRITE DRIFT) · [n/Esc] Cancel · [j/k] Scroll"
+        } else {
+            "[y/Enter] Approve Revert · [f] Force · [n/Esc] Cancel · [j/k] Scroll"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint, theme.footer_hint))),
+            rows[1],
+        );
+    }
+}
+
+/// Compute a centered modal rectangle constrained safely to `area`.
+#[must_use]
+pub fn centered_modal_rect(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
+    let w = ((u32::from(area.width) * u32::from(pct_w)) / 100)
+        .max(u32::from(area.width.min(36)))
+        .min(u32::from(area.width)) as u16;
+    let h = ((u32::from(area.height) * u32::from(pct_h)) / 100)
+        .max(u32::from(area.height.min(10)))
+        .min(u32::from(area.height)) as u16;
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn styled_diff_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    v_scroll: usize,
+    h_scroll: usize,
+    height: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    lines
+        .skip(v_scroll)
+        .take(height)
+        .map(|l| {
+            let h_slice = skip_display_cols(l, h_scroll);
+            Line::from(Span::styled(h_slice, diff_line_style(l, theme)))
+        })
+        .collect()
+}
+
+fn skip_display_cols(s: &str, skip_cols: usize) -> String {
+    if skip_cols == 0 {
+        return s.to_string();
+    }
+    let mut skipped = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if skipped >= skip_cols {
+            return s[idx..].to_string();
+        }
+        skipped += UnicodeWidthStr::width(ch.encode_utf8(&mut [0u8; 4])).max(1);
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tui::theme::{ColorDepth, ThemePolarity};
+    use crate::workspace::{
+        DiffEntryPreview, InvariantPreview, LawAuthPreview, ProbeOutcomePreview, RevertStageOutput,
+        StagedProposal,
+    };
+    use len_core::ShadowId;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn sample_proposal(
+        entries: Vec<DiffEntryPreview>,
+        energy_before: u64,
+        energy_after: u64,
+        needs_confirm: bool,
+    ) -> ProposalView {
+        ProposalView {
+            confirm_id: ConfirmId::new(1),
+            proposal_id: ProposalId::new(1),
+            shadow_id: ShadowId::new(1),
+            preview: "~~~ src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+                .to_string(),
+            energy_before,
+            energy_after,
+            needs_confirm,
+            staged: Some(StagedProposal {
+                proposal_id: ProposalId::new(1),
+                preview: String::new(),
+                diff_entries: entries,
+                energy_before,
+                energy_after,
+                needs_confirm,
+                dry_run_only: false,
+                admissible: true,
+                admissibility_error: None,
+                probes: vec![ProbeOutcomePreview {
+                    name: "cargo-test".to_string(),
+                    weight: 10,
+                    passed: energy_after == 0,
+                    exit_code: if energy_after == 0 { 0 } else { 1 },
+                    tail: "ok".to_string(),
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn wl_priority_orders_law_before_protected_before_world() {
+        let proposal = sample_proposal(
+            vec![
+                DiffEntryPreview {
+                    path: "src/lib.rs".to_string(),
+                    kind: "modified".to_string(),
+                    layer: "world".to_string(),
+                },
+                DiffEntryPreview {
+                    path: "tests/spec.rs".to_string(),
+                    kind: "modified".to_string(),
+                    layer: "protected".to_string(),
+                },
+                DiffEntryPreview {
+                    path: "lenrek.toml".to_string(),
+                    kind: "modified".to_string(),
+                    layer: "law".to_string(),
+                },
+            ],
+            10,
+            0,
+            true,
+        );
+        let ws = ApprovalWorkspace::new(proposal);
+        assert_eq!(ws.files[0].layer, GovernanceLayer::Law);
+        assert_eq!(ws.files[0].path, "lenrek.toml");
+        assert_eq!(ws.files[1].layer, GovernanceLayer::Protected);
+        assert_eq!(ws.files[1].path, "tests/spec.rs");
+        assert_eq!(ws.files[2].layer, GovernanceLayer::World);
+        assert_eq!(ws.files[2].path, "src/lib.rs");
+    }
+
+    #[test]
+    fn extra_confirm_guardrail_triggers_on_law_or_energy_gt_zero_and_reject_feedback_works() {
+        // World-only with energy 10 -> 0 requires single approve press
+        let easy = sample_proposal(
+            vec![DiffEntryPreview {
+                path: "src/a.rs".to_string(),
+                kind: "modified".to_string(),
+                layer: "world".to_string(),
+            }],
+            10,
+            0,
+            true,
+        );
+        let mut ws_easy = ApprovalWorkspace::new(easy);
+        assert_eq!(ws_easy.extra_confirm_reason(), None);
+        let act = ws_easy.handle_key(KeyEvent::from(KeyCode::Char('a')), true);
+        assert_eq!(
+            act,
+            ApprovalAction::ProposalDecision {
+                confirm_id: ConfirmId::new(1),
+                decision: ProposalUserDecision::Approve,
+                feedback: None,
+            }
+        );
+
+        // Energy > 0 requires double-confirm guardrail!
+        let risky = sample_proposal(
+            vec![DiffEntryPreview {
+                path: "src/a.rs".to_string(),
+                kind: "modified".to_string(),
+                layer: "world".to_string(),
+            }],
+            10,
+            5,
+            true,
+        );
+        let mut ws_risky = ApprovalWorkspace::new(risky);
+        assert!(ws_risky.extra_confirm_reason().is_some());
+        assert_eq!(
+            ws_risky.handle_key(KeyEvent::from(KeyCode::Char('a')), true),
+            ApprovalAction::None
+        );
+        assert!(ws_risky.confirm_arm.is_some());
+        assert_eq!(
+            ws_risky.handle_key(KeyEvent::from(KeyCode::Char('y')), true),
+            ApprovalAction::ProposalDecision {
+                confirm_id: ConfirmId::new(1),
+                decision: ProposalUserDecision::Approve,
+                feedback: None,
+            }
+        );
+
+        // Reject with feedback flow
+        assert_eq!(
+            ws_risky.handle_key(KeyEvent::from(KeyCode::Char('r')), true),
+            ApprovalAction::None
+        );
+        assert!(ws_risky.is_rejection_input_open());
+        for ch in "fix tests".chars() {
+            ws_risky.handle_key(KeyEvent::from(KeyCode::Char(ch)), true);
+        }
+        assert_eq!(
+            ws_risky.handle_key(KeyEvent::from(KeyCode::Enter), true),
+            ApprovalAction::ProposalDecision {
+                confirm_id: ConfirmId::new(1),
+                decision: ProposalUserDecision::Reject,
+                feedback: Some("fix tests".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn renders_wide_narrow_and_tiny_without_panic_and_sanitizes_law_and_amend_modals() {
+        let theme = Theme::build(ColorDepth::TrueColor, ThemePolarity::Dark);
+        let proposal = sample_proposal(
+            vec![DiffEntryPreview {
+                path: "src/x\x1b[31m.rs".to_string(),
+                kind: "modified".to_string(),
+                layer: "world".to_string(),
+            }],
+            10,
+            0,
+            true,
+        );
+        let ws = ApprovalWorkspace::new(proposal);
+        let mut ts = TranscriptState::new(true, false);
+
+        for (w, h) in [(120, 35), (80, 24), (40, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| ws.render(f, f.area(), &theme, &mut ts))
+                .unwrap();
+        }
+
+        let law_modal = LawAuthModal::new(LawAuthView {
+            confirm_id: ConfirmId::new(2),
+            op_id: OpId::new(3),
+            shadow_id: ShadowId::new(1),
+            law_hash: "deadbeef\x1b]52;c;xx\x07".to_string(),
+            formatted_summary: String::new(),
+            detail: Some(LawAuthPreview {
+                law_hash: "deadbeef".to_string(),
+                world_hash: "cafebabe".to_string(),
+                head_hash: Some("head1234".to_string()),
+                read_allow: vec!["/usr".to_string()],
+                rw_allow: vec!["/tmp/danger\x1b[2J".to_string()],
+                env_allow: vec!["PATH".to_string()],
+                invariants: vec![InvariantPreview {
+                    name: "fmt".to_string(),
+                    cmd: vec!["cargo".to_string(), "fmt".to_string()],
+                    weight: 10,
+                }],
+                formatted_summary: String::new(),
+            }),
+        });
+        let mut t_law = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_law
+            .draw(|f| law_modal.render(f, f.area(), &theme))
+            .unwrap();
+        let law_text: String = t_law
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(law_text.contains("DANGER rw_allow"));
+        assert!(law_text.contains("^[[2J"));
+
+        let rev_modal = RevertConfirmModal::new(RevertView {
+            confirm_id: ConfirmId::new(9),
+            op_id: OpId::new(10),
+            expected_head: "abc".to_string(),
+            preview: "revert".to_string(),
+            detail: Some(RevertStageOutput {
+                expected_head: "abc".to_string(),
+                parent_head: Some("000".to_string()),
+                preview: "revert".to_string(),
+                step_kind: "world".to_string(),
+                cas_drifted_paths: vec!["src/drifted.rs".to_string()],
+            }),
+        });
+        let mut rev_mut = rev_modal;
+        // Normal 'y' blocked when CAS drifted, 'f' force-approves
+        assert_eq!(
+            rev_mut.handle_key(KeyEvent::from(KeyCode::Char('y'))),
+            ApprovalAction::None
+        );
+        assert_eq!(
+            rev_mut.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            ApprovalAction::RevertDecision {
+                confirm_id: ConfirmId::new(9),
+                approved: true,
+                force: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_unified_diff_sections_handles_triple_dash_plus_hunk_lines_and_a_b_dirs() {
+        let preview = concat!(
+            "--- a/foo.rs\n",
+            "--- a/a/foo.rs\n",
+            "+++ b/a/foo.rs\n",
+            "@@ -1,2 +1,1 @@\n",
+            "--- comment\n",
+            " keep\n",
+            "+++ b/bar.rs\n",
+            "--- a/b/bar.rs\n",
+            "+++ b/b/bar.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+++ item\n",
+            "+second\n",
+            "--- a/empty.txt\n",
+            "+++ b/next.rs\n",
+            "--- a/b/next.rs\n",
+            "+++ b/b/next.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+ok\n",
+        );
+        let sections = parse_unified_diff_sections(preview);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[0].0, "a/foo.rs");
+        assert!(sections[0].1.iter().any(|l| l == "--- comment"));
+        assert_eq!(sections[0].1.len(), 6);
+
+        assert_eq!(sections[1].0, "b/bar.rs");
+        assert!(sections[1].1.iter().any(|l| l == "+++ item"));
+        assert_eq!(sections[1].1.len(), 6);
+
+        assert_eq!(sections[2].0, "a/empty.txt");
+        assert_eq!(sections[2].1, vec!["--- a/empty.txt"]);
+
+        assert_eq!(sections[3].0, "b/next.rs");
+        assert_eq!(sections[3].1.len(), 5);
+
+        let proposal = ProposalView {
+            confirm_id: ConfirmId::new(1),
+            proposal_id: ProposalId::new(1),
+            shadow_id: ShadowId::new(1),
+            preview: preview.to_string(),
+            energy_before: 1,
+            energy_after: 0,
+            needs_confirm: true,
+            staged: Some(StagedProposal {
+                proposal_id: ProposalId::new(1),
+                preview: preview.to_string(),
+                diff_entries: vec![
+                    DiffEntryPreview {
+                        path: "a/foo.rs".to_string(),
+                        kind: "modified".to_string(),
+                        layer: "world".to_string(),
+                    },
+                    DiffEntryPreview {
+                        path: "b/bar.rs".to_string(),
+                        kind: "added".to_string(),
+                        layer: "world".to_string(),
+                    },
+                ],
+                energy_before: 1,
+                energy_after: 0,
+                needs_confirm: true,
+                dry_run_only: false,
+                admissible: true,
+                admissibility_error: None,
+                probes: Vec::new(),
+            }),
+        };
+        let bundle = build_prepared_diff_bundle(&proposal);
+        assert_eq!(bundle.entries.len(), 2);
+        assert_eq!(bundle.entries[0].path, "a/foo.rs");
+        assert!(bundle.entries[0].lines.iter().any(|l| l == "--- comment"));
+        assert_eq!(bundle.entries[1].path, "b/bar.rs");
+        assert!(bundle.entries[1].lines.iter().any(|l| l == "+++ item"));
+    }
+
+    #[test]
+    fn render_diff_pane_splits_preview_lines_with_style_and_scroll_when_raw_lines_empty() {
+        let theme = Theme::build(ColorDepth::TrueColor, ThemePolarity::Dark);
+        let proposal = ProposalView {
+            confirm_id: ConfirmId::new(42),
+            proposal_id: ProposalId::new(42),
+            shadow_id: ShadowId::new(1),
+            preview: " header_0\n+added_line_1\n-deleted_line_2\n tail_context_3\n".to_string(),
+            energy_before: 1,
+            energy_after: 0,
+            needs_confirm: true,
+            staged: None,
+        };
+        let mut ws = ApprovalWorkspace::new(proposal);
+        assert!(ws.current_diff_lines().is_empty());
+
+        // Render wide view at initial scroll (0, 0) -> each preview line appears on its own row with diff styling
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut ts = TranscriptState::new(true, false);
+        terminal
+            .draw(|f| ws.render(f, f.area(), &theme, &mut ts))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let find_row = |needle: &str| -> Option<u16> {
+            (0..24).find(|&y| {
+                let row: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains(needle)
+            })
+        };
+        let r0 = find_row("header_0").expect("header_0 visible");
+        let r1 = find_row("+added_line_1").expect("+added_line_1 visible");
+        let r2 = find_row("-deleted_line_2").expect("-deleted_line_2 visible");
+        let r3 = find_row("tail_context_3").expect("tail_context_3 visible");
+        assert_eq!(r1, r0 + 1);
+        assert_eq!(r2, r0 + 2);
+        assert_eq!(r3, r0 + 3);
+
+        // Verify per-line diff_line_style colors (not monolithic theme.diff_context)
+        let add_col = (0..120)
+            .find(|&x| buf[(x, r1)].symbol() == "+")
+            .expect("+ col");
+        let del_col = (0..120)
+            .find(|&x| buf[(x, r2)].symbol() == "-")
+            .expect("- col");
+        assert_eq!(buf[(add_col, r1)].fg, theme.diff_add.fg.unwrap());
+        assert_eq!(buf[(del_col, r2)].fg, theme.diff_del.fg.unwrap());
+
+        // Vertical scroll via 'j' + horizontal scroll via 'l' work even when raw_lines is empty
+        ws.handle_key(KeyEvent::from(KeyCode::Char('j')), true);
+        ws.handle_key(KeyEvent::from(KeyCode::Char('l')), true);
+        assert_eq!(ws.diff_v_scroll, 1);
+        assert_eq!(ws.diff_h_scroll, 4);
+
+        terminal
+            .draw(|f| ws.render(f, f.area(), &theme, &mut ts))
+            .unwrap();
+        let buf2 = terminal.backend().buffer();
+        let screen2: String = (0..24)
+            .map(|y| (0..120).map(|x| buf2[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !screen2.contains("header_0"),
+            "v_scroll=1 should skip row 0"
+        );
+        assert!(
+            screen2.contains("ed_line_1"),
+            "h_scroll=4 should slice '+add'"
+        );
+        assert!(
+            screen2.contains("eted_line_2"),
+            "h_scroll=4 should slice '-del'"
+        );
+
+        let add_row2 = (0..24)
+            .find(|&y| {
+                let row: String = (0..120).map(|x| buf2[(x, y)].symbol()).collect();
+                row.contains("ed_line_1")
+            })
+            .expect("ed_line_1 row");
+        let ed_col = (0..120)
+            .find(|&x| {
+                buf2[(x, add_row2)].symbol() == "e" && buf2[(x + 1, add_row2)].symbol() == "d"
+            })
+            .expect("ed_line_1 col");
+        assert_eq!(
+            buf2[(ed_col, add_row2)].fg,
+            theme.diff_add.fg.unwrap(),
+            "diff_line_style must still reflect un-scrolled '+' prefix"
+        );
+    }
+
+    #[test]
+    fn parse_unified_diff_separates_empty_added_file_followed_by_deleted_file() {
+        let diff = "+++ empty.txt\n--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old line\n";
+        let sections = parse_unified_diff_sections(diff);
+        assert_eq!(sections.len(), 2, "sections={sections:?}");
+        assert_eq!(sections[0].0, "empty.txt");
+        assert_eq!(sections[1].0, "gone.txt");
+    }
+}
