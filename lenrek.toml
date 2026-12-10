@@ -15,10 +15,10 @@ weight = 10
 
 [[invariant]]
 name = "len-core-clippy"
-cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && ln -s \"$HOME/.cargo/git\" \"$TMPDIR/ch/git\" && CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo clippy --offline -p len-core --all-targets -- -D warnings"]
+cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && ln -s \"$HOME/.cargo/git\" \"$TMPDIR/ch/git\" && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo clippy --locked --offline -p len-core --all-targets -- -D warnings"]
 weight = 10
 
 [[invariant]]
 name = "len-core-tests"
-cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && ln -s \"$HOME/.cargo/git\" \"$TMPDIR/ch/git\" && CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo test --offline -p len-core"]
+cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && ln -s \"$HOME/.cargo/git\" \"$TMPDIR/ch/git\" && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo test --locked --offline -p len-core"]
 weight = 10
