@@ -1,0 +1,11 @@
+[package]
+name = "len-core"
+version.workspace = true
+edition.workspace = true
+description = "Pure #![no_std] Sans-I/O engine, protocol codec, and editing primitives for len"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }

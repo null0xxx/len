@@ -1,0 +1,22 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use alloc::collections::BTreeMap for deterministic #![no_std] behavior in len-core" },
+    { path = "std::collections::HashSet", reason = "Use alloc::collections::BTreeSet for deterministic #![no_std] behavior in len-core" },
+    { path = "std::time::Instant", reason = "len-core is Sans-I/O; time enters exclusively via now_ms: u64" },
+    { path = "std::time::SystemTime", reason = "len-core is Sans-I/O; time enters exclusively via now_ms: u64" },
+    { path = "std::fs::File", reason = "len-core is pure #![no_std] and must never access the filesystem" },
+    { path = "std::net::TcpStream", reason = "len-core is pure #![no_std] and must never perform networking" },
+    { path = "std::net::UdpSocket", reason = "len-core is pure #![no_std] and must never perform networking" },
+    { path = "std::process::Command", reason = "len-core is pure #![no_std] and must never spawn processes" },
+]
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "len-core is pure #![no_std] and must never access std::fs" },
+    { path = "std::fs::read_to_string", reason = "len-core is pure #![no_std] and must never access std::fs" },
+    { path = "std::fs::write", reason = "len-core is pure #![no_std] and must never access std::fs" },
+    { path = "std::env::var", reason = "len-core is pure #![no_std] and must never access std::env" },
+    { path = "std::env::var_os", reason = "len-core is pure #![no_std] and must never access std::env" },
+    { path = "std::env::current_dir", reason = "len-core is pure #![no_std] and must never access std::env" },
+    { path = "std::process::exit", reason = "len-core is pure #![no_std] and must never access std::process" },
+    { path = "std::time::Instant::now", reason = "len-core is Sans-I/O; time enters exclusively via now_ms: u64" },
+    { path = "std::time::SystemTime::now", reason = "len-core is Sans-I/O; time enters exclusively via now_ms: u64" },
+]

@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+          targets: riscv64gc-unknown-none-elf
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify len-core #![no_std] boundary
+        run: |
+          grep -Eq '^[[:space:]]*#!\[no_std\]' crates/len-core/src/lib.rs
+          grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' crates/len-core/src/lib.rs
+          cargo check --locked -p len-core --lib --target riscv64gc-unknown-none-elf
+          core_tree=$(cargo tree --locked -p len-core --depth 1 -e normal --target riscv64gc-unknown-none-elf --prefix none)
+          printf '%s\n' "$core_tree" | grep -Eq '^len-core v'
+          if printf '%s\n' "$core_tree" | grep -Eqv '^(len-core|serde|serde_json|unicode-segmentation|unicode-width) v'; then
+            printf 'forbidden direct dependency in len-core:\n%s\n' "$core_tree" >&2
+            exit 1
+          fi
+      - name: Verify Cargo.lock zero-default-TLS policy
+        run: |
+          test -f Cargo.lock
+          default_tree=$(cargo tree --workspace --locked -e normal --prefix none)
+          if printf '%s\n' "$default_tree" | grep -Eq '^(rustls|native-tls|openssl|openssl-sys|tokio-rustls) '; then
+            printf 'forbidden default TLS dependency:\n%s\n' "$default_tree" >&2
+            exit 1
+          fi
+      - name: Enable unprivileged user namespaces on Ubuntu runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run workspace test suite (pass 1)
+        run: cargo test --locked --workspace
+      - name: Run workspace test suite (pass 2)
+        run: cargo test --locked --workspace
+      - name: Install pinned lenrek CLI
+        run: cargo install --git https://github.com/null0xxx/lenrek.git --rev df9fd82076e799075da532c61ad7f6e59f3a74a2 --locked
+      - name: Verify self-equilibrium and len doctor without creating .lenrek/
+        run: |
+          out=$(lenrek status --trust-law)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qx 'EQUILIBRIUM (E=0)'
+          test ! -e .lenrek
+          cargo run --locked -p len -- doctor
+          test ! -e .lenrek
+          test ! -e .len

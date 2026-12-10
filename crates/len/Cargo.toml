@@ -1,0 +1,8 @@
+[package]
+name = "len"
+version.workspace = true
+edition.workspace = true
+description = "Sovereign law-driven local LLM terminal and coding agent"
+
+[dependencies]
+len-core = { path = "../len-core" }
