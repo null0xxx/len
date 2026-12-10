@@ -250,3 +250,11 @@ cargo test --locked --workspace
 lenrek status --trust-law   # -> EQUILIBRIUM (E=0) without creating .lenrek/
 cargo run --locked -p len -- doctor
 ```
+
+---
+
+## License
+
+Copyright (C) 2026 Null.
+
+`len` is licensed under the **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text.

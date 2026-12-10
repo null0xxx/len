@@ -5,6 +5,8 @@ members = ["crates/len-core", "crates/len"]
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/null0xxx/len"
 
 [workspace.dependencies]
 lenrek = { git = "https://github.com/null0xxx/lenrek.git", rev = "df9fd82076e799075da532c61ad7f6e59f3a74a2" }

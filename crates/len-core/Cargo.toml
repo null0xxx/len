@@ -2,6 +2,8 @@
 name = "len-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Pure #![no_std] Sans-I/O engine, protocol codec, and editing primitives for len"
 
 [dependencies]
