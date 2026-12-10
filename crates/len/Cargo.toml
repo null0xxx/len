@@ -40,3 +40,7 @@ url = "2.5"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "law_symmetry"
+path = "../../tests/law_symmetry.rs"
