@@ -15,10 +15,10 @@ weight = 10
 
 [[invariant]]
 name = "len-core-clippy"
-cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch/git/db\" \"$TMPDIR/ch/git/checkouts\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && cp -R \"$HOME/.cargo/git/db\"/lenrek-* \"$TMPDIR/ch/git/db/\" && (cp -R \"$HOME/.cargo/git/checkouts\"/lenrek-* \"$TMPDIR/ch/git/checkouts/\" 2>/dev/null || true) && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo clippy --locked --offline -p len-core --all-targets -- -D warnings"]
+cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch/git/db\" \"$TMPDIR/ch/git/checkouts\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && cp -R \"$HOME/.cargo/git/db\"/lenrek-* \"$TMPDIR/ch/git/db/\" && (cp -R \"$HOME/.cargo/git/checkouts\"/lenrek-* \"$TMPDIR/ch/git/checkouts/\" 2>/dev/null || true) && exec env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" cargo clippy --locked --offline -p len-core --all-targets -- -D warnings"]
 weight = 10
 
 [[invariant]]
 name = "len-core-tests"
-cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch/git/db\" \"$TMPDIR/ch/git/checkouts\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && cp -R \"$HOME/.cargo/git/db\"/lenrek-* \"$TMPDIR/ch/git/db/\" && (cp -R \"$HOME/.cargo/git/checkouts\"/lenrek-* \"$TMPDIR/ch/git/checkouts/\" 2>/dev/null || true) && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" exec cargo test --locked --offline -p len-core"]
+cmd = ["sh", "-c", "mkdir -p \"$TMPDIR/ch/git/db\" \"$TMPDIR/ch/git/checkouts\" && ln -s \"$HOME/.cargo/registry\" \"$TMPDIR/ch/registry\" && cp -R \"$HOME/.cargo/git/db\"/lenrek-* \"$TMPDIR/ch/git/db/\" && (cp -R \"$HOME/.cargo/git/checkouts\"/lenrek-* \"$TMPDIR/ch/git/checkouts/\" 2>/dev/null || true) && exec env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=\"$TMPDIR\" CARGO_HOME=\"$TMPDIR/ch\" RUSTUP_HOME=\"$HOME/.rustup\" HOME=\"$TMPDIR\" cargo test --locked --offline -p len-core"]
 weight = 10
