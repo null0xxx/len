@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand as ClapSubcommand, ValueEnum, error::ErrorKind};
@@ -34,6 +35,9 @@ use crate::ui::oneshot::{
 };
 use crate::ui::tui::run_tui;
 use crate::ui::tui::sanitize::sanitize_strip_ansi;
+use crate::update::{
+    CurlReleaseTransport, ReleaseTransport, UpdateOptions, UpdateReport, UpdateStatus, run_update,
+};
 use crate::workspace::inspect_workspace;
 
 pub const EXIT_OK: u8 = 0;
@@ -86,8 +90,7 @@ impl From<CliLogMode> for FlightMode {
 #[command(
     name = "len",
     version,
-    about = "Sovereign law-driven local LLM terminal and coding agent",
-    subcommand_precedence_over_arg = true
+    about = "Sovereign law-driven local LLM terminal and coding agent"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -214,6 +217,8 @@ pub enum Subcommand {
     Gc(GcArgs),
     /// Deterministically replay a FlightRecorder replay log through len_core::Engine and ReplayMockProvider.
     Replay { path: PathBuf },
+    /// Explicitly check for or install an official Linux x86_64 release update.
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Clone, ClapSubcommand)]
@@ -260,6 +265,23 @@ pub struct GcArgs {
     pub max_cache_mb: Option<u64>,
     #[arg(long = "max-undo-turns")]
     pub max_undo_turns: Option<usize>,
+}
+
+/// Arguments for explicit manual self-update (`len update`).
+#[derive(Debug, Clone, Args)]
+pub struct UpdateArgs {
+    /// Check whether a newer release is available without modifying the binary.
+    #[arg(long = "check")]
+    pub check: bool,
+    /// Target release tag (e.g. v1.0.0 or 1.0.0). Defaults to latest upstream release.
+    #[arg(long = "version", value_name = "TAG")]
+    pub version: Option<String>,
+    /// Reinstall even when the target version matches or is older than the current version.
+    #[arg(long = "force")]
+    pub force: bool,
+    /// Install directory override (absolute path). Defaults to parent directory of current executable.
+    #[arg(long = "install-dir", value_name = "DIR")]
+    pub install_dir: Option<PathBuf>,
 }
 
 /// Parse CLI arguments from an arbitrary iterator.
@@ -415,18 +437,7 @@ fn emit_cli_error_with_tty<WOut: Write, WErr: Write>(
             }
         }
         OutputFormat::StreamJson => {
-            let payload = json!({
-                "schema_version": JSON_SCHEMA_VERSION,
-                "event": "error",
-                "ok": false,
-                "exit_code": exit_code,
-                "code": code,
-                "message": message,
-                "is_gate_error": is_gate_error,
-            });
-            if let Err(exit) = write_stdout_json_line(stdout, &payload) {
-                return exit;
-            }
+            return emit_stream_json_error(code, message, exit_code, is_gate_error, stdout);
         }
         OutputFormat::Plain => {
             let code_s = sanitize_tty_line(code, stderr_is_tty);
@@ -435,6 +446,28 @@ fn emit_cli_error_with_tty<WOut: Write, WErr: Write>(
         }
     }
     exit_code
+}
+
+fn emit_stream_json_error<WOut: Write>(
+    code: &str,
+    message: &str,
+    exit_code: u8,
+    is_gate_error: bool,
+    stdout: &mut WOut,
+) -> u8 {
+    let payload = json!({
+        "schema_version": JSON_SCHEMA_VERSION,
+        "event": "error",
+        "ok": false,
+        "exit_code": exit_code,
+        "code": code,
+        "message": message,
+        "is_gate_error": is_gate_error,
+    });
+    match write_stdout_json_line(stdout, &payload) {
+        Ok(()) => exit_code,
+        Err(exit) => exit,
+    }
 }
 
 fn emit_json_success<WOut: Write>(
@@ -472,17 +505,49 @@ fn emit_json_success<WOut: Write>(
     }
 }
 
+enum CliExit {
+    Code(u8),
+    Raw(ExitCode),
+}
+
+impl CliExit {
+    fn into_exit_code(self) -> ExitCode {
+        match self {
+            Self::Code(c) => ExitCode::from(c),
+            Self::Raw(e) => e,
+        }
+    }
+
+    #[cfg(test)]
+    fn unwrap_code(self) -> u8 {
+        match self {
+            Self::Code(c) => c,
+            Self::Raw(_) => panic!("expected numeric exit code"),
+        }
+    }
+}
+
 /// Main async CLI dispatcher called after synchronous trampoline and Tokio runtime initialization.
 pub async fn run_cli(cli: Cli) -> ExitCode {
+    run_cli_with_update_transport(cli, Arc::new(CurlReleaseTransport::new()))
+        .await
+        .into_exit_code()
+}
+
+async fn run_cli_with_update_transport<T: ReleaseTransport + Send + Sync + 'static>(
+    cli: Cli,
+    update_transport: Arc<T>,
+) -> CliExit {
     let format = cli.output_format();
 
     if let Some(Subcommand::Init { force }) = cli.command {
-        let code = run_init(format, force);
-        return ExitCode::from(code);
+        return CliExit::Code(run_init(format, force));
     }
     if let Some(Subcommand::Gc(ref args)) = cli.command {
-        let code = run_gc_cmd(format, args).await;
-        return ExitCode::from(code);
+        return CliExit::Code(run_gc_cmd(format, args).await);
+    }
+    if let Some(Subcommand::Update(ref args)) = cli.command {
+        return CliExit::Code(run_update_cmd_with_transport(format, args, update_transport).await);
     }
 
     let runtime = match load_runtime_from_cli(&cli) {
@@ -499,24 +564,26 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
                 &mut stdout,
                 &mut stderr,
             );
-            return ExitCode::from(out_code);
+            return CliExit::Code(out_code);
         }
     };
 
     match &cli.command {
-        Some(Subcommand::Health) => ExitCode::from(run_health(&cli, &runtime).await),
-        Some(Subcommand::Status) => ExitCode::from(run_status(&cli, &runtime)),
-        Some(Subcommand::Config) => ExitCode::from(run_config(&cli, &runtime)),
-        Some(Subcommand::Doctor) => ExitCode::from(run_doctor_cmd(&cli, &runtime).await),
+        Some(Subcommand::Health) => CliExit::Code(run_health(&cli, &runtime).await),
+        Some(Subcommand::Status) => CliExit::Code(run_status(&cli, &runtime)),
+        Some(Subcommand::Config) => CliExit::Code(run_config(&cli, &runtime)),
+        Some(Subcommand::Doctor) => CliExit::Code(run_doctor_cmd(&cli, &runtime).await),
         Some(Subcommand::Sessions { action }) => {
-            ExitCode::from(run_sessions(&cli, &runtime, action).await)
+            CliExit::Code(run_sessions(&cli, &runtime, action).await)
         }
         Some(Subcommand::Revert { force }) => {
-            ExitCode::from(run_revert(&cli, runtime, *force).await)
+            CliExit::Code(run_revert(&cli, runtime, *force).await)
         }
-        Some(Subcommand::Replay { path }) => ExitCode::from(run_replay(&cli, &runtime, path).await),
-        Some(Subcommand::Init { .. } | Subcommand::Gc(_)) => unreachable!(),
-        None => run_default_launch(cli, runtime).await,
+        Some(Subcommand::Replay { path }) => CliExit::Code(run_replay(&cli, &runtime, path).await),
+        Some(Subcommand::Init { .. } | Subcommand::Gc(_) | Subcommand::Update(_)) => {
+            unreachable!()
+        }
+        None => CliExit::Raw(run_default_launch(cli, runtime).await),
     }
 }
 
@@ -2201,6 +2268,185 @@ async fn run_gc_with_xdg<WOut: Write, WErr: Write>(
 }
 
 // ---------------------------------------------------------------------------
+// Subcommand: update (Explicit manual self-update)
+// ---------------------------------------------------------------------------
+
+fn update_options_from_args(args: &UpdateArgs) -> UpdateOptions {
+    UpdateOptions {
+        check: args.check,
+        version: args.version.clone(),
+        force: args.force,
+        // Pass raw --install-dir directly so update.rs enforces absolute path and rejects `.`/`..`.
+        install_dir: args.install_dir.clone(),
+        current_version: None,
+        current_exe_override: None,
+    }
+}
+
+async fn run_update_cmd_with_transport<T: ReleaseTransport + Send + Sync + 'static>(
+    format: OutputFormat,
+    args: &UpdateArgs,
+    transport: Arc<T>,
+) -> u8 {
+    let opts = update_options_from_args(args);
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let stdout_is_tty = stdout.is_terminal();
+    let stderr_is_tty = stderr.is_terminal();
+    run_update_with_transport(
+        opts,
+        format,
+        stdout_is_tty,
+        stderr_is_tty,
+        transport,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+}
+
+async fn run_update_with_transport<T, WOut, WErr>(
+    opts: UpdateOptions,
+    format: OutputFormat,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    transport: Arc<T>,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8
+where
+    T: ReleaseTransport + Send + Sync + 'static,
+    WOut: Write,
+    WErr: Write,
+{
+    if format == OutputFormat::StreamJson {
+        return emit_stream_json_error(
+            UPDATE_UNSUPPORTED_STREAM_JSON_CODE,
+            UPDATE_UNSUPPORTED_STREAM_JSON_MSG,
+            EXIT_USAGE,
+            false,
+            stdout,
+        );
+    }
+    let outcome = execute_update_blocking(opts, transport).await;
+    emit_update_outcome(
+        outcome,
+        format,
+        stdout_is_tty,
+        stderr_is_tty,
+        stdout,
+        stderr,
+    )
+}
+
+const UPDATE_UNSUPPORTED_STREAM_JSON_CODE: &str = "unsupported_flag";
+const UPDATE_UNSUPPORTED_STREAM_JSON_MSG: &str = "len update does not support --stream-json";
+
+async fn execute_update_blocking<T: ReleaseTransport + Send + Sync + 'static>(
+    opts: UpdateOptions,
+    transport: Arc<T>,
+) -> Result<UpdateReport, (u8, &'static str, String, bool)> {
+    match tokio::task::spawn_blocking(move || run_update(&opts, transport.as_ref())).await {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(err)) => {
+            let exit = err.exit_code();
+            let code = err.code();
+            let is_gate_error = err.is_gate_error();
+            Err((exit, code, err.message, is_gate_error))
+        }
+        Err(err) => Err((
+            EXIT_RUNTIME,
+            "task_join_error",
+            format!("update task failed: {err}"),
+            false,
+        )),
+    }
+}
+
+fn emit_update_outcome<WOut: Write, WErr: Write>(
+    outcome: Result<UpdateReport, (u8, &'static str, String, bool)>,
+    format: OutputFormat,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    match outcome {
+        Ok(report) => write_update_report(&report, format, stdout_is_tty, stdout),
+        Err((exit, code, msg, is_gate_error)) => emit_cli_error_with_tty(
+            format,
+            code,
+            &msg,
+            exit,
+            is_gate_error,
+            stderr_is_tty,
+            stdout,
+            stderr,
+        ),
+    }
+}
+
+fn write_update_report<WOut: Write>(
+    report: &UpdateReport,
+    format: OutputFormat,
+    stdout_is_tty: bool,
+    stdout: &mut WOut,
+) -> u8 {
+    match format {
+        OutputFormat::Json => {
+            let fields = json!({
+                "status": report.status,
+                "current_version": report.current_version,
+                "target_version": report.target_version,
+                "target_path": report.target_path.to_string_lossy(),
+                "sha256": report.sha256,
+                "checked_only": report.checked_only,
+                "installed": report.installed,
+            });
+            emit_json_success(format, "update", fields, stdout)
+        }
+        OutputFormat::StreamJson => emit_stream_json_error(
+            UPDATE_UNSUPPORTED_STREAM_JSON_CODE,
+            UPDATE_UNSUPPORTED_STREAM_JSON_MSG,
+            EXIT_USAGE,
+            false,
+            stdout,
+        ),
+        OutputFormat::Plain => {
+            let current_ver = sanitize_tty_line(&report.current_version.tag(), stdout_is_tty);
+            let target_ver = sanitize_tty_line(&report.target_version.tag(), stdout_is_tty);
+            let target_path =
+                sanitize_tty_line(&report.target_path.display().to_string(), stdout_is_tty);
+            let msg = match report.status {
+                UpdateStatus::UpToDate => format!(
+                    "len is already up to date ({current_ver} at {target_path}; target={target_ver})\n"
+                ),
+                UpdateStatus::UpdateAvailable => {
+                    format!(
+                        "update available: {current_ver} -> {target_ver} (target={target_path})\n"
+                    )
+                }
+                UpdateStatus::Updated => match &report.sha256 {
+                    Some(digest) => {
+                        let clean_sha = sanitize_tty_line(digest, stdout_is_tty);
+                        format!(
+                            "updated len: {current_ver} -> {target_ver} at {target_path} (sha256={clean_sha})\n"
+                        )
+                    }
+                    None => {
+                        format!("updated len: {current_ver} -> {target_ver} at {target_path}\n")
+                    }
+                },
+            };
+            if let Err(exit) = write_stdout_bytes(stdout, msg.as_bytes()) {
+                return exit;
+            }
+            EXIT_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Subcommand: replay <path> (Deterministic FlightRecorder verification)
 // ---------------------------------------------------------------------------
 
@@ -2830,12 +3076,25 @@ mod tests {
     use super::*;
     use len_core::CompletionOutcome;
     use std::os::unix::fs::symlink;
-    use std::sync::Arc;
     use tempfile::TempDir;
 
     use crate::provider::ReplayMockProvider;
     use crate::store::flight::{FlightConfig, FlightMode};
     use crate::workspace::InMemoryWorkspace;
+
+    struct FailingWriter {
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.kind, "simulated write error"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.kind, "simulated flush error"))
+        }
+    }
 
     #[test]
     fn cli_rejects_top_level_positional_prompt_and_typos_with_exit_2_and_json_error() {
@@ -2890,6 +3149,16 @@ mod tests {
             vec!["len", "init", "--force"],
             vec!["len", "gc", "--sessions-older-than-days", "30"],
             vec!["len", "replay", "trace.jsonl"],
+            vec!["len", "update", "--check"],
+            vec![
+                "len",
+                "update",
+                "--version",
+                "v1.2.3",
+                "--force",
+                "--install-dir",
+                "/tmp/bin",
+            ],
         ] {
             parse_cli_from(sub.clone()).unwrap_or_else(|e| panic!("failed on {sub:?}: {e}"));
         }
@@ -3930,18 +4199,6 @@ mod tests {
 
     #[test]
     fn cli_stdout_write_errors_return_exit_runtime_for_non_broken_pipe_and_141_for_broken_pipe() {
-        struct FailingWriter {
-            kind: io::ErrorKind,
-        }
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(self.kind, "simulated write error"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Err(io::Error::new(self.kind, "simulated flush error"))
-            }
-        }
-
         // 1. emit_json_success must return EXIT_RUNTIME (1) on non-BrokenPipe, EXIT_SIGPIPE (141) on BrokenPipe
         for fmt in [OutputFormat::Json, OutputFormat::StreamJson] {
             let mut fail_w = FailingWriter {
@@ -4243,5 +4500,783 @@ mod tests {
         let cli_revert = parse_cli_from(["len", "revert", "--json"]).unwrap();
         let revert_code = run_revert(&cli_revert, rt, false).await;
         assert_eq!(revert_code, EXIT_GATE);
+    }
+
+    #[test]
+    fn update_subcommand_parses_all_flags_and_conflicts() {
+        let bare = parse_cli_from(["len", "update"]).expect("len update");
+        assert_eq!(bare.output_format(), OutputFormat::Plain);
+        match bare.command {
+            Some(Subcommand::Update(args)) => {
+                assert!(!args.check);
+                assert_eq!(args.version, None);
+                assert!(!args.force);
+                assert_eq!(args.install_dir, None);
+            }
+            other => panic!("expected Subcommand::Update, got {other:?}"),
+        }
+
+        let checked = parse_cli_from(["len", "update", "--check"]).expect("len update --check");
+        match checked.command {
+            Some(Subcommand::Update(args)) => {
+                assert!(args.check);
+                assert_eq!(args.version, None);
+                assert!(!args.force);
+                assert_eq!(args.install_dir, None);
+            }
+            other => panic!("expected Subcommand::Update, got {other:?}"),
+        }
+
+        let full = parse_cli_from([
+            "len",
+            "update",
+            "--version",
+            "v1.2.3",
+            "--force",
+            "--install-dir",
+            "/tmp/x",
+        ])
+        .expect("len update with all flags");
+        match full.command {
+            Some(Subcommand::Update(args)) => {
+                assert!(!args.check);
+                assert_eq!(args.version.as_deref(), Some("v1.2.3"));
+                assert!(args.force);
+                assert_eq!(args.install_dir, Some(PathBuf::from("/tmp/x")));
+            }
+            other => panic!("expected Subcommand::Update, got {other:?}"),
+        }
+
+        let json_cli = parse_cli_from(["len", "update", "--json"]).expect("len update --json");
+        assert_eq!(json_cli.output_format(), OutputFormat::Json);
+        assert!(matches!(json_cli.command, Some(Subcommand::Update(_))));
+
+        let stream_cli =
+            parse_cli_from(["len", "update", "--stream-json"]).expect("len update --stream-json");
+        assert_eq!(stream_cli.output_format(), OutputFormat::StreamJson);
+        assert!(matches!(stream_cli.command, Some(Subcommand::Update(_))));
+
+        let rel = parse_cli_from(["len", "update", "--install-dir", "rel/../x"])
+            .expect("raw relative install-dir parses for update.rs validation");
+        match rel.command {
+            Some(Subcommand::Update(args)) => {
+                assert_eq!(args.install_dir, Some(PathBuf::from("rel/../x")));
+            }
+            other => panic!("expected Subcommand::Update, got {other:?}"),
+        }
+
+        let conflict = parse_cli_from(["len", "update", "--json", "--stream-json"]).unwrap_err();
+        assert_eq!(conflict.exit_code(), i32::from(EXIT_USAGE));
+
+        // Option values matching subcommand names (e.g. `-p update`, `-p status`) must parse as
+        // the option value rather than being hijacked as a subcommand.
+        let prompt_update = parse_cli_from([
+            "len",
+            "--mode",
+            "auto",
+            "--no-stdin",
+            "-p",
+            "update",
+            "--json",
+        ])
+        .expect("-p update must parse as prompt");
+        assert!(prompt_update.command.is_none());
+        assert_eq!(prompt_update.prompt.as_deref(), Some("update"));
+        assert!(prompt_update.json);
+
+        let prompt_status = parse_cli_from(["len", "-p", "status"]).expect("-p status");
+        assert!(prompt_status.command.is_none());
+        assert_eq!(prompt_status.prompt.as_deref(), Some("status"));
+
+        let global_before_sub = parse_cli_from(["len", "--mode", "auto", "update", "--check"])
+            .expect("global before sub");
+        assert!(matches!(
+            global_before_sub.command,
+            Some(Subcommand::Update(UpdateArgs { check: true, .. }))
+        ));
+        assert_eq!(global_before_sub.mode, Some(CliExecutionMode::Auto));
+
+        let help_err = parse_cli_from(["len", "update", "--help"]).unwrap_err();
+        assert_eq!(help_err.kind(), ErrorKind::DisplayHelp);
+        let help_text = help_err.to_string();
+        for flag in ["--check", "--version", "--force", "--install-dir"] {
+            assert!(
+                help_text.contains(flag),
+                "help output missing {flag}: {help_text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_rejects_stream_json_before_transport_with_exit_usage_and_schema_v1_error() {
+        use crate::update::{MockReleaseTransport, UpdateOptions};
+        use std::sync::atomic::Ordering;
+
+        let transport = Arc::new(MockReleaseTransport::default());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = run_update_with_transport(
+            UpdateOptions::default(),
+            OutputFormat::StreamJson,
+            false,
+            false,
+            Arc::clone(&transport),
+            &mut out,
+            &mut err,
+        )
+        .await;
+
+        assert_eq!(exit, EXIT_USAGE);
+        assert_eq!(transport.calls.resolve_latest_tag.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.calls.fetch_checksums.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.calls.download_asset.load(Ordering::SeqCst), 0);
+        assert!(err.is_empty());
+
+        let parsed: Value = serde_json::from_slice(&out).expect("valid stream-json error");
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["event"], "error");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["exit_code"], EXIT_USAGE);
+        assert_eq!(parsed["code"], "unsupported_flag");
+        assert_eq!(parsed["is_gate_error"], false);
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--stream-json")
+        );
+
+        let mut pipe_w = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        let mut pipe_err = Vec::new();
+        assert_eq!(
+            run_update_with_transport(
+                UpdateOptions::default(),
+                OutputFormat::StreamJson,
+                false,
+                false,
+                Arc::clone(&transport),
+                &mut pipe_w,
+                &mut pipe_err,
+            )
+            .await,
+            EXIT_SIGPIPE
+        );
+        let mut full_w = FailingWriter {
+            kind: io::ErrorKind::StorageFull,
+        };
+        let mut full_err = Vec::new();
+        assert_eq!(
+            run_update_with_transport(
+                UpdateOptions::default(),
+                OutputFormat::StreamJson,
+                false,
+                false,
+                Arc::clone(&transport),
+                &mut full_w,
+                &mut full_err,
+            )
+            .await,
+            EXIT_RUNTIME
+        );
+        assert_eq!(transport.calls.resolve_latest_tag.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.calls.fetch_checksums.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.calls.download_asset.load(Ordering::SeqCst), 0);
+    }
+
+    fn make_cli_test_elf64_x86_64_binary(stdout_bytes: &[u8]) -> Vec<u8> {
+        let header_size: usize = 64;
+        let phdr_size: usize = 56;
+        let code_offset: usize = header_size + phdr_size;
+        let vaddr: u64 = 0x400_000;
+        let entry: u64 = vaddr + code_offset as u64;
+
+        let mut code = Vec::with_capacity(36);
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (sys_write)
+        code.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1 (stdout)
+        code.extend_from_slice(&[0x48, 0x8d, 0x35]); // lea rsi, [rip + 19]
+        code.extend_from_slice(&19i32.to_le_bytes());
+        code.push(0xba); // mov edx, msg_len
+        code.extend_from_slice(&(stdout_bytes.len() as u32).to_le_bytes());
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 60 (sys_exit)
+        code.extend_from_slice(&[0xbf, 0x00, 0x00, 0x00, 0x00]); // mov edi, 0
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        assert_eq!(code.len(), 36);
+
+        let total_len = code_offset + code.len() + stdout_bytes.len();
+        let mut buf = vec![0u8; header_size + phdr_size];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&0x003eu16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&entry.to_le_bytes());
+        buf[32..40].copy_from_slice(&(header_size as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&(header_size as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+        let p = header_size;
+        buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+        buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+        buf[p + 32..p + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[p + 40..p + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        buf.extend_from_slice(&code);
+        buf.extend_from_slice(stdout_bytes);
+        buf
+    }
+
+    #[tokio::test]
+    async fn update_json_envelopes_emit_schema_v1_success_and_exit_codes_0_1_2_3() {
+        use crate::update::{
+            MockReleaseTransport, SemVer, UpdateError, UpdateErrorKind, UpdateOptions,
+        };
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let expected_target = install_dir.join("len");
+
+        // 1. up_to_date
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let t_same = Arc::new(MockReleaseTransport {
+            latest_tag: Ok("v1.0.0".to_string()),
+            ..Default::default()
+        });
+        let exit_same = run_update_with_transport(
+            UpdateOptions {
+                install_dir: Some(install_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Json,
+            false,
+            false,
+            t_same,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_same, EXIT_OK);
+        assert!(err.is_empty());
+        let v_same: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v_same["schema_version"], 1);
+        assert_eq!(v_same["ok"], true);
+        assert_eq!(v_same["exit_code"], 0);
+        assert_eq!(v_same["command"], "update");
+        assert_eq!(v_same["status"], "up_to_date");
+        assert_eq!(v_same["current_version"], "v1.0.0");
+        assert_eq!(v_same["target_version"], "v1.0.0");
+        assert_eq!(
+            v_same["target_path"],
+            expected_target.to_string_lossy().as_ref()
+        );
+        assert!(v_same["sha256"].is_null());
+        assert_eq!(v_same["checked_only"], false);
+        assert_eq!(v_same["installed"], false);
+
+        // 2. update_available (--check)
+        out.clear();
+        err.clear();
+        let t_avail = Arc::new(MockReleaseTransport {
+            latest_tag: Ok("v1.2.0".to_string()),
+            ..Default::default()
+        });
+        let exit_avail = run_update_with_transport(
+            UpdateOptions {
+                check: true,
+                install_dir: Some(install_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Json,
+            false,
+            false,
+            t_avail,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_avail, EXIT_OK);
+        assert!(err.is_empty());
+        let v_avail: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v_avail["schema_version"], 1);
+        assert_eq!(v_avail["ok"], true);
+        assert_eq!(v_avail["exit_code"], 0);
+        assert_eq!(v_avail["command"], "update");
+        assert_eq!(v_avail["status"], "update_available");
+        assert_eq!(v_avail["current_version"], "v1.0.0");
+        assert_eq!(v_avail["target_version"], "v1.2.0");
+        assert_eq!(
+            v_avail["target_path"],
+            expected_target.to_string_lossy().as_ref()
+        );
+        assert!(v_avail["sha256"].is_null());
+        assert_eq!(v_avail["checked_only"], true);
+        assert_eq!(v_avail["installed"], false);
+
+        // 3. updated (atomic install via MockReleaseTransport)
+        let bin = make_cli_test_elf64_x86_64_binary(b"len 2.0.0\n");
+        let expected_sha = format!("{:x}", Sha256::digest(&bin));
+        out.clear();
+        err.clear();
+        let t_install = Arc::new(MockReleaseTransport::with_valid_release("v2.0.0", bin));
+        let exit_install = run_update_with_transport(
+            UpdateOptions {
+                install_dir: Some(install_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Json,
+            false,
+            false,
+            t_install,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_install, EXIT_OK);
+        assert!(err.is_empty());
+        let v_install: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v_install["schema_version"], 1);
+        assert_eq!(v_install["ok"], true);
+        assert_eq!(v_install["exit_code"], 0);
+        assert_eq!(v_install["command"], "update");
+        assert_eq!(v_install["status"], "updated");
+        assert_eq!(v_install["current_version"], "v1.0.0");
+        assert_eq!(v_install["target_version"], "v2.0.0");
+        assert_eq!(
+            v_install["target_path"],
+            expected_target.to_string_lossy().as_ref()
+        );
+        assert_eq!(v_install["sha256"], expected_sha);
+        assert_eq!(v_install["checked_only"], false);
+        assert_eq!(v_install["installed"], true);
+        assert!(expected_target.exists());
+
+        // 4. Error envelopes for EXIT_USAGE (2), EXIT_GATE (3), EXIT_RUNTIME (1)
+        let sym_target = tmp.path().join("sym_len");
+        symlink(&expected_target, &sym_target).unwrap();
+
+        let err_cases = vec![
+            (
+                UpdateOptions {
+                    install_dir: Some(PathBuf::from("")),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport::default(),
+                EXIT_USAGE,
+                "invalid_install_dir",
+                false,
+            ),
+            (
+                UpdateOptions {
+                    install_dir: Some(PathBuf::from("relative/bin")),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport::default(),
+                EXIT_USAGE,
+                "invalid_install_dir",
+                false,
+            ),
+            (
+                UpdateOptions {
+                    version: Some("v1.0.0-rc1".to_string()),
+                    install_dir: Some(install_dir.clone()),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport::default(),
+                EXIT_USAGE,
+                "invalid_version",
+                false,
+            ),
+            (
+                UpdateOptions {
+                    version: Some("v1.0.0".to_string()),
+                    install_dir: Some(install_dir.clone()),
+                    current_version: Some(SemVer::new(2, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport::default(),
+                EXIT_GATE,
+                "downgrade_refused",
+                true,
+            ),
+            (
+                UpdateOptions {
+                    current_exe_override: Some(sym_target),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport {
+                    latest_tag: Ok("v2.0.0".to_string()),
+                    ..Default::default()
+                },
+                EXIT_GATE,
+                "target_symlink_refused",
+                true,
+            ),
+            (
+                UpdateOptions {
+                    install_dir: Some(install_dir.clone()),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport {
+                    latest_tag: Ok("v2.0.0".to_string()),
+                    checksums: Ok(format!("{}  len-v2.0.0-linux-x86_64\n", "0".repeat(64))),
+                    asset_bytes: Ok(make_cli_test_elf64_x86_64_binary(b"len 2.0.0\n")),
+                    ..Default::default()
+                },
+                EXIT_GATE,
+                "checksum_mismatch",
+                true,
+            ),
+            (
+                UpdateOptions {
+                    install_dir: Some(install_dir.clone()),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport {
+                    latest_tag: Err(UpdateError::new(
+                        UpdateErrorKind::Transport,
+                        "network unreachable",
+                    )),
+                    ..Default::default()
+                },
+                EXIT_RUNTIME,
+                "transport_error",
+                false,
+            ),
+            (
+                UpdateOptions {
+                    install_dir: Some(install_dir),
+                    current_version: Some(SemVer::new(1, 0, 0)),
+                    ..Default::default()
+                },
+                MockReleaseTransport {
+                    latest_tag: Err(UpdateError::new(
+                        UpdateErrorKind::CurlNotFound,
+                        "curl missing",
+                    )),
+                    ..Default::default()
+                },
+                EXIT_RUNTIME,
+                "curl_not_found",
+                false,
+            ),
+        ];
+
+        for (opts, transport, expected_exit, expected_code, expected_gate) in err_cases {
+            out.clear();
+            err.clear();
+            let got_exit = run_update_with_transport(
+                opts,
+                OutputFormat::Json,
+                false,
+                false,
+                Arc::new(transport),
+                &mut out,
+                &mut err,
+            )
+            .await;
+            assert_eq!(got_exit, expected_exit, "code={expected_code}");
+            assert!(err.is_empty());
+            let v_err: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(v_err["schema_version"], 1);
+            assert_eq!(v_err["ok"], false);
+            assert_eq!(v_err["exit_code"], expected_exit);
+            assert_eq!(v_err["error"]["code"], expected_code);
+            assert_eq!(v_err["error"]["is_gate_error"], expected_gate);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_plain_tty_sanitizes_controls_bidi_and_preserves_sigpipe_exit() {
+        use crate::update::{
+            MockReleaseTransport, SemVer, UpdateError, UpdateErrorKind, UpdateOptions,
+        };
+
+        let dirty_osc = "\x1b]52;c;dGVzdA==\x07";
+        let dirty_csi = "\x1b[31m";
+        let dirty_bidi = "\u{202e}";
+
+        let tmp = TempDir::new().unwrap();
+        let dirty_dir = tmp
+            .path()
+            .join(format!("bin_{dirty_osc}{dirty_csi}{dirty_bidi}_end"));
+        std::fs::create_dir_all(&dirty_dir).unwrap();
+
+        // 1. Plain TTY up_to_date sanitizes dirty path
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit_same = run_update_with_transport(
+            UpdateOptions {
+                install_dir: Some(dirty_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Plain,
+            true,
+            true,
+            Arc::new(MockReleaseTransport {
+                latest_tag: Ok("v1.0.0".to_string()),
+                ..Default::default()
+            }),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_same, EXIT_OK);
+        assert!(err.is_empty());
+        let s_same = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !s_same.contains('\x1b') && !s_same.contains('\x07') && !s_same.contains('\u{202e}')
+        );
+        assert_eq!(s_same.lines().count(), 1);
+        assert!(s_same.contains("up to date"));
+
+        // 2. Plain TTY update_available sanitizes dirty path
+        out.clear();
+        err.clear();
+        let exit_avail = run_update_with_transport(
+            UpdateOptions {
+                check: true,
+                install_dir: Some(dirty_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Plain,
+            true,
+            true,
+            Arc::new(MockReleaseTransport {
+                latest_tag: Ok("v1.3.0".to_string()),
+                ..Default::default()
+            }),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_avail, EXIT_OK);
+        let s_avail = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !s_avail.contains('\x1b') && !s_avail.contains('\x07') && !s_avail.contains('\u{202e}')
+        );
+        assert_eq!(s_avail.lines().count(), 1);
+        assert!(s_avail.contains("update available"));
+
+        // 3. Plain TTY updated sanitizes dirty path + includes sha256
+        out.clear();
+        err.clear();
+        let bin = make_cli_test_elf64_x86_64_binary(b"len 2.0.0\n");
+        let exit_updated = run_update_with_transport(
+            UpdateOptions {
+                install_dir: Some(dirty_dir.clone()),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Plain,
+            true,
+            true,
+            Arc::new(MockReleaseTransport::with_valid_release("v2.0.0", bin)),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_updated, EXIT_OK);
+        let s_updated = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !s_updated.contains('\x1b')
+                && !s_updated.contains('\x07')
+                && !s_updated.contains('\u{202e}')
+        );
+        assert_eq!(s_updated.lines().count(), 1);
+        assert!(s_updated.contains("updated len:"));
+        assert!(s_updated.contains("sha256="));
+
+        // 4. Plain TTY stderr sanitizes hostile OSC/CSI/BiDi/newline in transport errors
+        out.clear();
+        err.clear();
+        let exit_err = run_update_with_transport(
+            UpdateOptions {
+                install_dir: Some(dirty_dir),
+                current_version: Some(SemVer::new(1, 0, 0)),
+                ..Default::default()
+            },
+            OutputFormat::Plain,
+            true,
+            true,
+            Arc::new(MockReleaseTransport {
+                latest_tag: Err(UpdateError::new(
+                    UpdateErrorKind::Transport,
+                    format!("curl failed {dirty_osc}{dirty_csi}{dirty_bidi}\ninjected line"),
+                )),
+                ..Default::default()
+            }),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(exit_err, EXIT_RUNTIME);
+        assert!(out.is_empty());
+        let s_err = String::from_utf8(err).unwrap();
+        assert!(!s_err.contains('\x1b') && !s_err.contains('\x07') && !s_err.contains('\u{202e}'));
+        assert_eq!(s_err.lines().count(), 1);
+        assert!(s_err.contains("error (transport_error):"));
+
+        // 5. BrokenPipe -> EXIT_SIGPIPE (141) and other write error -> EXIT_RUNTIME (1)
+        let sample_report = UpdateReport {
+            status: UpdateStatus::UpToDate,
+            current_version: SemVer::new(1, 0, 0),
+            target_version: SemVer::new(1, 0, 0),
+            target_path: PathBuf::from("/tmp/len"),
+            sha256: None,
+            checked_only: false,
+            installed: false,
+        };
+        let mut stream_direct_out = Vec::new();
+        assert_eq!(
+            write_update_report(
+                &sample_report,
+                OutputFormat::StreamJson,
+                false,
+                &mut stream_direct_out
+            ),
+            EXIT_USAGE
+        );
+        let stream_direct_val: Value = serde_json::from_slice(&stream_direct_out).unwrap();
+        assert_eq!(stream_direct_val["schema_version"], 1);
+        assert_eq!(stream_direct_val["code"], "unsupported_flag");
+
+        for fmt in [
+            OutputFormat::Plain,
+            OutputFormat::Json,
+            OutputFormat::StreamJson,
+        ] {
+            let mut pipe_w = FailingWriter {
+                kind: io::ErrorKind::BrokenPipe,
+            };
+            assert_eq!(
+                write_update_report(&sample_report, fmt, false, &mut pipe_w),
+                EXIT_SIGPIPE
+            );
+            let mut full_w = FailingWriter {
+                kind: io::ErrorKind::StorageFull,
+            };
+            assert_eq!(
+                write_update_report(&sample_report, fmt, false, &mut full_w),
+                EXIT_RUNTIME
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cli_dispatches_update_before_load_runtime_and_preserves_raw_install_dir() {
+        use crate::update::MockReleaseTransport;
+
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let sub_dir = install_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        // Control check: the same broken --config fails `status` inside load_runtime_from_cli.
+        let cli_status = parse_cli_from([
+            "len",
+            "--config",
+            "/nonexistent/len_broken_config.toml",
+            "status",
+            "--json",
+        ])
+        .unwrap();
+        let code_status =
+            run_cli_with_update_transport(cli_status, Arc::new(MockReleaseTransport::default()))
+                .await
+                .unwrap_code();
+        assert_eq!(code_status, EXIT_USAGE);
+
+        // 1. Broken --config, missing --system-prompt, and nonexistent --workspace still succeed
+        // because Subcommand::Update dispatches BEFORE load_runtime_from_cli.
+        let cli_ok = parse_cli_from([
+            "len",
+            "--config",
+            "/nonexistent/len_broken_config.toml",
+            "--system-prompt",
+            "/nonexistent/len_broken_system.md",
+            "--workspace",
+            "/nonexistent/len_missing_workspace",
+            "update",
+            "--check",
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let code_ok = run_cli_with_update_transport(
+            cli_ok,
+            Arc::new(MockReleaseTransport {
+                latest_tag: Ok(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_code();
+        assert_eq!(code_ok, EXIT_OK);
+        assert!(!tmp.path().join(".len").exists());
+        assert!(!tmp.path().join(".lenrek").exists());
+
+        // 2. --install-dir with `..` segment is passed raw (without resolve_cli_path) and rejected
+        // by update.rs with EXIT_USAGE (2), NOT normalized into `install_dir`!
+        let dotdot_arg = format!("{}/sub/..", install_dir.display());
+        let cli_dotdot = parse_cli_from([
+            "len",
+            "--config",
+            "/nonexistent/len_broken_config.toml",
+            "update",
+            "--check",
+            "--install-dir",
+            &dotdot_arg,
+            "--json",
+        ])
+        .unwrap();
+        let code_dotdot = run_cli_with_update_transport(
+            cli_dotdot,
+            Arc::new(MockReleaseTransport {
+                latest_tag: Ok(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_code();
+        assert_eq!(code_dotdot, EXIT_USAGE);
+
+        // 3. --stream-json rejected cleanly before config load or transport invocation
+        let cli_stream = parse_cli_from([
+            "len",
+            "--config",
+            "/nonexistent/len_broken_config.toml",
+            "update",
+            "--stream-json",
+        ])
+        .unwrap();
+        let code_stream =
+            run_cli_with_update_transport(cli_stream, Arc::new(MockReleaseTransport::default()))
+                .await
+                .unwrap_code();
+        assert_eq!(code_stream, EXIT_USAGE);
     }
 }

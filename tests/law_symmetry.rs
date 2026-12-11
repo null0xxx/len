@@ -3,9 +3,9 @@
 //! `crates/len-core`, `crates/len`, the `len` binary, and external proof verification.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,10 @@ use len::ui::cli::{
 use len::ui::oneshot::{StdinComposeOptions, read_and_compose_prompt};
 use len::ui::tui::sanitize::{
     sanitize_safe_sgr, sanitize_strip_ansi, sanitize_visible, sanitize_visible_single_line,
+};
+use len::update::{
+    CurlReleaseTransport, MockReleaseTransport, SemVer, UpdateErrorKind, UpdateOptions,
+    UpdateReport, UpdateStatus, run_update,
 };
 use len::workspace::tools::{
     glob_safe, grep_safe_with_limit, read_file_safe_with_limit, write_file_safe,
@@ -49,7 +53,8 @@ use lenrek::fs::SafeDir;
 use lenrek::kernel::{Metrics, StepKind, admit_genesis, authorize_law_amend};
 use lenrek::store::{commit_admitted, load_verified_snapshot, scan_workspace};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use rustix::process::{Pid, Signal, getuid, kill_process};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, geteuid, getuid, kill_process};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -993,9 +998,7 @@ fn law_i_non_loopback_plaintext_api_key_refused_and_cli_exits_3() {
     }
 }
 
-#[test]
-fn law_i_zero_default_tls_crates_in_cargo_lock_and_manifest() {
-    let root = repo_root();
+fn assert_zero_default_tls_graph(root: &Path) {
     let len_manifest: toml::Value = toml::from_str(
         &fs::read_to_string(root.join("crates/len/Cargo.toml"))
             .expect("read crates/len/Cargo.toml"),
@@ -1043,7 +1046,7 @@ fn law_i_zero_default_tls_crates_in_cargo_lock_and_manifest() {
             "--prefix",
             "none",
         ])
-        .current_dir(&root)
+        .current_dir(root)
         .output()
         .expect("run cargo tree");
     assert!(
@@ -1062,6 +1065,12 @@ fn law_i_zero_default_tls_crates_in_cargo_lock_and_manifest() {
             "default dependency graph must link zero TLS crates, found `{line}`"
         );
     }
+}
+
+#[test]
+fn law_i_zero_default_tls_crates_in_cargo_lock_and_manifest() {
+    let root = repo_root();
+    assert_zero_default_tls_graph(&root);
 
     #[cfg(not(feature = "tls"))]
     {
@@ -2033,9 +2042,7 @@ async fn law_i_zero_write_defaults_config_validation_cursorrules_and_dns_policie
     assert!(cfg_v["config"]["model"].is_null());
     assert_eq!(cfg_v["config"]["network_policy"], "loopback");
     assert_eq!(cfg_v["system_prompt"], DEFAULT_SYSTEM_PROMPT);
-    assert_zero_xdg_len_dirs(&xdg);
-    assert!(!ws_root.join(".len").exists());
-    assert!(!ws_root.join(".lenrek").exists());
+    assert_zero_len_env(&ws_root, &xdg);
 
     // 2. deny_unknown_fields and bad schema_version exit 2
     let unknown_cfg = xdg.home.join("unknown_field.toml");
@@ -6926,9 +6933,7 @@ async fn law_iv_readonly_subcommands_create_zero_xdg_dirs() {
             "unexpected exit for {args:?}: stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_zero_xdg_len_dirs(&xdg);
-        assert!(!ws_root.join(".len").exists());
-        assert!(!ws_root.join(".lenrek").exists());
+        assert_zero_len_env(&ws_root, &xdg);
     }
 }
 
@@ -7028,4 +7033,1296 @@ fn law_iv_external_verify_py_resolver_rejects_untrusted_paths() {
     fs::write(real_lenrek.join("verify.py"), "#!/usr/bin/env python3\n").unwrap();
     symlink(&real_lenrek, &lenrek_dir).unwrap();
     assert_eq!(resolve_external_verify_py_from(&repo_dir, None, uid), None);
+}
+
+// ============================================================================
+// EXPLICIT MANUAL SELF-UPDATE (`len update`) — Law I, III & IV Symmetry
+// ============================================================================
+
+fn build_update_test_elf64_x86_64(code: &[u8], trailing: &[u8]) -> Vec<u8> {
+    let header_size: usize = 64;
+    let phdr_size: usize = 56;
+    let code_offset: usize = header_size + phdr_size; // 0x78
+    let vaddr: u64 = 0x400_000;
+    let entry: u64 = vaddr + code_offset as u64;
+    let total_len = code_offset + code.len() + trailing.len();
+    let mut buf = vec![0u8; header_size + phdr_size];
+
+    // Elf64_Ehdr
+    buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    buf[18..20].copy_from_slice(&0x003eu16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+    buf[24..32].copy_from_slice(&entry.to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&(header_size as u64).to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&(header_size as u16).to_le_bytes()); // e_ehsize
+    buf[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    // Elf64_Phdr
+    let p = header_size;
+    buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    buf[p + 8..p + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes()); // p_vaddr
+    buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes()); // p_paddr
+    buf[p + 32..p + 40].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_filesz
+    buf[p + 40..p + 48].copy_from_slice(&(total_len as u64).to_le_bytes()); // p_memsz
+    buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    buf.extend_from_slice(code);
+    buf.extend_from_slice(trailing);
+    buf
+}
+
+/// Synthetic Linux x86_64 ELF64 binary that scans its initial `envp` on stack for
+/// `LEN_API_KEY=`. If present, exits 42 without printing; otherwise writes `stdout_bytes`
+/// to stdout and exits `exit_code`.
+fn make_env_guarded_elf64_x86_64_binary(stdout_bytes: &[u8], exit_code: u8) -> Vec<u8> {
+    let key_prefix = b"LEN_API_KEY=";
+    assert_eq!(key_prefix.len(), 12);
+    let msg_len: u32 = u32::try_from(stdout_bytes.len()).expect("msg len fits u32");
+
+    let mut code = Vec::new();
+    // 0x00: lea rbx, [rsp + 8] (point to argv[0])
+    code.extend_from_slice(&[0x48, 0x8d, 0x5c, 0x24, 0x08]);
+    // 0x05: skip_argv loop until NULL separator
+    code.extend_from_slice(&[0x48, 0x8b, 0x03]); // mov rax, [rbx]
+    code.extend_from_slice(&[0x48, 0x83, 0xc3, 0x08]); // add rbx, 8
+    code.extend_from_slice(&[0x48, 0x85, 0xc0]); // test rax, rax
+    code.extend_from_slice(&[0x75, 0xf4]); // jnz 0x05
+    // 0x11: lea r9, [rip + disp_to_key]
+    code.extend_from_slice(&[0x4c, 0x8d, 0x0d]);
+    let key_disp_idx = code.len();
+    code.extend_from_slice(&[0u8; 4]);
+    // 0x18: check_env loop over envp[i]
+    code.extend_from_slice(&[0x48, 0x8b, 0x0b]); // mov rcx, [rbx]
+    code.extend_from_slice(&[0x48, 0x85, 0xc9]); // test rcx, rcx
+    code.extend_from_slice(&[0x74, 0x1b]); // jz 0x3b (env_clean)
+    // 0x20: xor edx, edx (i = 0)
+    code.extend_from_slice(&[0x31, 0xd2]);
+    // 0x22: cmp_loop over 12-byte "LEN_API_KEY="
+    code.extend_from_slice(&[0x8a, 0x04, 0x11]); // mov al, [rcx + rdx]
+    code.extend_from_slice(&[0x41, 0x3a, 0x04, 0x11]); // cmp al, [r9 + rdx]
+    code.extend_from_slice(&[0x75, 0x0a]); // jnz 0x35 (next_env)
+    code.extend_from_slice(&[0x83, 0xc2, 0x01]); // add edx, 1
+    code.extend_from_slice(&[0x83, 0xfa, 0x0c]); // cmp edx, 12
+    code.extend_from_slice(&[0x75, 0xef]); // jnz 0x22 (cmp_loop)
+    code.extend_from_slice(&[0xeb, 0x2a]); // jmp 0x5f (leak_fail)
+    // 0x35: next_env
+    code.extend_from_slice(&[0x48, 0x83, 0xc3, 0x08]); // add rbx, 8
+    code.extend_from_slice(&[0xeb, 0xdd]); // jmp 0x18 (check_env)
+    // 0x3b: env_clean -> sys_write(1, msg, msg_len) + sys_exit(exit_code)
+    code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    code.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+    code.extend_from_slice(&[0x48, 0x8d, 0x35]); // lea rsi, [rip + disp_to_msg]
+    let msg_disp_idx = code.len();
+    code.extend_from_slice(&[0u8; 4]);
+    code.push(0xba); // mov edx, msg_len
+    code.extend_from_slice(&msg_len.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05]); // syscall
+    code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 60
+    code.push(0xbf); // mov edi, exit_code
+    code.extend_from_slice(&u32::from(exit_code).to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05]); // syscall
+    // 0x5f: leak_fail -> sys_exit(42)
+    code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 60
+    code.extend_from_slice(&[0xbf, 0x2a, 0x00, 0x00, 0x00]); // mov edi, 42
+    code.extend_from_slice(&[0x0f, 0x05]); // syscall
+
+    let disp_to_key = i32::try_from(code.len() - (key_disp_idx + 4)).expect("key disp32");
+    let disp_to_msg =
+        i32::try_from((code.len() + key_prefix.len()) - (msg_disp_idx + 4)).expect("msg disp32");
+    code[key_disp_idx..key_disp_idx + 4].copy_from_slice(&disp_to_key.to_le_bytes());
+    code[msg_disp_idx..msg_disp_idx + 4].copy_from_slice(&disp_to_msg.to_le_bytes());
+
+    let mut trailing = Vec::with_capacity(key_prefix.len() + stdout_bytes.len());
+    trailing.extend_from_slice(key_prefix);
+    trailing.extend_from_slice(stdout_bytes);
+    build_update_test_elf64_x86_64(&code, &trailing)
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn assert_no_update_temp_files(dir: &Path) {
+    for ent in fs::read_dir(dir).expect("read_dir for update temp check") {
+        let name = ent.expect("dir entry").file_name();
+        let name_str = name.to_string_lossy();
+        assert!(
+            !name_str.starts_with(".len.update.tmp."),
+            "stray staged update temp file left behind in {}: {name_str}",
+            dir.display()
+        );
+    }
+}
+
+fn assert_zero_len_dotfiles(dir: &Path) {
+    assert!(
+        !dir.join(".len").exists(),
+        "unexpected .len dotfile in {}",
+        dir.display()
+    );
+    assert!(
+        !dir.join(".lenrek").exists(),
+        "unexpected .lenrek dotfile in {}",
+        dir.display()
+    );
+}
+
+fn assert_zero_len_env(ws_root: &Path, xdg: &IsolatedXdg) {
+    assert_zero_len_dotfiles(ws_root);
+    assert_zero_len_dotfiles(&xdg.home);
+    assert_zero_xdg_len_dirs(xdg);
+}
+
+const TXTBSY_MAX_RETRIES: usize = 20;
+const TXTBSY_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+fn output_with_txtbsy_retry(cmd: &mut Command) -> io::Result<Output> {
+    let txtbsy = Errno::TXTBSY.raw_os_error();
+    let mut attempt = 0;
+    loop {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e) if e.raw_os_error() == Some(txtbsy) && attempt + 1 < TXTBSY_MAX_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(TXTBSY_RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn assert_binary_version_stdout(bin: &Path, expected: &str) {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").env_clear();
+    let out = output_with_txtbsy_retry(&mut cmd)
+        .unwrap_or_else(|e| panic!("exec {} --version: {e}", bin.display()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "unexpected exit status for {} --version: stderr={}",
+        bin.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        expected,
+        "unexpected stdout for {} --version",
+        bin.display()
+    );
+}
+
+fn update_repo_url() -> &'static str {
+    env!("CARGO_PKG_REPOSITORY").trim_end_matches('/')
+}
+
+fn prepend_to_path(dir: &Path) -> OsString {
+    let base = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&base));
+    std::env::join_paths(paths).expect("join PATH with prepended dir")
+}
+
+fn assert_update_json_ok(out: &Output, expected: &UpdateReport) {
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "expected exit {EXIT_OK} for `{}`, stdout={} stderr={}",
+        expected.status.as_str(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout.clone()).expect("UTF-8 stdout");
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "expected valid JSON on stdout for `{}` ({e}): {stdout:?}",
+            expected.status.as_str()
+        )
+    });
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["exit_code"], i32::from(EXIT_OK));
+    assert_eq!(v["command"], "update");
+    assert_eq!(v["status"], expected.status.as_str());
+    assert_eq!(v["current_version"], expected.current_version.tag());
+    assert_eq!(v["target_version"], expected.target_version.tag());
+    assert_eq!(
+        v["target_path"],
+        expected.target_path.to_string_lossy().as_ref()
+    );
+    match expected.sha256.as_deref() {
+        Some(sha) => assert_eq!(v["sha256"], sha),
+        None => assert!(
+            v["sha256"].is_null(),
+            "expected null sha256 for `{}`, got {:?}",
+            expected.status.as_str(),
+            v["sha256"]
+        ),
+    }
+    assert_eq!(v["checked_only"], expected.checked_only);
+    assert_eq!(v["installed"], expected.installed);
+}
+
+fn assert_update_json_error(
+    out: &Output,
+    expected_exit: u8,
+    expected_code: &str,
+    expected_gate: bool,
+) {
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(expected_exit)),
+        "expected exit {expected_exit} for `{expected_code}`, stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout.clone()).expect("UTF-8 stdout");
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("expected valid JSON on stdout for `{expected_code}` ({e}): {stdout:?}")
+    });
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["exit_code"], i32::from(expected_exit));
+    assert_eq!(v["error"]["code"], expected_code);
+    assert_eq!(v["error"]["is_gate_error"], expected_gate);
+}
+
+struct RestoreDirMode {
+    path: PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+struct StubCurlHarness {
+    _tmp: TempDir,
+    bin_dir: PathBuf,
+    argv_log: PathBuf,
+    env_log: PathBuf,
+    latest_tag_file: PathBuf,
+    sums_file: PathBuf,
+    asset_file: PathBuf,
+}
+
+impl StubCurlHarness {
+    fn new(latest_tag: &str) -> Self {
+        let tmp = TempDir::new().expect("stub curl tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonicalize stub tempdir");
+        let bin_dir = root.join("bin");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&bin_dir).expect("mkdir stub bin");
+        fs::create_dir_all(&state_dir).expect("mkdir stub state");
+
+        let argv_log = state_dir.join("argv.log");
+        let env_log = state_dir.join("env.log");
+        let latest_tag_file = state_dir.join("latest_tag.txt");
+        let sums_file = state_dir.join("SHA256SUMS");
+        let asset_file = state_dir.join("asset.bin");
+
+        fs::write(&argv_log, b"").expect("init argv.log");
+        fs::write(&env_log, b"").expect("init env.log");
+        fs::write(&latest_tag_file, latest_tag).expect("init latest_tag.txt");
+        fs::write(&sums_file, b"").expect("init SHA256SUMS");
+        fs::write(&asset_file, b"").expect("init asset.bin");
+
+        let escaped_state = state_dir.to_string_lossy().replace('\'', "'\\''");
+        let escaped_repo = update_repo_url().replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             STATE_DIR='{escaped_state}'\n\
+             if [ \"${{LEN_API_KEY+set}}\" = \"set\" ]; then\n\
+               printf 'LEAKED_LEN_API_KEY\\n' >> \"$STATE_DIR/env.log\"\n\
+               exit 99\n\
+             fi\n\
+             printf '%s\\n' '---ENV---' >> \"$STATE_DIR/env.log\"\n\
+             export -p >> \"$STATE_DIR/env.log\"\n\
+             printf '%s\\n' '---CALL---' >> \"$STATE_DIR/argv.log\"\n\
+             last_arg=\"\"\n\
+             for arg in \"$@\"; do\n\
+               printf '%s\\n' \"$arg\" >> \"$STATE_DIR/argv.log\"\n\
+               last_arg=\"$arg\"\n\
+             done\n\
+             printf '%s\\n' '---END---' >> \"$STATE_DIR/argv.log\"\n\
+             case \"$last_arg\" in\n\
+               */releases/latest)\n\
+                 tag=$(cat \"$STATE_DIR/latest_tag.txt\")\n\
+                 printf '%s/releases/tag/%s\\n' '{escaped_repo}' \"$tag\"\n\
+                 ;;\n\
+               */SHA256SUMS)\n\
+                 cat \"$STATE_DIR/SHA256SUMS\"\n\
+                 ;;\n\
+               */releases/download/*/len-*-linux-x86_64)\n\
+                 cat \"$STATE_DIR/asset.bin\"\n\
+                 ;;\n\
+               *)\n\
+                 printf 'unexpected stub curl url: %s\\n' \"$last_arg\" >&2\n\
+                 exit 22\n\
+                 ;;\n\
+             esac\n"
+        );
+        let curl_path = bin_dir.join("curl");
+        fs::write(&curl_path, script).expect("write stub curl");
+        fs::set_permissions(&curl_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub curl");
+
+        Self {
+            _tmp: tmp,
+            bin_dir,
+            argv_log,
+            env_log,
+            latest_tag_file,
+            sums_file,
+            asset_file,
+        }
+    }
+
+    fn set_latest_tag(&self, tag: &str) {
+        fs::write(&self.latest_tag_file, tag).expect("write latest_tag.txt");
+    }
+
+    fn set_checksums(&self, sums: &str) {
+        fs::write(&self.sums_file, sums).expect("write SHA256SUMS");
+    }
+
+    fn set_asset(&self, bytes: &[u8]) {
+        fs::write(&self.asset_file, bytes).expect("write asset.bin");
+    }
+
+    fn reset_logs(&self) {
+        fs::write(&self.argv_log, b"").expect("clear argv.log");
+        fs::write(&self.env_log, b"").expect("clear env.log");
+    }
+
+    fn path_env(&self) -> OsString {
+        prepend_to_path(&self.bin_dir)
+    }
+
+    fn command(&self, xdg: &IsolatedXdg, ws_root: &Path) -> Command {
+        let mut cmd = xdg.command();
+        cmd.env("PATH", self.path_env()).current_dir(ws_root);
+        cmd
+    }
+
+    fn parse_argv_calls(&self) -> Vec<Vec<String>> {
+        let raw = fs::read_to_string(&self.argv_log).expect("read argv.log");
+        let mut calls = Vec::new();
+        let mut current: Option<Vec<String>> = None;
+        for line in raw.lines() {
+            match line {
+                "---CALL---" => {
+                    assert!(current.is_none(), "nested ---CALL--- in argv.log");
+                    current = Some(Vec::new());
+                }
+                "---END---" => {
+                    let call = current.take().expect("---END--- without ---CALL---");
+                    calls.push(call);
+                }
+                arg => {
+                    if let Some(ref mut c) = current {
+                        c.push(arg.to_string());
+                    }
+                }
+            }
+        }
+        assert!(current.is_none(), "unterminated ---CALL--- in argv.log");
+        calls
+    }
+
+    fn assert_calls_and_secret_scrubbed(
+        &self,
+        expected_call_count: usize,
+        secret: &str,
+        extra_scrubbed_var: Option<(&str, &str)>,
+    ) -> Vec<Vec<String>> {
+        let env_log = fs::read_to_string(&self.env_log).expect("read env.log");
+        assert!(
+            !env_log.contains("LEAKED_LEN_API_KEY"),
+            "stub curl observed LEN_API_KEY in env"
+        );
+        assert!(
+            !env_log.contains("LEN_API_KEY"),
+            "LEN_API_KEY leaked to curl env: {env_log}"
+        );
+        assert!(
+            !env_log.contains(secret),
+            "secret sentinel leaked to curl env"
+        );
+        if let Some((var_name, var_val)) = extra_scrubbed_var {
+            assert!(
+                !env_log.contains(var_name) && !env_log.contains(var_val),
+                "arbitrary host env `{var_name}` leaked to curl env"
+            );
+        }
+
+        let calls = self.parse_argv_calls();
+        assert_eq!(
+            calls.len(),
+            expected_call_count,
+            "unexpected curl call count: {calls:?}"
+        );
+        let expected_prefix = format!("{}/", update_repo_url());
+        for args in &calls {
+            assert_eq!(
+                args.first().map(String::as_str),
+                Some("-q"),
+                "curl arg 1 must be -q: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["--proto", "=https"]),
+                "curl must enforce --proto =https: {args:?}"
+            );
+            assert!(
+                args.iter().any(|a| a == "--tlsv1.2"),
+                "curl must enforce --tlsv1.2: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["--proto-redir", "=https"]),
+                "curl must enforce --proto-redir =https: {args:?}"
+            );
+            let url = args
+                .windows(2)
+                .find(|w| w[0] == "--")
+                .map(|w| w[1].as_str())
+                .unwrap_or_else(|| panic!("curl call missing `-- <url>`: {args:?}"));
+            assert!(
+                url.starts_with(&expected_prefix),
+                "curl URL must start with official repo origin `{expected_prefix}`: {url}"
+            );
+        }
+        calls
+    }
+}
+
+fn install_canary_curl() -> (TempDir, PathBuf, OsString) {
+    let tmp = TempDir::new().expect("canary curl tempdir");
+    let root = fs::canonicalize(tmp.path()).expect("canonicalize canary root");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir canary bin");
+    let marker = root.join("curl_invoked");
+    let escaped_marker = marker.to_string_lossy().replace('\'', "'\\''");
+    let curl_path = bin_dir.join("curl");
+    fs::write(
+        &curl_path,
+        format!("#!/bin/sh\nprintf 'INVOKED\\n' >> '{escaped_marker}'\nexit 99\n"),
+    )
+    .expect("write canary curl");
+    fs::set_permissions(&curl_path, fs::Permissions::from_mode(0o755)).expect("chmod canary curl");
+
+    let joined = prepend_to_path(&bin_dir);
+    (tmp, marker, joined)
+}
+
+#[test]
+fn law_iv_update_help_cli_validation_stream_json_and_missing_curl() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().expect("ws tempdir");
+    let ws_root = fs::canonicalize(ws.path()).expect("canonical ws");
+    let (_canary_tmp, canary_marker, canary_path) = install_canary_curl();
+
+    // 1. `len update --help` exits 0, documents all update flags, creates zero dotfiles/XDG dirs.
+    let help_out = xdg
+        .command()
+        .env("PATH", &canary_path)
+        .args(["update", "--help"])
+        .current_dir(&ws_root)
+        .output()
+        .expect("run len update --help");
+    assert_eq!(
+        help_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "stderr={}",
+        String::from_utf8_lossy(&help_out.stderr)
+    );
+    let help_stdout = String::from_utf8(help_out.stdout).expect("UTF-8 help stdout");
+    for flag in ["--check", "--version", "--force", "--install-dir"] {
+        assert!(
+            help_stdout.contains(flag),
+            "len update --help missing `{flag}`: {help_stdout}"
+        );
+    }
+    assert_zero_len_env(&ws_root, &xdg);
+    assert!(!canary_marker.exists(), "--help must not invoke curl");
+
+    // 2. Invalid `--version` (`bad`, `v1.2.3-rc1`, `../evil`) exits 2 with JSON schema_version=1.
+    for bad_ver in ["bad", "v1.2.3-rc1", "../evil"] {
+        let out = xdg
+            .command()
+            .env("PATH", &canary_path)
+            .args(["update", "--version", bad_ver, "--json"])
+            .current_dir(&ws_root)
+            .output()
+            .expect("run invalid --version");
+        assert_update_json_error(&out, EXIT_USAGE, "invalid_version", false);
+        assert_zero_len_env(&ws_root, &xdg);
+        assert!(
+            !canary_marker.exists(),
+            "invalid --version `{bad_ver}` must fail before invoking curl"
+        );
+    }
+
+    // 3. Invalid `--install-dir` (relative path, path with `..`, missing dir, regular file) exits 2.
+    let rel_nested = PathBuf::from("relative").join("bin");
+    fs::create_dir_all(ws_root.join("sub")).expect("mkdir sub for dotdot check");
+    fs::create_dir_all(ws_root.join("other")).expect("mkdir other for dotdot check");
+    let dotdot_abs = ws_root.join("sub").join("..").join("other");
+    let missing_abs = ws_root.join("missing_install_dir");
+    let file_not_dir = ws_root.join("not_a_dir");
+    fs::write(&file_not_dir, b"file").expect("write not_a_dir");
+    for bad_dir in [
+        PathBuf::from("relative_bin"),
+        rel_nested,
+        dotdot_abs,
+        missing_abs,
+        file_not_dir,
+    ] {
+        let out = xdg
+            .command()
+            .env("PATH", &canary_path)
+            .arg("update")
+            .arg("--install-dir")
+            .arg(&bad_dir)
+            .arg("--json")
+            .current_dir(&ws_root)
+            .output()
+            .expect("run invalid --install-dir");
+        assert_update_json_error(&out, EXIT_USAGE, "invalid_install_dir", false);
+        assert_zero_len_env(&ws_root, &xdg);
+        assert!(
+            !canary_marker.exists(),
+            "invalid --install-dir `{}` must fail before invoking curl",
+            bad_dir.display()
+        );
+    }
+
+    // Empty `--install-dir ""` is also rejected at CLI parse time with exit 2.
+    let empty_dir_out = xdg
+        .command()
+        .env("PATH", &canary_path)
+        .args(["update", "--install-dir", "", "--json"])
+        .current_dir(&ws_root)
+        .output()
+        .expect("run empty --install-dir");
+    assert_update_json_error(&empty_dir_out, EXIT_USAGE, "cli_usage", false);
+    assert_zero_len_env(&ws_root, &xdg);
+    assert!(
+        !canary_marker.exists(),
+        "empty --install-dir must not invoke curl"
+    );
+
+    // 4. `len update --stream-json` exits 2 with stream error envelope.
+    let stream_out = xdg
+        .command()
+        .env("PATH", &canary_path)
+        .args(["update", "--stream-json"])
+        .current_dir(&ws_root)
+        .output()
+        .expect("run len update --stream-json");
+    assert_eq!(stream_out.status.code(), Some(i32::from(EXIT_USAGE)));
+    let stream_stdout = String::from_utf8(stream_out.stdout).expect("UTF-8 stream stdout");
+    let stream_v: Value = serde_json::from_str(stream_stdout.trim()).expect("stream JSON");
+    assert_eq!(stream_v["schema_version"], 1);
+    assert_eq!(stream_v["event"], "error");
+    assert_eq!(stream_v["ok"], false);
+    assert_eq!(stream_v["exit_code"], i32::from(EXIT_USAGE));
+    assert_eq!(stream_v["code"], "unsupported_flag");
+    assert_eq!(stream_v["is_gate_error"], false);
+    assert_zero_len_env(&ws_root, &xdg);
+    assert!(
+        !canary_marker.exists(),
+        "--stream-json must fail before invoking curl"
+    );
+
+    // 5. Missing `curl` on `PATH` (`PATH=""`) exits 1 (`curl_not_found`) with zero temp/dotfiles.
+    let check_missing_curl = xdg
+        .command()
+        .env("PATH", "")
+        .args(["update", "--check", "--json"])
+        .current_dir(&ws_root)
+        .output()
+        .expect("run --check with empty PATH");
+    assert_update_json_error(&check_missing_curl, EXIT_RUNTIME, "curl_not_found", false);
+    assert_zero_len_env(&ws_root, &xdg);
+
+    let install_dir = ws_root.join("install_bin");
+    fs::create_dir_all(&install_dir).expect("mkdir install_dir");
+    let install_missing_curl = xdg
+        .command()
+        .env("PATH", "")
+        .arg("update")
+        .args(["--version", "v9.9.9", "--install-dir"])
+        .arg(&install_dir)
+        .arg("--json")
+        .current_dir(&ws_root)
+        .output()
+        .expect("run install with empty PATH");
+    assert_update_json_error(&install_missing_curl, EXIT_RUNTIME, "curl_not_found", false);
+    assert_no_update_temp_files(&install_dir);
+    assert_zero_len_dotfiles(&install_dir);
+    assert_zero_len_env(&ws_root, &xdg);
+}
+
+#[test]
+fn law_i_and_iv_update_check_non_disturbance_and_atomic_install_no_secret_leak() {
+    let secret = "sk-update-secret-sentinel-9f8e7d6c";
+    let extra_secret_name = "AWS_SECRET_ACCESS_KEY";
+    let extra_secret_val = "aws-sentinel-do-not-leak";
+
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().expect("ws tempdir");
+    let ws_root = fs::canonicalize(ws.path()).expect("canonical ws");
+    let install_dir = ws_root.join("bin");
+    fs::create_dir_all(&install_dir).expect("mkdir install_dir");
+    let target_bin = install_dir.join("len");
+    fs::write(&target_bin, b"PRE_EXISTING_LEN_BINARY").expect("write pre-existing len");
+
+    // Negative control: confirm our synthetic ELF rejects LEN_API_KEY when present in env.
+    let new_elf = make_env_guarded_elf64_x86_64_binary(b"len 9.9.9\n", 0);
+    let expected_sha = sha256_hex_bytes(&new_elf);
+    let probe_elf_path = ws_root.join("probe_elf");
+    fs::write(&probe_elf_path, &new_elf).expect("write probe_elf");
+    fs::set_permissions(&probe_elf_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod probe_elf");
+    let mut leak_cmd = Command::new(&probe_elf_path);
+    leak_cmd
+        .arg("--version")
+        .env_clear()
+        .env("LEN_API_KEY", secret);
+    let leak_control = output_with_txtbsy_retry(&mut leak_cmd).expect("exec probe_elf with secret");
+    assert_eq!(
+        leak_control.status.code(),
+        Some(42),
+        "synthetic ELF negative control must exit 42 when LEN_API_KEY is present"
+    );
+    assert!(leak_control.stdout.is_empty());
+    let mut clean_cmd = Command::new(&probe_elf_path);
+    clean_cmd.arg("--version").env_clear();
+    let clean_control = output_with_txtbsy_retry(&mut clean_cmd).expect("exec probe_elf clean");
+    assert_eq!(clean_control.status.code(), Some(0));
+    assert_eq!(clean_control.stdout, b"len 9.9.9\n");
+    fs::remove_file(&probe_elf_path).expect("remove probe_elf");
+
+    let stub = StubCurlHarness::new("v9.9.9");
+    let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).expect("parse pkg semver");
+    let target_v9_9_9 = SemVer::new(9, 9, 9);
+    let default_target_bin = fs::canonicalize(len_bin()).expect("canonicalize len_bin");
+    let repo_url = update_repo_url();
+    let assert_no_secret_output = |out: &Output, label: &str| {
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains(secret),
+            "secret leaked to stdout during {label}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains(secret),
+            "secret leaked to stderr during {label}"
+        );
+    };
+
+    // 1. `--check --json` non-disturbance: zero target writes, zero secret leaks, zero dotfiles.
+    let before_tree = collect_dir_tree_bytes(&install_dir);
+    let check_out = stub
+        .command(&xdg, &ws_root)
+        .env("LEN_API_KEY", secret)
+        .env(extra_secret_name, extra_secret_val)
+        .arg("update")
+        .arg("--check")
+        .arg("--install-dir")
+        .arg(&install_dir)
+        .arg("--json")
+        .output()
+        .expect("run len update --check --json");
+    assert_no_secret_output(&check_out, "--check --install-dir");
+    assert_update_json_ok(
+        &check_out,
+        &UpdateReport {
+            status: UpdateStatus::UpdateAvailable,
+            current_version: current_ver,
+            target_version: target_v9_9_9,
+            target_path: target_bin.clone(),
+            sha256: None,
+            checked_only: true,
+            installed: false,
+        },
+    );
+    assert_eq!(collect_dir_tree_bytes(&install_dir), before_tree);
+    assert_zero_len_dotfiles(&install_dir);
+    assert_zero_len_env(&ws_root, &xdg);
+    let check_calls = stub.assert_calls_and_secret_scrubbed(
+        1,
+        secret,
+        Some((extra_secret_name, extra_secret_val)),
+    );
+    let expected_latest_url = format!("{repo_url}/releases/latest");
+    assert!(
+        check_calls[0]
+            .last()
+            .is_some_and(|u| u == &expected_latest_url),
+        "expected latest release lookup call: {:?}",
+        check_calls[0]
+    );
+
+    // 1b. `--check --json` without `--install-dir` (default current_exe) is also non-disturbing.
+    stub.reset_logs();
+    let default_check_out = stub
+        .command(&xdg, &ws_root)
+        .env("LEN_API_KEY", secret)
+        .args(["update", "--check", "--json"])
+        .output()
+        .expect("run len update --check --json without --install-dir");
+    assert_no_secret_output(&default_check_out, "--check default current_exe");
+    assert_update_json_ok(
+        &default_check_out,
+        &UpdateReport {
+            status: UpdateStatus::UpdateAvailable,
+            current_version: current_ver,
+            target_version: target_v9_9_9,
+            target_path: default_target_bin,
+            sha256: None,
+            checked_only: true,
+            installed: false,
+        },
+    );
+    assert_zero_len_env(&ws_root, &xdg);
+    stub.assert_calls_and_secret_scrubbed(1, secret, None);
+
+    // 1c. `--check --json` when upstream equals current version reports `up_to_date` read-only.
+    stub.reset_logs();
+    stub.set_latest_tag(&current_ver.tag());
+    let up_check_out = stub
+        .command(&xdg, &ws_root)
+        .env("LEN_API_KEY", secret)
+        .arg("update")
+        .arg("--check")
+        .arg("--install-dir")
+        .arg(&install_dir)
+        .arg("--json")
+        .output()
+        .expect("run len update --check up_to_date");
+    assert_no_secret_output(&up_check_out, "--check up_to_date");
+    assert_update_json_ok(
+        &up_check_out,
+        &UpdateReport {
+            status: UpdateStatus::UpToDate,
+            current_version: current_ver,
+            target_version: current_ver,
+            target_path: target_bin.clone(),
+            sha256: None,
+            checked_only: true,
+            installed: false,
+        },
+    );
+    assert_eq!(collect_dir_tree_bytes(&install_dir), before_tree);
+    assert_zero_len_env(&ws_root, &xdg);
+    stub.assert_calls_and_secret_scrubbed(1, secret, None);
+
+    // 2. End-to-end atomic install via `--version v9.9.9 --install-dir <dir> --json`.
+    stub.reset_logs();
+    stub.set_checksums(&format!("{expected_sha}  len-v9.9.9-linux-x86_64\n"));
+    stub.set_asset(&new_elf);
+
+    // Keep an open file handle to the old target inode to verify atomic renameat replacement.
+    let mut old_inode_handle = fs::File::open(&target_bin).expect("open pre-existing len");
+
+    let install_out = stub
+        .command(&xdg, &ws_root)
+        .env("LEN_API_KEY", secret)
+        .env(extra_secret_name, extra_secret_val)
+        .arg("update")
+        .args(["--version", "v9.9.9", "--install-dir"])
+        .arg(&install_dir)
+        .arg("--json")
+        .output()
+        .expect("run len update --version v9.9.9 --json");
+    assert_no_secret_output(&install_out, "--version v9.9.9 install");
+    assert_update_json_ok(
+        &install_out,
+        &UpdateReport {
+            status: UpdateStatus::Updated,
+            current_version: current_ver,
+            target_version: target_v9_9_9,
+            target_path: target_bin.clone(),
+            sha256: Some(expected_sha.clone()),
+            checked_only: false,
+            installed: true,
+        },
+    );
+
+    // Old open inode retains pre-update content while new path points to verified 0755 binary.
+    let mut old_bytes = Vec::new();
+    old_inode_handle
+        .read_to_end(&mut old_bytes)
+        .expect("read old inode");
+    assert_eq!(old_bytes, b"PRE_EXISTING_LEN_BINARY");
+
+    let installed_bytes = fs::read(&target_bin).expect("read installed len");
+    assert_eq!(installed_bytes, new_elf);
+    assert_eq!(sha256_hex_bytes(&installed_bytes), expected_sha);
+    assert_eq!(
+        fs::metadata(&target_bin)
+            .expect("installed metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_binary_version_stdout(&target_bin, "len 9.9.9");
+
+    assert_no_update_temp_files(&install_dir);
+    assert_zero_len_dotfiles(&install_dir);
+    assert_zero_len_env(&ws_root, &xdg);
+
+    let install_calls = stub.assert_calls_and_secret_scrubbed(
+        2,
+        secret,
+        Some((extra_secret_name, extra_secret_val)),
+    );
+    let expected_sums_url = format!("{repo_url}/releases/download/v9.9.9/SHA256SUMS");
+    let expected_asset_url = format!("{repo_url}/releases/download/v9.9.9/len-v9.9.9-linux-x86_64");
+    assert!(
+        install_calls[0]
+            .last()
+            .is_some_and(|u| u == &expected_sums_url),
+        "expected SHA256SUMS fetch first: {:?}",
+        install_calls[0]
+    );
+    assert!(
+        install_calls[1]
+            .last()
+            .is_some_and(|u| u == &expected_asset_url),
+        "expected binary download second: {:?}",
+        install_calls[1]
+    );
+}
+
+#[test]
+fn law_iii_and_iv_update_real_binary_gate_failures_exit_3() {
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().expect("ws tempdir");
+    let ws_root = fs::canonicalize(ws.path()).expect("canonical ws");
+    let install_dir = ws_root.join("bin");
+    fs::create_dir_all(&install_dir).expect("mkdir install_dir");
+    let target_bin = install_dir.join("len");
+    let sentinel_bin = b"SENTINEL_ORIGINAL_BINARY";
+    fs::write(&target_bin, sentinel_bin).expect("write sentinel binary");
+
+    let stub = StubCurlHarness::new("v9.9.9");
+    let valid_elf = make_env_guarded_elf64_x86_64_binary(b"len 9.9.9\n", 0);
+
+    let assert_gate_failure = |version: &str,
+                               install_arg: &Path,
+                               preserved_target: &Path,
+                               temp_dirs: &[&Path],
+                               expected_code: &str,
+                               expect_no_curl: bool| {
+        stub.reset_logs();
+        let out = stub
+            .command(&xdg, &ws_root)
+            .args(["update", "--version", version, "--install-dir"])
+            .arg(install_arg)
+            .arg("--json")
+            .output()
+            .unwrap_or_else(|e| panic!("run gate failure `{expected_code}`: {e}"));
+        assert_update_json_error(&out, EXIT_GATE, expected_code, true);
+        assert_eq!(fs::read(preserved_target).unwrap(), sentinel_bin);
+        if expect_no_curl {
+            assert!(
+                stub.parse_argv_calls().is_empty(),
+                "`{expected_code}` must fail before invoking curl"
+            );
+        }
+        for dir in temp_dirs {
+            assert_no_update_temp_files(dir);
+        }
+        assert_zero_len_env(&ws_root, &xdg);
+    };
+
+    // 1. Checksum mismatch -> exit 3 (checksum_mismatch, is_gate_error=true), target preserved.
+    stub.set_checksums(&format!("{}  len-v9.9.9-linux-x86_64\n", "0".repeat(64)));
+    stub.set_asset(&valid_elf);
+    assert_gate_failure(
+        "v9.9.9",
+        &install_dir,
+        &target_bin,
+        &[&install_dir],
+        "checksum_mismatch",
+        false,
+    );
+
+    // 2. Invalid ELF header (matching SHA-256) -> exit 3 (binary_verification_failed).
+    let non_elf_script = b"#!/bin/sh\necho len 9.9.9\n";
+    let non_elf_sha = sha256_hex_bytes(non_elf_script);
+    stub.set_checksums(&format!("{non_elf_sha}  len-v9.9.9-linux-x86_64\n"));
+    stub.set_asset(non_elf_script);
+    assert_gate_failure(
+        "v9.9.9",
+        &install_dir,
+        &target_bin,
+        &[&install_dir],
+        "binary_verification_failed",
+        false,
+    );
+
+    // 3. Downgrade refusal without `--force` -> exit 3 (downgrade_refused).
+    assert_gate_failure(
+        "v0.1.0",
+        &install_dir,
+        &target_bin,
+        &[&install_dir],
+        "downgrade_refused",
+        true,
+    );
+
+    // 4. Symlink target refusal -> exit 3 (target_symlink_refused), including symlinked ancestor.
+    let nested_real_dir = install_dir.join("nested");
+    fs::create_dir_all(&nested_real_dir).expect("mkdir nested_real_dir");
+    let sym_install_dir = ws_root.join("sym_bin");
+    symlink(&install_dir, &sym_install_dir).expect("symlink install dir");
+    for sym_dir in [sym_install_dir.clone(), sym_install_dir.join("nested")] {
+        assert_gate_failure(
+            "v9.9.9",
+            &sym_dir,
+            &target_bin,
+            &[&install_dir, &nested_real_dir],
+            "target_symlink_refused",
+            true,
+        );
+    }
+    fs::remove_dir(&nested_real_dir).expect("remove empty nested_real_dir");
+
+    // 5. Non-writable install dir -> exit 3 (target_not_writable) for non-root UID.
+    if getuid().as_raw() != 0 && geteuid().as_raw() != 0 {
+        let ro_dir = ws_root.join("ro_bin");
+        fs::create_dir_all(&ro_dir).expect("mkdir ro_bin");
+        let ro_target = ro_dir.join("len");
+        fs::write(&ro_target, sentinel_bin).expect("write ro sentinel");
+
+        let _restore = RestoreDirMode {
+            path: ro_dir.clone(),
+            mode: 0o700,
+        };
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+
+        assert_gate_failure(
+            "v9.9.9",
+            &ro_dir,
+            &ro_target,
+            &[&ro_dir],
+            "target_not_writable",
+            true,
+        );
+    }
+}
+
+#[test]
+fn law_iii_and_iv_update_mock_transport_seam_force_staged_mismatch_and_up_to_date() {
+    let dir = TempDir::new().expect("mock seam tempdir");
+    let root = fs::canonicalize(dir.path()).expect("canonical seam root");
+    let install_dir = root.join("bin");
+    fs::create_dir_all(&install_dir).expect("mkdir install_dir");
+    let target = install_dir.join("len");
+    let original_bytes = b"PRE_EXISTING_EXACT_BYTES";
+    fs::write(&target, original_bytes).expect("write original target");
+
+    // 1. Default refuses downgrade (`DowngradeRefused`, exit 3); `--force` allows downgrade & reinstall.
+    let bin_0_9_0 = make_env_guarded_elf64_x86_64_binary(b"len 0.9.0\n", 0);
+    let downgrade_transport = MockReleaseTransport::with_valid_release("v0.9.0", bin_0_9_0.clone());
+    let refused_err = run_update(
+        &UpdateOptions {
+            version: Some("v0.9.0".to_string()),
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target.clone()),
+            ..Default::default()
+        },
+        &downgrade_transport,
+    )
+    .expect_err("downgrade without --force must fail");
+    assert_eq!(refused_err.kind(), UpdateErrorKind::DowngradeRefused);
+    assert_eq!(refused_err.code(), "downgrade_refused");
+    assert_eq!(refused_err.exit_code(), EXIT_GATE);
+    assert!(refused_err.is_gate_error());
+    assert_eq!(
+        downgrade_transport
+            .calls
+            .resolve_latest_tag
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        downgrade_transport
+            .calls
+            .fetch_checksums
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        downgrade_transport
+            .calls
+            .download_asset
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(fs::read(&target).unwrap(), original_bytes);
+
+    let forced_downgrade = run_update(
+        &UpdateOptions {
+            force: true,
+            version: Some("v0.9.0".to_string()),
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target.clone()),
+            ..Default::default()
+        },
+        &downgrade_transport,
+    )
+    .expect("--force downgrade succeeds");
+    assert_eq!(forced_downgrade.status, UpdateStatus::Updated);
+    assert_eq!(forced_downgrade.target_version, SemVer::new(0, 9, 0));
+    assert_eq!(forced_downgrade.target_path, target);
+    assert_eq!(
+        forced_downgrade.sha256.as_deref(),
+        Some(sha256_hex_bytes(&bin_0_9_0).as_str())
+    );
+    assert!(!forced_downgrade.checked_only);
+    assert!(forced_downgrade.installed);
+    assert_eq!(fs::read(&target).unwrap(), bin_0_9_0);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_binary_version_stdout(&target, "len 0.9.0");
+    assert_no_update_temp_files(&install_dir);
+
+    let bin_1_0_0 = make_env_guarded_elf64_x86_64_binary(b"len 1.0.0\n", 0);
+    let reinstall_transport = MockReleaseTransport::with_valid_release("v1.0.0", bin_1_0_0.clone());
+    let forced_reinstall = run_update(
+        &UpdateOptions {
+            force: true,
+            version: Some("1.0.0".to_string()),
+            current_version: Some(SemVer::new(1, 0, 0)),
+            install_dir: Some(install_dir.clone()),
+            ..Default::default()
+        },
+        &reinstall_transport,
+    )
+    .expect("--force reinstall succeeds");
+    assert_eq!(forced_reinstall.status, UpdateStatus::Updated);
+    assert_eq!(forced_reinstall.target_version, SemVer::new(1, 0, 0));
+    assert!(forced_reinstall.installed);
+    assert_eq!(fs::read(&target).unwrap(), bin_1_0_0);
+    assert_binary_version_stdout(&target, "len 1.0.0");
+    assert_no_update_temp_files(&install_dir);
+
+    // 2. Staged `--version` mismatch (`BinaryVerificationFailed`, exit 3) unlinks temp file via RAII
+    // and preserves pre-existing binary byte-for-byte.
+    fs::write(&target, original_bytes).expect("reset target bytes");
+    let mismatched_elf = make_env_guarded_elf64_x86_64_binary(b"len 1.9.9\n", 0);
+    let mismatch_transport = MockReleaseTransport::with_valid_release("v2.0.0", mismatched_elf);
+    let mismatch_err = run_update(
+        &UpdateOptions {
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target.clone()),
+            ..Default::default()
+        },
+        &mismatch_transport,
+    )
+    .expect_err("staged --version mismatch must fail");
+    assert_eq!(
+        mismatch_err.kind(),
+        UpdateErrorKind::BinaryVerificationFailed
+    );
+    assert_eq!(mismatch_err.code(), "binary_verification_failed");
+    assert_eq!(mismatch_err.exit_code(), EXIT_GATE);
+    assert!(mismatch_err.is_gate_error());
+    assert_eq!(fs::read(&target).unwrap(), original_bytes);
+    assert_no_update_temp_files(&install_dir);
+
+    // Non-zero staged `--version` exit also fails closed and cleans up staged temp file.
+    let nonzero_elf = make_env_guarded_elf64_x86_64_binary(b"len 2.0.0\n", 1);
+    let nonzero_transport = MockReleaseTransport::with_valid_release("v2.0.0", nonzero_elf);
+    let nonzero_err = run_update(
+        &UpdateOptions {
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target.clone()),
+            ..Default::default()
+        },
+        &nonzero_transport,
+    )
+    .expect_err("non-zero staged --version must fail");
+    assert_eq!(
+        nonzero_err.kind(),
+        UpdateErrorKind::BinaryVerificationFailed
+    );
+    assert_eq!(nonzero_err.exit_code(), EXIT_GATE);
+    assert_eq!(fs::read(&target).unwrap(), original_bytes);
+    assert_no_update_temp_files(&install_dir);
+
+    // Symlinked target executable via current_exe_override is refused before checksum/download.
+    let sym_target = install_dir.join("len_symlink");
+    symlink(&target, &sym_target).expect("symlink target");
+    let sym_err = run_update(
+        &UpdateOptions {
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(sym_target),
+            ..Default::default()
+        },
+        &nonzero_transport,
+    )
+    .expect_err("symlinked current_exe target must fail");
+    assert_eq!(sym_err.kind(), UpdateErrorKind::TargetSymlinkRefused);
+    assert_eq!(sym_err.code(), "target_symlink_refused");
+    assert_eq!(sym_err.exit_code(), EXIT_GATE);
+    assert!(sym_err.is_gate_error());
+    fs::remove_file(install_dir.join("len_symlink")).expect("remove sym_target");
+
+    // 3. `UpToDate` early exit does zero binary download (`calls.download_asset == 0`) and zero writes.
+    let before_tree = collect_dir_tree_bytes(&install_dir);
+    let up_to_date_transport = MockReleaseTransport {
+        latest_tag: Ok("v1.0.0".to_string()),
+        ..Default::default()
+    };
+    let up_report = run_update(
+        &UpdateOptions {
+            check: false,
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target.clone()),
+            ..Default::default()
+        },
+        &up_to_date_transport,
+    )
+    .expect("up_to_date succeeds");
+    assert_eq!(up_report.status, UpdateStatus::UpToDate);
+    assert_eq!(up_report.current_version, SemVer::new(1, 0, 0));
+    assert_eq!(up_report.target_version, SemVer::new(1, 0, 0));
+    assert_eq!(up_report.target_path, target);
+    assert_eq!(up_report.sha256, None);
+    assert!(!up_report.checked_only);
+    assert!(!up_report.installed);
+    assert_eq!(
+        up_to_date_transport
+            .calls
+            .resolve_latest_tag
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        up_to_date_transport
+            .calls
+            .fetch_checksums
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        up_to_date_transport
+            .calls
+            .download_asset
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(collect_dir_tree_bytes(&install_dir), before_tree);
+
+    let up_check = run_update(
+        &UpdateOptions {
+            check: true,
+            current_version: Some(SemVer::new(1, 0, 0)),
+            current_exe_override: Some(target),
+            ..Default::default()
+        },
+        &up_to_date_transport,
+    )
+    .expect("up_to_date --check succeeds");
+    assert_eq!(up_check.status, UpdateStatus::UpToDate);
+    assert!(up_check.checked_only);
+    assert!(!up_check.installed);
+    assert_eq!(
+        up_to_date_transport
+            .calls
+            .fetch_checksums
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        up_to_date_transport
+            .calls
+            .download_asset
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(collect_dir_tree_bytes(&install_dir), before_tree);
+    assert_zero_len_dotfiles(&root);
+}
+
+#[test]
+fn law_i_update_zero_default_tls_regression_and_zero_background_auto_updaters() {
+    let root = repo_root();
+
+    // 1. Zero default TLS regression: `update.rs` and default dependency graph link zero TLS crates.
+    let update_rs =
+        fs::read_to_string(root.join("crates/len/src/update.rs")).expect("read update.rs");
+    let update_prod = strip_cfg_test_blocks(&update_rs);
+    for forbidden in [
+        "reqwest",
+        "rustls",
+        "native_tls",
+        "native-tls",
+        "openssl",
+        "tokio_rustls",
+        "tokio-rustls",
+    ] {
+        assert!(
+            !update_prod.contains(forbidden),
+            "production code in crates/len/src/update.rs must not reference `{forbidden}`"
+        );
+    }
+    assert_eq!(CurlReleaseTransport::new().repo_url(), update_repo_url());
+    assert_zero_default_tls_graph(&root);
+
+    // 2. Zero background auto-updaters: `len --version`, `len doctor`, and `len status` never
+    // invoke `curl` even when a canary `curl` is first on `PATH`.
+    let xdg = IsolatedXdg::new();
+    let ws = TempDir::new().expect("ws tempdir");
+    let ws_root = fs::canonicalize(ws.path()).expect("canonical ws");
+    let (_canary_tmp, canary_marker, canary_path) = install_canary_curl();
+
+    let invocations: &[&[&str]] = &[
+        &["--version"],
+        &["doctor"],
+        &["doctor", "--json"],
+        &["status"],
+        &["status", "--json"],
+        &["config", "--json"],
+        &["sessions", "list", "--json"],
+    ];
+    for args in invocations {
+        let out = xdg
+            .command()
+            .env("PATH", &canary_path)
+            .arg("--workspace")
+            .arg(&ws_root)
+            .args(*args)
+            .current_dir(&ws_root)
+            .output()
+            .expect("run non-update command with canary curl");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(EXIT_OK)),
+            "unexpected exit for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !canary_marker.exists(),
+            "command {args:?} unexpectedly invoked curl (forbidden auto-updater)"
+        );
+        assert_zero_len_env(&ws_root, &xdg);
+    }
 }

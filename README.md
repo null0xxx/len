@@ -10,7 +10,7 @@ Sovereign, law-driven local LLM terminal and coding agent built backwards from f
 curl -fsSL https://lensys.org/install.sh | sh
 ```
 
-The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest GitHub Release binary and `SHA256SUMS` over HTTPS (`--tlsv1.2`), strictly verifies the SHA-256 digest before installing atomically to `~/.local/bin/len` (override with `LEN_INSTALL_DIR` or `LEN_VERSION`).
+The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest GitHub Release binary and `SHA256SUMS` over HTTPS (`--tlsv1.2`), strictly verifies the SHA-256 digest before installing atomically to `~/.local/bin/len` (override with `LEN_INSTALL_DIR` or `LEN_VERSION`). Once installed, explicit manual checks and upgrades run via `len update --check` and `len update`.
 
 ---
 
@@ -170,7 +170,7 @@ len --mode shadow --trust-law -p "Refactor parser"
 len -p "Summarize src/" --json
 len -p "Explain main loop" --stream-json
 
-# Session management, undo, GC, and deterministic replay verification
+# Session management, undo, GC, self-update, and deterministic replay verification
 len sessions list
 len sessions search "refactor"
 len sessions show <SESSION_ID>
@@ -178,8 +178,24 @@ len sessions fork <SESSION_ID> --at-turn 2
 len sessions rewind <SESSION_ID> <RECORD_ID>
 len revert [--force]
 len gc --max-undo-age-days 14 --max-cache-mb 4096
+len update --check [--json]
+len update [--version v1.0.0] [--force] [--install-dir ~/.local/bin]
 len replay /path/to/flight-replay.jsonl
 ```
+
+### Explicit Self-Update (`len update`)
+
+`len update` is strictly manual — `len` never runs background update checks, startup version checks, or remote telemetry ([`ADR-0002`](docs/adr/0002-explicit-manual-update-seam.md)). It dispatches before config loading, so it works even without XDG user config, `LEN_API_KEY`, or a workspace directory, and never creates `.len/` or `.lenrek/`.
+
+- **Zero default TLS & scrubbed subprocess env**: Invokes system `curl` (`--proto =https --tlsv1.2 --proto-redir =https`) against `CARGO_PKG_REPOSITORY` under `env_clear()` (never inheriting `LEN_API_KEY`), keeping zero TLS crates linked in default `Cargo.lock` builds.
+- **Triple verification & atomic install** *(Linux `x86_64`)*: Bounds `SHA256SUMS` (`<= 64 KiB`) and binary downloads (`<= 64 MiB`), verifies the in-process SHA-256 digest, checks the ELF64 `x86_64` header, runs `<staged> --version` in isolation, and atomically replaces the target via `renameat` + parent `fsync`.
+- **Flags & guardrails**:
+  - `--check`: Report `up_to_date` or `update_available` without modifying disk.
+  - `--version <TAG>`: Target an explicit strict `v?MAJOR.MINOR.PATCH` release tag.
+  - `--force`: Permit reinstalling the current version or downgrading (downgrades otherwise fail closed with exit `3`).
+  - `--install-dir <DIR>`: Override the install directory with an explicit absolute path (rejecting `.`/`..` segments with exit `2`).
+  - `--json`: Emit `schema_version: 1` JSON (`--stream-json` is rejected with exit `2`).
+  - Refuses to overwrite symlinked executables directly and never invokes `sudo` (read-only/system directories fail closed with exit `3`; pass `--install-dir` or use your package manager).
 
 ### Frozen Exit Codes
 

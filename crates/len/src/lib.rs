@@ -5,4 +5,5 @@ pub mod engine;
 pub mod provider;
 pub mod store;
 pub mod ui;
+pub mod update;
 pub mod workspace;
