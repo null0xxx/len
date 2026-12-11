@@ -4,6 +4,14 @@ Sovereign, law-driven local LLM terminal and coding agent built backwards from f
 
 `len` keeps plain chat and read-only inspection instant and zero-friction, while confining every workspace mutation and shell command inside an isolated shadow (`W'`) enforced by the Rust type system, Linux user/mount/network/PID/IPC namespaces, Landlock ABI V3, and [`lenrek`](https://github.com/null0xxx/lenrek) proof-carrying governance.
 
+## Quick Install (Linux x86_64)
+
+```bash
+curl -fsSL https://lensys.org/install.sh | sh
+```
+
+The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest GitHub Release binary and `SHA256SUMS` over HTTPS (`--tlsv1.2`), strictly verifies the SHA-256 digest before installing atomically to `~/.local/bin/len` (override with `LEN_INSTALL_DIR` or `LEN_VERSION`).
+
 ---
 
 ## Architecture
@@ -87,15 +95,7 @@ Full normative clauses live in [`LAW.md`](LAW.md):
 
 ---
 
-## Build & Installation
-
-### Quick Install (Linux x86_64)
-
-```bash
-curl -fsSL https://lensys.org/install.sh | sh
-```
-
-The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest GitHub Release binary and `SHA256SUMS` over HTTPS (`--tlsv1.2`), strictly verifies the SHA-256 digest before installing atomically to `~/.local/bin/len` (override with `LEN_INSTALL_DIR` or `LEN_VERSION`).
+## Build from Source
 
 ### Prerequisites
 
