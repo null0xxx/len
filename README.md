@@ -89,6 +89,14 @@ Full normative clauses live in [`LAW.md`](LAW.md):
 
 ## Build & Installation
 
+### Quick Install (Linux x86_64)
+
+```bash
+curl -fsSL https://lensys.org/install.sh | sh
+```
+
+The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest GitHub Release binary and `SHA256SUMS` over HTTPS (`--tlsv1.2`), strictly verifies the SHA-256 digest before installing atomically to `~/.local/bin/len` (override with `LEN_INSTALL_DIR` or `LEN_VERSION`).
+
 ### Prerequisites
 
 - Rust toolchain (`cargo`, Edition 2024)
