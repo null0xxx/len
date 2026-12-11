@@ -23,6 +23,7 @@ use crate::store::{
     StoreError, ensure_secure_dir_0700, open_existing_dir_checked, open_secure_file_0600,
     read_fd_bounded, write_all_fd, write_atomic_0600,
 };
+use crate::workspace::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
@@ -49,7 +50,7 @@ execution_mode = "ask"
 actor_read_allow = []
 
 [generation]
-max_tokens = 4096
+max_tokens = 8192
 # temperature = 1.0
 # top_p = 0.95
 # think_mode = "tagged"
@@ -64,10 +65,11 @@ compact_low_watermark_pct = 55
 
 [tools]
 enabled = true
-max_rounds = 8
+max_rounds = 16
 max_read_bytes = 65536
 max_dir_entries = 200
 max_search_matches = 50
+default_command_timeout_secs = 120
 
 [ui]
 show_thinking = true
@@ -305,7 +307,7 @@ pub struct GenerationConfig {
 impl Default for GenerationConfig {
     fn default() -> Self {
         Self {
-            max_tokens: Some(4096),
+            max_tokens: Some(8192),
             temperature: None,
             top_p: None,
             top_k: None,
@@ -354,18 +356,20 @@ pub struct ToolsConfig {
     pub max_read_bytes: usize,
     pub max_dir_entries: usize,
     pub max_search_matches: usize,
+    pub default_command_timeout_secs: u64,
 }
 
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_rounds: 8,
+            max_rounds: 16,
             max_tool_calls_per_round: MAX_TOOL_CALLS_PER_ROUND,
             max_tool_calls_per_turn: MAX_TOOL_CALLS_PER_TURN,
             max_read_bytes: 65_536,
             max_dir_entries: 200,
             max_search_matches: 50,
+            default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
         }
     }
 }
@@ -1026,6 +1030,16 @@ fn validate_tools_config(tools: &ToolsConfig) -> Result<(), ConfigError> {
             });
         }
     }
+    if tools.default_command_timeout_secs < 1
+        || tools.default_command_timeout_secs > MAX_COMMAND_TIMEOUT_SECS
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "tools.default_command_timeout_secs must be in 1..={MAX_COMMAND_TIMEOUT_SECS} (got {})",
+                tools.default_command_timeout_secs
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -1542,6 +1556,9 @@ max_tool_calls_per_turn = 16
         let parsed = AppConfig::from_toml_str(&starter_raw, &report.config_path).unwrap();
         assert_eq!(parsed.schema_version, 1);
         assert_eq!(parsed.model, None);
+        assert_eq!(parsed.generation.max_tokens, Some(8192));
+        assert_eq!(parsed.tools.max_rounds, 16);
+        assert_eq!(parsed.tools.default_command_timeout_secs, 120);
 
         // Second init without force must fail and preserve existing customized contents
         std::fs::write(
@@ -1640,6 +1657,8 @@ max_tool_calls_per_turn = 16
             "schema_version = 1\nactor_read_allow = [\"relative/toolchain\"]\n",
             "schema_version = 1\n[context]\ncompact_low_watermark_pct = 90\n",
             "schema_version = 1\n[tools]\nmax_rounds = 0\n",
+            "schema_version = 1\n[tools]\ndefault_command_timeout_secs = 0\n",
+            "schema_version = 1\n[tools]\ndefault_command_timeout_secs = 301\n",
         ] {
             let err = AppConfig::from_toml_str(bad_toml, Path::new("/tmp/test.toml")).unwrap_err();
             assert!(matches!(err, ConfigError::Validation { .. }));

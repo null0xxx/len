@@ -24,9 +24,9 @@ use crate::store::index::{SearchHit, SessionSummary};
 use crate::store::jsonl::{ForkResult, ForkTarget};
 use crate::store::{StoreError, StorePaths};
 use crate::workspace::{
-    AmendStageOutput, CommitOutcome, DEFAULT_COMMAND_TIMEOUT_SECS, LawAuthPreview,
-    RevertCommitOutcome, RevertStageOutput, SandboxExecPaths, ShadowStatus, StagedProposal,
-    ToolResult, UnmanagedStorageRoots, WorkspaceConfig, WorkspaceError,
+    AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput,
+    SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult, UnmanagedStorageRoots,
+    WorkspaceConfig, WorkspaceError,
 };
 
 pub use cancel::EngineHandle;
@@ -40,7 +40,7 @@ pub struct DriverConfig {
     pub resume_session_id: Option<String>,
     pub actor_cargo_home: Option<PathBuf>,
     pub sandbox_exec: SandboxExecPaths,
-    pub default_command_timeout_secs: u64,
+    pub default_command_timeout_secs: Option<u64>,
     pub flight: Option<FlightConfig>,
     pub event_channel_capacity: usize,
     pub command_channel_capacity: usize,
@@ -55,7 +55,7 @@ impl Default for DriverConfig {
             resume_session_id: None,
             actor_cargo_home: None,
             sandbox_exec: SandboxExecPaths::default(),
-            default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
+            default_command_timeout_secs: None,
             flight: None,
             event_channel_capacity: 512,
             command_channel_capacity: 64,
@@ -275,7 +275,9 @@ pub fn workspace_config_from_runtime(
         max_read_bytes: runtime.config.tools.max_read_bytes,
         max_dir_entries: runtime.config.tools.max_dir_entries,
         max_search_matches: runtime.config.tools.max_search_matches,
-        default_command_timeout_secs: driver.default_command_timeout_secs,
+        default_command_timeout_secs: driver
+            .default_command_timeout_secs
+            .unwrap_or(runtime.config.tools.default_command_timeout_secs),
         session_id: session_id.into(),
         unmanaged_roots: Some(unmanaged_roots_from_xdg(&runtime.xdg)),
         sandbox_exec: driver.sandbox_exec.clone(),

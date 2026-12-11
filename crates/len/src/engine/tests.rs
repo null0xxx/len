@@ -171,6 +171,7 @@ enable_thinking = false
 max_read_bytes = 65536
 max_dir_entries = 128
 max_search_matches = 64
+default_command_timeout_secs = 45
 "#;
 
     let global_cfg = config_home.join("len").join("config.toml");
@@ -245,6 +246,7 @@ max_search_matches = 64
     assert_eq!(ws_cfg.max_read_bytes, 65_536);
     assert_eq!(ws_cfg.max_dir_entries, 128);
     assert_eq!(ws_cfg.max_search_matches, 64);
+    assert_eq!(ws_cfg.default_command_timeout_secs, 45);
     assert_eq!(
         ws_cfg.actor_read_allow,
         vec!["~/shared/public.txt".to_string()]
