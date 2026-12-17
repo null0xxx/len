@@ -73,7 +73,7 @@ actor_read_allow = []
 # rw_allow = []
 # env_allow = []
 # ro_workspace_mounts = [".git"]
-# max_command_timeout_secs = 300
+# max_command_timeout_secs = 600
 
 # [provider]
 # connect_timeout_secs = 10
@@ -99,7 +99,7 @@ compact_low_watermark_pct = 55
 enabled = true
 max_rounds = 16
 # max_tool_calls_per_round = 16
-# max_tool_calls_per_turn = 64
+# max_tool_calls_per_turn = 32
 max_read_bytes = 65536
 max_dir_entries = 200
 max_search_matches = 50
