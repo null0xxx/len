@@ -1,7 +1,7 @@
 //! Headless pipe/prompt oneshot frontend and read-only `len doctor` environment audit.
 
 use std::borrow::Cow;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
 use len_core::{
-    EnginePhase, ExecutionMode, MAX_STDIN_BYTES, ProposalUserDecision, StreamDelta, TurnOutcome,
-    WorkspaceState,
+    ActorSandboxMode, EnginePhase, ExecutionMode, MAX_STDIN_BYTES, ProposalUserDecision,
+    StreamDelta, Timings, TurnOutcome, WorkspaceState,
 };
+use lenrek::fs::SafeDir;
 use rustix::fd::OwnedFd;
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, open, openat, openat2};
 use rustix::io::Errno;
@@ -28,18 +29,23 @@ use crate::engine::{
     UiCommand, UiEvent, provider_config_from_runtime,
 };
 use crate::provider::{LlmTransport, LocalHttpProvider, ProbeReport, ProviderTransportError};
-use crate::store::{StoreError, open_existing_dir_checked, verify_file_mode};
+use crate::store::{StoreError, open_existing_dir_checked, read_fd_bounded, verify_file_mode};
 use crate::ui::cli::{
     EXIT_GATE, EXIT_OK, EXIT_RUNTIME, EXIT_SIGINT, EXIT_SIGPIPE, EXIT_SIGTERM, EXIT_USAGE,
 };
 use crate::ui::tui::sanitize::{
     is_bidi_control, sanitize_strip_ansi, sanitize_visible, sanitize_visible_single_line,
 };
+use crate::workspace::actor::expand_actor_allow_entry;
+use crate::workspace::tools::open_file_ro_safe;
 use crate::workspace::{
     DiffEntryPreview, ProbeOutcomePreview, WorkspaceInspection, inspect_workspace,
+    normalize_file_path,
 };
 
 pub const JSON_SCHEMA_VERSION: u32 = 1;
+pub const MAX_INCLUDE_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_INCLUDE_TOTAL_BYTES: usize = MAX_STDIN_BYTES;
 const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const SIGNAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_ESCAPE_HOLDBACK_BYTES: usize = 4096;
@@ -162,6 +168,159 @@ fn generate_unique_boundary(stdin_text: &str) -> String {
             return boundary;
         }
     }
+}
+
+fn sanitize_include_path_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Safely load `--include` files (bounded `<= 1 MiB` per file and `<= 4 MiB` total), wrap each in
+/// a 32-hex nonce boundary tag, and prepend strictly to the user prompt (preserving immutable
+/// `[system_prompt + tools]`).
+pub fn load_and_prepend_includes(
+    workspace: &Path,
+    includes: &[PathBuf],
+    prompt: &str,
+) -> Result<String, OneshotError> {
+    if includes.is_empty() {
+        return Ok(prompt.to_string());
+    }
+
+    let mut total_bytes: usize = 0;
+    let mut blocks = Vec::with_capacity(includes.len());
+
+    for inc_path in includes {
+        let Some(raw_str) = inc_path.to_str() else {
+            return Err(OneshotError::usage(
+                "invalid_include_path",
+                "--include path must be valid UTF-8",
+            ));
+        };
+        if raw_str.trim().is_empty() || raw_str.contains('\0') {
+            return Err(OneshotError::usage(
+                "invalid_include_path",
+                format!("--include path `{raw_str}` must be non-empty and NUL-free"),
+            ));
+        }
+
+        let remaining = MAX_INCLUDE_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            return Err(OneshotError::usage(
+                "include_too_large",
+                format!("--include combined size exceeds {MAX_INCLUDE_TOTAL_BYTES} bytes limit"),
+            ));
+        }
+        let read_cap = MAX_INCLUDE_FILE_BYTES.min(remaining);
+
+        let bytes = if inc_path.is_absolute() {
+            if inc_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(OneshotError::usage(
+                    "invalid_include_path",
+                    format!("--include path `{raw_str}` must not contain `..`"),
+                ));
+            }
+            safe_open_regular_read(inc_path, read_cap).map_err(|(exit, code, msg)| {
+                let err_code = if code == "file_too_large" {
+                    "include_too_large"
+                } else {
+                    code
+                };
+                OneshotError {
+                    code: Cow::Borrowed(err_code),
+                    message: msg,
+                    exit_code: exit,
+                    is_gate_error: false,
+                }
+            })?
+        } else {
+            let rel = normalize_file_path(raw_str).map_err(|err| {
+                OneshotError::usage(
+                    "invalid_include_path",
+                    format!("invalid --include path `{raw_str}`: {err}"),
+                )
+            })?;
+            let ws_dir = SafeDir::open_root(workspace).map_err(|err| {
+                OneshotError::usage(
+                    "invalid_include_workspace",
+                    format!(
+                        "cannot open workspace root `{}`: {err}",
+                        workspace.display()
+                    ),
+                )
+            })?;
+            let (fd, _) = open_file_ro_safe(&ws_dir, &rel).map_err(|err| {
+                let code = match err {
+                    crate::workspace::WorkspaceError::SymlinkRefused(_) => "symlink_refused",
+                    crate::workspace::WorkspaceError::NotFound(_) => "not_found",
+                    crate::workspace::WorkspaceError::NotRegularFile(_) => "invalid_file_type",
+                    crate::workspace::WorkspaceError::CrossDevice(_) => "cross_device",
+                    _ => "invalid_include_path",
+                };
+                OneshotError::usage(code, format!("--include `{raw_str}` failed: {err}"))
+            })?;
+            read_fd_bounded(&fd, inc_path, read_cap).map_err(|err| match err {
+                StoreError::FileTooLarge { .. } => OneshotError::usage(
+                    "include_too_large",
+                    format!("--include `{raw_str}`: {err}"),
+                ),
+                StoreError::Io { .. } => {
+                    OneshotError::runtime("io_error", format!("--include `{raw_str}`: {err}"))
+                }
+                other => OneshotError::usage(
+                    "invalid_file_type",
+                    format!("--include `{raw_str}`: {other}"),
+                ),
+            })?
+        };
+
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_INCLUDE_TOTAL_BYTES {
+            return Err(OneshotError::usage(
+                "include_too_large",
+                format!("--include combined size exceeds {MAX_INCLUDE_TOTAL_BYTES} bytes limit"),
+            ));
+        }
+
+        if bytes.contains(&0) {
+            return Err(OneshotError::usage(
+                "invalid_include_content",
+                format!("--include `{raw_str}` contains NUL bytes"),
+            ));
+        }
+        let content = String::from_utf8(bytes).map_err(|err| {
+            OneshotError::usage(
+                "invalid_include_content",
+                format!("--include `{raw_str}` is not valid UTF-8: {err}"),
+            )
+        })?;
+
+        let nonce = loop {
+            let candidate = generate_random_hex_16();
+            if !content.contains(&candidate) {
+                break candidate;
+            }
+        };
+        let sanitized_path = sanitize_include_path_attr(raw_str);
+        blocks.push(format!(
+            "<included_file path=\"{sanitized_path}\" boundary=\"{nonce}\">\n{content}\n</included_file boundary=\"{nonce}\">"
+        ));
+    }
+
+    Ok(format!("{}\n\n{prompt}", blocks.join("\n\n")))
 }
 
 /// Read bounded piped stdin (`<= MAX_STDIN_BYTES` unless `truncate_stdin`) and compose with
@@ -372,6 +531,7 @@ struct OneshotState {
     session_id: String,
     model: Option<String>,
     execution_mode: ExecutionMode,
+    actor_sandbox_mode: ActorSandboxMode,
     workspace_state: WorkspaceState,
     turn_id: Option<u64>,
     outcome: Option<TurnOutcome>,
@@ -383,6 +543,8 @@ struct OneshotState {
     shadow: Option<ShadowSummary>,
     committed: Option<CommitSummary>,
     pending_proposal: Option<ShadowSummary>,
+    timings: Option<Timings>,
+    wall_ms: u64,
     error: Option<OneshotError>,
     available_models: Vec<String>,
     tty_buf: TtySanitizeBuffer,
@@ -394,6 +556,7 @@ impl OneshotState {
             session_id: snap.session_id.clone(),
             model: snap.model.clone(),
             execution_mode: snap.execution_mode,
+            actor_sandbox_mode: snap.actor_sandbox_mode,
             workspace_state: snap.workspace_state,
             turn_id: None,
             outcome: None,
@@ -405,6 +568,8 @@ impl OneshotState {
             shadow: None,
             committed: None,
             pending_proposal: None,
+            timings: None,
+            wall_ms: 0,
             error: None,
             available_models: snap.available_models.iter().map(|m| m.id.clone()).collect(),
             tty_buf: TtySanitizeBuffer::default(),
@@ -415,6 +580,7 @@ impl OneshotState {
         self.session_id.clone_from(&snap.session_id);
         self.model.clone_from(&snap.model);
         self.execution_mode = snap.execution_mode;
+        self.actor_sandbox_mode = snap.actor_sandbox_mode;
         self.workspace_state = snap.workspace_state;
         self.available_models = snap.available_models.iter().map(|m| m.id.clone()).collect();
     }
@@ -1040,6 +1206,7 @@ async fn run_oneshot_with_signals<WOut: Write, WErr: Write>(
             "session_id": state.session_id,
             "model": state.model,
             "execution_mode": state.execution_mode.as_str(),
+            "actor_sandbox_mode": state.actor_sandbox_mode.as_str(),
             "workspace_state": state.workspace_state.as_str(),
             "stdin_truncated": opts.stdin_truncated,
         });
@@ -1615,12 +1782,16 @@ async fn run_oneshot_with_signals<WOut: Write, WErr: Write>(
                         outcome,
                         detail,
                         turn,
+                        timings,
+                        wall_ms,
                         status,
                     } => {
                         state.update_snapshot(&status);
                         state.turn_id = Some(turn_id.as_u64());
                         state.outcome = Some(outcome);
                         state.outcome_detail = detail.clone();
+                        state.timings = timings;
+                        state.wall_ms = wall_ms;
 
                         // If ReplayTurn::DeltasAndOutcome emitted no deltas, populate from final round content.
                         if !state.saw_content_delta
@@ -1915,6 +2086,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
         }
         OutputFormat::Json => {
             let outcome_str = state.outcome.map(|o| format!("{o:?}").to_lowercase());
+            let timings_json = format_timings_json(state.timings.as_ref(), state.wall_ms);
             let payload = if let Some(ref err) = final_error {
                 json!({
                     "schema_version": JSON_SCHEMA_VERSION,
@@ -1925,6 +2097,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
                     "outcome": outcome_str,
                     "model": state.model,
                     "execution_mode": state.execution_mode.as_str(),
+                    "actor_sandbox_mode": state.actor_sandbox_mode.as_str(),
                     "workspace_state": state.workspace_state.as_str(),
                     "content": state.content,
                     "reasoning": state.reasoning,
@@ -1932,6 +2105,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
                     "shadow": state.shadow,
                     "pending_proposal": state.pending_proposal,
                     "stdin_truncated": opts.stdin_truncated,
+                    "timings": timings_json,
                     "error": {
                         "code": err.code,
                         "message": err.message,
@@ -1948,6 +2122,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
                     "outcome": outcome_str,
                     "model": state.model,
                     "execution_mode": state.execution_mode.as_str(),
+                    "actor_sandbox_mode": state.actor_sandbox_mode.as_str(),
                     "workspace_state": state.workspace_state.as_str(),
                     "content": state.content,
                     "reasoning": state.reasoning,
@@ -1955,6 +2130,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
                     "shadow": state.shadow,
                     "committed": state.committed,
                     "stdin_truncated": opts.stdin_truncated,
+                    "timings": timings_json,
                 })
             };
             if let Err(exit) = write_stdout_json_line(stdout, &payload) {
@@ -1962,6 +2138,7 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
             }
         }
         OutputFormat::StreamJson => {
+            let timings_json = format_timings_json(state.timings.as_ref(), state.wall_ms);
             if let Some(ref err) = final_error {
                 let ev_json = json!({
                     "schema_version": JSON_SCHEMA_VERSION,
@@ -1985,6 +2162,8 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
                 "session_id": state.session_id,
                 "turn_id": state.turn_id,
                 "outcome": state.outcome.map(|o| format!("{o:?}").to_lowercase()),
+                "actor_sandbox_mode": state.actor_sandbox_mode.as_str(),
+                "timings": timings_json,
             });
             if let Err(exit) = write_stdout_json_line(stdout, &done_json) {
                 return exit;
@@ -1993,6 +2172,24 @@ async fn finalize_oneshot<WOut: Write, WErr: Write>(
     }
 
     exit_code
+}
+
+fn format_timings_json(timings: Option<&Timings>, wall_ms: u64) -> Value {
+    match timings {
+        Some(t) => json!({
+            "prompt_per_second": t.prompt_per_second,
+            "predicted_per_second": t.predicted_per_second,
+            "cache_n": t.cache_n,
+            "wall_ms": wall_ms,
+        }),
+        None if wall_ms > 0 => json!({
+            "prompt_per_second": null,
+            "predicted_per_second": null,
+            "cache_n": null,
+            "wall_ms": wall_ms,
+        }),
+        None => Value::Null,
+    }
 }
 
 fn emit_shadow_stderr<WErr: Write>(shadow: &ShadowSummary, stderr_is_tty: bool, stderr: &mut WErr) {
@@ -2276,11 +2473,15 @@ pub fn audit_environment_readonly(
     exe_path: Option<&Path>,
     endpoint: EndpointCheck,
 ) -> DoctorReport {
-    let sandbox = vec![
+    let mut sandbox = vec![
         probe_userns_readiness(),
         probe_openat2_readiness(&runtime.workspace),
         probe_landlock_v3_readiness(),
+        probe_sandbox_mode(runtime.config.sandbox.mode),
+        probe_dns_file_readonly("/etc/resolv.conf", "dns_resolv_conf"),
+        probe_dns_file_readonly("/etc/hosts", "dns_hosts"),
     ];
+    sandbox.extend(audit_allow_path_entries(runtime));
 
     let xdg_permissions = audit_xdg_permissions(runtime);
     let workspace =
@@ -2437,6 +2638,175 @@ pub(crate) fn write_doctor_report<WOut: Write>(
         }
     }
     report.exit_code
+}
+
+fn probe_sandbox_mode(mode: ActorSandboxMode) -> AuditCheck {
+    match mode {
+        ActorSandboxMode::Confined => AuditCheck {
+            name: "sandbox_mode".to_string(),
+            status: AuditLevel::Ok,
+            detail: "confined (network isolated; Landlock & CLONE_NEWPID enforced)".to_string(),
+        },
+        ActorSandboxMode::Networked => AuditCheck {
+            name: "sandbox_mode".to_string(),
+            status: AuditLevel::Ok,
+            detail: "networked (outbound network permitted; Landlock & CLONE_NEWPID enforced)"
+                .to_string(),
+        },
+        ActorSandboxMode::Host => AuditCheck {
+            name: "sandbox_mode".to_string(),
+            status: AuditLevel::Warn,
+            detail: "host (advisory: Landlock & CLONE_NEWPID are disabled)".to_string(),
+        },
+    }
+}
+
+fn probe_dns_file_readonly(path_str: &str, name: &str) -> AuditCheck {
+    let meta = match std::fs::symlink_metadata(path_str) {
+        Ok(m) => m,
+        Err(err) => {
+            return AuditCheck {
+                name: name.to_string(),
+                status: AuditLevel::Warn,
+                detail: format!("{path_str} unavailable ({err})"),
+            };
+        }
+    };
+
+    let symlink_note = if meta.file_type().is_symlink() {
+        match std::fs::read_link(path_str) {
+            Ok(target) => format!(" (symlink -> {})", target.display()),
+            Err(_) => " (symlink)".to_string(),
+        }
+    } else {
+        String::new()
+    };
+
+    let fd = match open(
+        path_str,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            return AuditCheck {
+                name: name.to_string(),
+                status: AuditLevel::Warn,
+                detail: format!("{path_str} not readable{symlink_note}: {err}"),
+            };
+        }
+    };
+
+    match fstat(&fd) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile => AuditCheck {
+            name: name.to_string(),
+            status: AuditLevel::Ok,
+            detail: format!("{path_str} readable{symlink_note}"),
+        },
+        Ok(_) => AuditCheck {
+            name: name.to_string(),
+            status: AuditLevel::Warn,
+            detail: format!("{path_str} is not a regular file{symlink_note}"),
+        },
+        Err(err) => AuditCheck {
+            name: name.to_string(),
+            status: AuditLevel::Warn,
+            detail: format!("{path_str} stat failed{symlink_note}: {err}"),
+        },
+    }
+}
+
+fn audit_allow_path_entries(runtime: &RuntimeConfig) -> Vec<AuditCheck> {
+    let home = std::env::var_os("HOME");
+    audit_allow_path_entries_with_home(runtime, home.as_deref())
+}
+
+fn audit_allow_path_entries_with_home(
+    runtime: &RuntimeConfig,
+    home_env: Option<&OsStr>,
+) -> Vec<AuditCheck> {
+    let canon_ws = std::fs::canonicalize(&runtime.workspace).ok();
+    let mut checks = Vec::new();
+
+    for (name, raw) in runtime
+        .config
+        .effective_read_allow()
+        .into_iter()
+        .map(|p| ("sandbox_read_allow", p))
+        .chain(
+            runtime
+                .config
+                .sandbox
+                .rw_allow
+                .iter()
+                .cloned()
+                .map(|p| ("sandbox_rw_allow", p)),
+        )
+    {
+        let expanded = match expand_actor_allow_entry(&raw, home_env) {
+            Ok(p) => p,
+            Err(reason) => {
+                checks.push(AuditCheck {
+                    name: name.to_string(),
+                    status: AuditLevel::Warn,
+                    detail: format!("{} cannot be expanded ({reason})", raw.display()),
+                });
+                continue;
+            }
+        };
+
+        let meta = match std::fs::symlink_metadata(&expanded) {
+            Ok(m) => m,
+            Err(err) => {
+                checks.push(AuditCheck {
+                    name: name.to_string(),
+                    status: AuditLevel::Warn,
+                    detail: format!(
+                        "{} does not exist or cannot be stat'd ({err})",
+                        expanded.display()
+                    ),
+                });
+                continue;
+            }
+        };
+
+        let is_symlink = meta.file_type().is_symlink();
+        let inside_ws = canon_ws.as_ref().is_some_and(|ws_root| {
+            std::fs::canonicalize(&expanded)
+                .ok()
+                .is_some_and(|cand| &cand == ws_root || cand.starts_with(ws_root))
+        });
+
+        let (status, detail) = match (is_symlink, inside_ws) {
+            (true, true) => (
+                AuditLevel::Warn,
+                format!(
+                    "{} is a symlink and resolves inside active workspace",
+                    expanded.display()
+                ),
+            ),
+            (true, false) => (
+                AuditLevel::Warn,
+                format!("{} is a leaf symlink (advisory)", expanded.display()),
+            ),
+            (false, true) => (
+                AuditLevel::Warn,
+                format!(
+                    "{} resolves inside active workspace ({})",
+                    expanded.display(),
+                    runtime.workspace.display()
+                ),
+            ),
+            (false, false) => (AuditLevel::Ok, format!("{} exists", expanded.display())),
+        };
+        checks.push(AuditCheck {
+            name: name.to_string(),
+            status,
+            detail,
+        });
+    }
+
+    checks
 }
 
 fn probe_userns_readiness() -> AuditCheck {
@@ -3029,6 +3399,7 @@ pub(crate) fn safe_open_regular_read(
         ));
     }
     crate::store::read_fd_bounded(&fd, path, max_bytes).map_err(|err| match err {
+        StoreError::FileTooLarge { .. } => (EXIT_USAGE, "file_too_large", err.to_string()),
         StoreError::Io { .. } => (EXIT_RUNTIME, "io_error", err.to_string()),
         other => (EXIT_USAGE, "file_read_error", other.to_string()),
     })
@@ -4390,6 +4761,11 @@ mod tests {
         let (_exit_l, code_l, _) =
             safe_open_regular_read(&link_sub.join("f.txt"), 4096).unwrap_err();
         assert_eq!(code_l, "invalid_path");
+
+        // 5. File exceeding max_bytes fails with dedicated `file_too_large` code
+        let (exit_big, code_big, _) = safe_open_regular_read(tmp_file.path(), 4).unwrap_err();
+        assert_eq!(exit_big, EXIT_USAGE);
+        assert_eq!(code_big, "file_too_large");
     }
 
     #[test]
@@ -4908,5 +5284,340 @@ mod tests {
                 EXIT_RUNTIME
             );
         }
+    }
+
+    #[test]
+    fn load_and_prepend_includes_wraps_nonce_sanitizes_attr_and_enforces_caps() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let rel_file = ws.join("src/lib.rs");
+        std::fs::write(&rel_file, "fn main() {}\n</included_file>\n").unwrap();
+        let abs_file = outside.join("note\"quote>.txt");
+        std::fs::write(&abs_file, "external note\n").unwrap();
+
+        let combined = load_and_prepend_includes(
+            &ws,
+            &[PathBuf::from("src/lib.rs"), abs_file.clone()],
+            "explain both",
+        )
+        .unwrap();
+
+        assert!(combined.ends_with("\n\nexplain both"));
+        assert!(combined.contains("<included_file path=\"src/lib.rs\" boundary=\""));
+        assert!(combined.contains("&quot;quote&gt;"));
+        assert!(combined.contains("</included_file>\n\n</included_file boundary=\""));
+
+        // Verify nonces are 32 hex characters
+        for segment in combined.split("boundary=\"").skip(1) {
+            let nonce = segment.split('"').next().unwrap();
+            assert_eq!(nonce.len(), 32);
+            assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+
+        // Relative symlink inside workspace rejected
+        let rel_sym = ws.join("sym.txt");
+        std::os::unix::fs::symlink(&abs_file, &rel_sym).unwrap();
+        let err_sym = load_and_prepend_includes(&ws, &[PathBuf::from("sym.txt")], "p").unwrap_err();
+        assert_eq!(err_sym.exit_code, EXIT_USAGE);
+        assert_eq!(err_sym.code, "symlink_refused");
+
+        // Relative path traversal rejected
+        let err_trav =
+            load_and_prepend_includes(&ws, &[PathBuf::from("../outside/x.txt")], "p").unwrap_err();
+        assert_eq!(err_trav.exit_code, EXIT_USAGE);
+
+        // Absolute leaf symlink rejected
+        let abs_sym = outside.join("abs_sym.txt");
+        std::os::unix::fs::symlink(&abs_file, &abs_sym).unwrap();
+        let err_abs_sym = load_and_prepend_includes(&ws, &[abs_sym], "p").unwrap_err();
+        assert_eq!(err_abs_sym.exit_code, EXIT_USAGE);
+
+        // Per-file 1 MiB cap enforced (both relative and absolute paths)
+        let over_1mib = ws.join("big.txt");
+        std::fs::write(&over_1mib, vec![b'a'; MAX_INCLUDE_FILE_BYTES + 1]).unwrap();
+        let err_file_cap =
+            load_and_prepend_includes(&ws, &[PathBuf::from("big.txt")], "p").unwrap_err();
+        assert_eq!(err_file_cap.exit_code, EXIT_USAGE);
+        assert_eq!(err_file_cap.code, "include_too_large");
+
+        let abs_over_1mib = outside.join("abs_big.txt");
+        std::fs::write(&abs_over_1mib, vec![b'a'; MAX_INCLUDE_FILE_BYTES + 1]).unwrap();
+        let err_abs_file_cap = load_and_prepend_includes(&ws, &[abs_over_1mib], "p").unwrap_err();
+        assert_eq!(err_abs_file_cap.exit_code, EXIT_USAGE);
+        assert_eq!(err_abs_file_cap.code, "include_too_large");
+
+        // Combined 4 MiB cap across multiple <= 1 MiB files enforced via remaining-budget cap
+        let mut many_paths = Vec::new();
+        for i in 0..5 {
+            let name = format!("chunk_{i}.txt");
+            std::fs::write(ws.join(&name), vec![b'b'; 900 * 1024]).unwrap();
+            many_paths.push(PathBuf::from(name));
+        }
+        let err_total_cap = load_and_prepend_includes(&ws, &many_paths, "p").unwrap_err();
+        assert_eq!(err_total_cap.exit_code, EXIT_USAGE);
+        assert_eq!(err_total_cap.code, "include_too_large");
+
+        // Combined 4 MiB cap with absolute paths exceeding remaining budget and hitting remaining == 0
+        let mut abs_exact = Vec::new();
+        for i in 0..4 {
+            let p = outside.join(format!("exact_{i}.txt"));
+            std::fs::write(&p, vec![b'c'; MAX_INCLUDE_FILE_BYTES]).unwrap();
+            abs_exact.push(p);
+        }
+        let abs_extra_1b = outside.join("extra_1b.txt");
+        std::fs::write(&abs_extra_1b, b"x").unwrap();
+        abs_exact.push(abs_extra_1b);
+        let err_abs_zero_rem = load_and_prepend_includes(&ws, &abs_exact, "p").unwrap_err();
+        assert_eq!(err_abs_zero_rem.exit_code, EXIT_USAGE);
+        assert_eq!(err_abs_zero_rem.code, "include_too_large");
+
+        let mut abs_over_rem = Vec::new();
+        for i in 0..5 {
+            let p = outside.join(format!("abs_chunk_{i}.txt"));
+            std::fs::write(&p, vec![b'd'; 900 * 1024]).unwrap();
+            abs_over_rem.push(p);
+        }
+        let err_abs_rem = load_and_prepend_includes(&ws, &abs_over_rem, "p").unwrap_err();
+        assert_eq!(err_abs_rem.exit_code, EXIT_USAGE);
+        assert_eq!(err_abs_rem.code, "include_too_large");
+    }
+
+    #[tokio::test]
+    async fn oneshot_json_and_stream_json_emit_actor_sandbox_mode_and_timings() {
+        let timings = Timings {
+            cache_n: Some(42),
+            prompt_n: Some(100),
+            prompt_ms: Some(50.0),
+            prompt_per_second: Some(2000.0),
+            predicted_n: Some(25),
+            predicted_ms: Some(500.0),
+            predicted_per_second: Some(50.0),
+        };
+        let make_driver = |timings_opt: Option<Timings>, wall_ms: u64| async move {
+            let provider = Arc::new(ReplayMockProvider::new("sess-t").push_turn(
+                ReplayTurn::DeltasAndOutcome {
+                    deltas: vec![],
+                    outcome: CompletionOutcome {
+                        content: "ok".to_string(),
+                        reasoning_content: String::new(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".to_string(),
+                        usage: None,
+                        timings: timings_opt,
+                        wall_ms,
+                    },
+                },
+            ));
+            let ws = Box::new(InMemoryWorkspace::new(
+                WorkspaceState::Governed,
+                ExecutionMode::ReadOnly,
+            ));
+            let mut policy = test_policy(ExecutionMode::ReadOnly, WorkspaceState::Governed);
+            policy.actor_sandbox_mode = ActorSandboxMode::Networked;
+            EngineDriver::with_adapters(
+                policy,
+                provider,
+                ws,
+                Arc::new(EphemeralStore::new()),
+                None,
+                DriverConfig::default(),
+            )
+            .await
+            .unwrap()
+        };
+
+        // --json with Some(timings)
+        let mut out_json = Vec::new();
+        let mut err_json = Vec::new();
+        let mut opts_json = default_oneshot_opts("hi", ExecutionMode::ReadOnly);
+        opts_json.output_format = OutputFormat::Json;
+        let exit = run_oneshot_with_driver(
+            make_driver(Some(timings.clone()), 123).await,
+            opts_json,
+            &mut out_json,
+            &mut err_json,
+        )
+        .await;
+        assert_eq!(exit, EXIT_OK);
+        let parsed: Value = serde_json::from_slice(&out_json).unwrap();
+        assert_eq!(parsed["actor_sandbox_mode"], "networked");
+        assert_eq!(parsed["timings"]["prompt_per_second"], 2000.0);
+        assert_eq!(parsed["timings"]["predicted_per_second"], 50.0);
+        assert_eq!(parsed["timings"]["cache_n"], 42);
+        assert_eq!(parsed["timings"]["wall_ms"], 123);
+
+        // --stream-json with None timings
+        let mut out_stream = Vec::new();
+        let mut err_stream = Vec::new();
+        let mut opts_stream = default_oneshot_opts("hi", ExecutionMode::ReadOnly);
+        opts_stream.output_format = OutputFormat::StreamJson;
+        let exit_s = run_oneshot_with_driver(
+            make_driver(None, 0).await,
+            opts_stream,
+            &mut out_stream,
+            &mut err_stream,
+        )
+        .await;
+        assert_eq!(exit_s, EXIT_OK);
+        let lines: Vec<Value> = String::from_utf8(out_stream)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let done = lines
+            .iter()
+            .find(|v| v["event"] == "turn_finished")
+            .expect("turn_finished event");
+        assert_eq!(done["actor_sandbox_mode"], "networked");
+        assert!(done["timings"].is_null());
+    }
+
+    #[test]
+    fn doctor_audit_readonly_reports_sandbox_mode_dns_and_allow_paths_without_disk_writes() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("inside")).unwrap();
+        let external_real = tmp.path().join("external_real");
+        std::fs::create_dir_all(&external_real).unwrap();
+        let sym_allow = tmp.path().join("sym_allow");
+        std::os::unix::fs::symlink(&external_real, &sym_allow).unwrap();
+        let missing = tmp.path().join("missing_allow");
+
+        let xdg = crate::config::XdgDirs {
+            config_dir: tmp.path().join("cfg_nonexistent"),
+            data_dir: tmp.path().join("data_nonexistent"),
+            cache_dir: tmp.path().join("cache_nonexistent"),
+            state_dir: tmp.path().join("state_nonexistent"),
+        };
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sandbox.mode = ActorSandboxMode::Host;
+        cfg.actor_read_allow = vec![ws.join("inside")];
+        cfg.sandbox.read_allow = vec![sym_allow, external_real.clone()];
+        cfg.sandbox.rw_allow = vec![missing];
+
+        let rt = RuntimeConfig {
+            config: cfg,
+            source: crate::config::ConfigSource::BuiltIn,
+            config_path: xdg.config_file(),
+            system_prompt_source: crate::config::ConfigSource::BuiltIn,
+            system_prompt_path: xdg.system_prompt_file(),
+            system_prompt: "test".to_string(),
+            xdg: xdg.clone(),
+            workspace: ws,
+        };
+        let report = audit_environment_readonly(
+            &rt,
+            None,
+            EndpointCheck {
+                base_url: "http://127.0.0.1:8080/v1".to_string(),
+                network_policy: "loopback".to_string(),
+                reachable: false,
+                models: Vec::new(),
+                detail: "offline".to_string(),
+                policy_error: false,
+            },
+        );
+
+        // Zero filesystem writes performed by doctor
+        assert!(!xdg.config_dir.exists());
+        assert!(!xdg.data_dir.exists());
+
+        let mode_chk = report
+            .sandbox
+            .iter()
+            .find(|c| c.name == "sandbox_mode")
+            .unwrap();
+        assert_eq!(mode_chk.status, AuditLevel::Warn);
+        assert!(mode_chk.detail.contains("Landlock"));
+        assert!(report.sandbox.iter().any(|c| c.name == "dns_resolv_conf"));
+        assert!(report.sandbox.iter().any(|c| c.name == "dns_hosts"));
+        assert!(
+            report
+                .sandbox
+                .iter()
+                .any(|c| c.status == AuditLevel::Warn && c.detail.contains("symlink"))
+        );
+        assert!(
+            report
+                .sandbox
+                .iter()
+                .any(|c| c.status == AuditLevel::Warn
+                    && c.detail.contains("inside active workspace"))
+        );
+        assert!(
+            report
+                .sandbox
+                .iter()
+                .any(|c| c.status == AuditLevel::Warn && c.detail.contains("does not exist"))
+        );
+        assert!(report.sandbox.iter().any(|c| c.status == AuditLevel::Ok
+            && c.detail.contains(&external_real.display().to_string())));
+    }
+
+    #[test]
+    fn format_timings_json_preserves_wall_ms_when_timings_absent_and_null_when_zero() {
+        assert_eq!(format_timings_json(None, 0), Value::Null);
+        assert_eq!(
+            format_timings_json(None, 123),
+            json!({
+                "prompt_per_second": null,
+                "predicted_per_second": null,
+                "cache_n": null,
+                "wall_ms": 123,
+            })
+        );
+    }
+
+    #[test]
+    fn doctor_audit_allow_entries_rejects_invalid_home_consistently_with_actor() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(home_dir.join(".cargo")).unwrap();
+        let xdg = crate::config::XdgDirs {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+            state_dir: tmp.path().join("state"),
+        };
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sandbox.read_allow = vec![PathBuf::from("~/.cargo")];
+        let rt = RuntimeConfig {
+            config: cfg,
+            source: crate::config::ConfigSource::BuiltIn,
+            config_path: xdg.config_file(),
+            system_prompt_source: crate::config::ConfigSource::BuiltIn,
+            system_prompt_path: xdg.system_prompt_file(),
+            system_prompt: "test".to_string(),
+            xdg,
+            workspace: ws,
+        };
+
+        for bad_home in [
+            None,
+            Some(""),
+            Some("relative/home"),
+            Some("/"),
+            Some("/home/../evil"),
+        ] {
+            let checks = audit_allow_path_entries_with_home(&rt, bad_home.map(OsStr::new));
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, AuditLevel::Warn);
+            assert!(
+                checks[0].detail.contains("cannot be expanded"),
+                "expected expansion rejection for HOME={bad_home:?}, got: {}",
+                checks[0].detail
+            );
+        }
+
+        let valid_checks = audit_allow_path_entries_with_home(&rt, Some(home_dir.as_os_str()));
+        assert_eq!(valid_checks.len(), 1);
+        assert_eq!(valid_checks[0].status, AuditLevel::Ok);
+        assert!(valid_checks[0].detail.contains("exists"));
     }
 }

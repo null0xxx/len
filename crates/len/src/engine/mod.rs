@@ -7,10 +7,12 @@ mod hydrate;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use len_core::{
-    ConfirmId, EnginePhase, ExecutionMode, OpId, ProposalId, ProposalUserDecision, ShadowId,
-    StreamDelta, TokenCalibration, Turn, TurnId, TurnOutcome, WorkspaceState,
+    ActorSandboxMode, ConfirmId, EnginePhase, ExecutionMode, OpId, ProposalId,
+    ProposalUserDecision, ShadowId, StreamDelta, Timings, TokenCalibration, Turn, TurnId,
+    TurnOutcome, WorkspaceState,
 };
 
 use crate::config::{AppConfig, ConfigError, RuntimeConfig, XdgDirs};
@@ -24,9 +26,9 @@ use crate::store::index::{SearchHit, SessionSummary};
 use crate::store::jsonl::{ForkResult, ForkTarget};
 use crate::store::{StoreError, StorePaths};
 use crate::workspace::{
-    ActorSandboxPolicy, AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome,
-    RevertStageOutput, SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult,
-    UnmanagedStorageRoots, WorkspaceConfig, WorkspaceError,
+    AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput,
+    SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult, UnmanagedStorageRoots,
+    WorkspaceConfig, WorkspaceError,
 };
 
 pub use cancel::EngineHandle;
@@ -218,7 +220,12 @@ pub fn provider_config_from_app(
         session_id: session_id.into(),
         stream: app.stream,
         max_tokens: app.generation.max_tokens,
-        timeouts: TimeoutConfig::default(),
+        timeouts: TimeoutConfig {
+            connect: Duration::from_secs(app.provider.connect_timeout_secs),
+            first_event: Duration::from_secs(app.provider.first_event_timeout_secs),
+            stream_idle: Duration::from_secs(app.provider.stream_idle_timeout_secs),
+            ..TimeoutConfig::default()
+        },
         sampling: SamplingConfig {
             temperature: app.generation.temperature,
             top_p: app.generation.top_p,
@@ -235,6 +242,7 @@ pub fn provider_config_from_app(
         },
         caps: WireByteCaps::default(),
         tls_ca_cert_pem: None,
+        extra_body: app.generation.validated_extra_body().unwrap_or_default(),
     }
 }
 
@@ -267,16 +275,14 @@ pub fn workspace_config_from_runtime(
     session_id: impl Into<String>,
     driver: &DriverConfig,
 ) -> WorkspaceConfig {
+    let mut actor_sandbox = runtime.effective_actor_sandbox_policy();
+    actor_sandbox.cargo_home = driver.actor_cargo_home.clone();
     WorkspaceConfig {
         execution_mode: runtime.config.execution_mode,
         trust_law: driver.trust_law,
-        actor_sandbox: ActorSandboxPolicy {
-            read_allow: runtime.config.actor_read_allow.clone(),
-            cargo_home: driver.actor_cargo_home.clone(),
-            ..ActorSandboxPolicy::default()
-        },
-        actor_read_allow: runtime.config.actor_read_allow.clone(),
-        actor_cargo_home: driver.actor_cargo_home.clone(),
+        actor_sandbox,
+        actor_read_allow: Vec::new(),
+        actor_cargo_home: None,
         max_read_bytes: runtime.config.tools.max_read_bytes,
         max_dir_entries: runtime.config.tools.max_dir_entries,
         max_search_matches: runtime.config.tools.max_search_matches,
@@ -302,6 +308,7 @@ pub struct StatusSnapshot {
     pub session_seq: u64,
     pub phase: EnginePhase,
     pub execution_mode: ExecutionMode,
+    pub actor_sandbox_mode: ActorSandboxMode,
     pub workspace_state: WorkspaceState,
     pub workspace_root: PathBuf,
     pub head_hash: Option<String>,
@@ -365,7 +372,9 @@ pub struct CommandApprovalRequest {
     pub op_id: OpId,
     pub call_id: String,
     pub command: String,
+    pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub actor_sandbox_mode: ActorSandboxMode,
     pub raw_arguments: String,
 }
 
@@ -378,6 +387,7 @@ pub enum UiCommand {
     CommandApprovalDecision {
         op_id: OpId,
         approved: bool,
+        approve_for_session: bool,
     },
     LawApprovalDecision {
         confirm_id: ConfirmId,
@@ -414,6 +424,7 @@ pub enum UiCommand {
     SetMode {
         mode: ExecutionMode,
     },
+    SetActorSandboxMode(ActorSandboxMode),
     ProbeServer,
     RefreshStatus,
     ListSessions {
@@ -514,6 +525,8 @@ pub enum UiEvent {
         outcome: TurnOutcome,
         detail: Option<String>,
         turn: Option<Turn>,
+        timings: Option<Timings>,
+        wall_ms: u64,
         status: StatusSnapshot,
     },
     SessionReset {

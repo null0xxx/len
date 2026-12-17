@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use len_core::{
-    CoreEffect, CoreInput, CorePolicy, Engine, EnginePhase, ExecutionMode, GovernanceKind,
-    GovernanceStage, OpId, ProposalId, ProposalUserDecision, ShadowId, Turn, TurnId,
-    is_tool_permitted, session_tool_schemas,
+    ActorSandboxMode, CoreEffect, CoreInput, CorePolicy, Engine, EnginePhase, ExecutionMode,
+    GovernanceKind, GovernanceStage, OpId, ProposalId, ProposalUserDecision, ShadowId, Timings,
+    Turn, TurnId, is_tool_permitted, session_tool_schemas,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -261,6 +261,10 @@ pub struct EngineDriver {
     driver_config: DriverConfig,
     base_policy: CorePolicy,
     current_execution_mode: ExecutionMode,
+    current_actor_sandbox_mode: ActorSandboxMode,
+    session_commands_approved: bool,
+    last_turn_timings: Option<Timings>,
+    last_turn_wall_ms: u64,
     engine: Engine,
     provider: Arc<dyn LlmTransport>,
     workspace: Option<Box<dyn Workspace>>,
@@ -475,7 +479,7 @@ impl EngineDriver {
     fn assemble(
         mut policy: CorePolicy,
         provider: Arc<dyn LlmTransport>,
-        workspace: Box<dyn Workspace>,
+        mut workspace: Box<dyn Workspace>,
         inspection: WorkspaceInspection,
         store: Arc<dyn SessionStore>,
         store_paths: Option<StorePaths>,
@@ -487,6 +491,16 @@ impl EngineDriver {
         policy.workspace_state = inspection.state;
         let current_execution_mode = workspace.execution_mode();
         policy.execution_mode = current_execution_mode;
+        let current_actor_sandbox_mode =
+            if workspace.actor_sandbox_mode() != ActorSandboxMode::Confined {
+                workspace.actor_sandbox_mode()
+            } else {
+                policy.actor_sandbox_mode
+            };
+        policy.actor_sandbox_mode = current_actor_sandbox_mode;
+        if workspace.actor_sandbox_mode() != current_actor_sandbox_mode {
+            workspace.set_actor_sandbox_mode(current_actor_sandbox_mode);
+        }
 
         let active_model = (!policy.model.trim().is_empty()).then(|| policy.model.clone());
         let (engine, resolved_model, last_now_ms, last_compaction, initial_resumed_turns) =
@@ -524,6 +538,10 @@ impl EngineDriver {
             driver_config,
             base_policy: policy,
             current_execution_mode,
+            current_actor_sandbox_mode,
+            session_commands_approved: false,
+            last_turn_timings: None,
+            last_turn_wall_ms: 0,
             engine,
             provider,
             workspace: Some(workspace),
@@ -638,6 +656,7 @@ impl EngineDriver {
     fn effective_policy(&self) -> CorePolicy {
         let mut policy = self.base_policy.clone();
         policy.execution_mode = self.current_execution_mode;
+        policy.actor_sandbox_mode = self.current_actor_sandbox_mode;
         policy.workspace_state = self.inspection.state;
         policy.max_context = self.engine.policy().max_context;
         policy.reasoning_history = self.engine.policy().reasoning_history;
@@ -653,6 +672,7 @@ impl EngineDriver {
             session_seq: self.engine.session_seq(),
             phase: self.engine.phase().clone(),
             execution_mode: self.current_execution_mode,
+            actor_sandbox_mode: self.current_actor_sandbox_mode,
             workspace_state: self.inspection.state,
             workspace_root: self.inspection.root.clone(),
             head_hash: self.inspection.head_hash.clone(),
@@ -947,6 +967,9 @@ impl EngineDriver {
         self.pending_new_session = false;
         self.skip_next_ws_shadow_discard = false;
         self.clear_stale_engine_shadow_on_idle = false;
+        self.session_commands_approved = false;
+        self.last_turn_timings = None;
+        self.last_turn_wall_ms = 0;
     }
 
     async fn clear_transient_state_and_workspace(&mut self) {
@@ -1015,9 +1038,18 @@ impl EngineDriver {
                 self.drive_core_input(CoreInput::SubmitUserPrompt { prompt }, event_tx)
                     .await?;
             }
-            UiCommand::CommandApprovalDecision { op_id, approved } => {
-                self.handle_command_approval_decision(op_id, approved, event_tx)
-                    .await?;
+            UiCommand::CommandApprovalDecision {
+                op_id,
+                approved,
+                approve_for_session,
+            } => {
+                self.handle_command_approval_decision(
+                    op_id,
+                    approved,
+                    approve_for_session,
+                    event_tx,
+                )
+                .await?;
             }
             UiCommand::LawApprovalDecision {
                 confirm_id,
@@ -1194,6 +1226,9 @@ impl EngineDriver {
             UiCommand::SetMode { mode } => {
                 self.handle_set_mode(mode, event_tx).await?;
             }
+            UiCommand::SetActorSandboxMode(mode) => {
+                self.handle_set_actor_sandbox_mode(mode, event_tx).await?;
+            }
             UiCommand::ProbeServer => {
                 self.start_server_probe();
             }
@@ -1307,6 +1342,10 @@ impl EngineDriver {
                     return Ok(());
                 }
                 self.server_online = true;
+                self.last_turn_wall_ms = self.last_turn_wall_ms.saturating_add(outcome.wall_ms);
+                if let Some(ref timings) = outcome.timings {
+                    self.last_turn_timings = Some(timings.clone());
+                }
                 self.drive_core_input(CoreInput::CompletionFinished { op_id, outcome }, event_tx)
                     .await?;
                 self.maybe_probe_props_if_ready();
@@ -1427,7 +1466,8 @@ impl EngineDriver {
                     && !result.ok
                     && result.error_code.as_deref() == Some("approval_required")
                 {
-                    let (command, timeout_secs) = parse_command_approval_fields(&raw_arguments);
+                    let (command, cwd, timeout_secs) =
+                        parse_command_approval_fields(&raw_arguments);
                     self.pending_command_approval = Some(PendingCommandApproval {
                         op_id,
                         call_id: call_id.clone(),
@@ -1441,7 +1481,9 @@ impl EngineDriver {
                             op_id,
                             call_id,
                             command,
+                            cwd,
                             timeout_secs,
+                            actor_sandbox_mode: self.current_actor_sandbox_mode,
                             raw_arguments,
                         }),
                     )
@@ -1935,6 +1977,8 @@ impl EngineDriver {
             let effects = self.engine.step(now_ms, next_input);
 
             if let Some(user_prompt) = prompt_for_started {
+                self.last_turn_timings = None;
+                self.last_turn_wall_ms = 0;
                 let turn_id = effects
                     .iter()
                     .find_map(|eff| match eff {
@@ -2014,7 +2058,8 @@ impl EngineDriver {
                     followups.push_back(input);
                     return Ok(());
                 }
-                let approved = self.current_execution_mode == ExecutionMode::Auto;
+                let approved = self.current_execution_mode == ExecutionMode::Auto
+                    || (name == "run_command" && self.session_commands_approved);
                 self.spawn_execute_tool(op_id, call_id, name, raw_arguments, turn_id, approved)?;
             }
             CoreEffect::StageGovernance {
@@ -2329,6 +2374,8 @@ impl EngineDriver {
                     fh.flush().await;
                 }
 
+                let timings = self.last_turn_timings.take();
+                let wall_ms = std::mem::take(&mut self.last_turn_wall_ms);
                 let status = self.status_snapshot();
                 self.emit_event(
                     event_tx,
@@ -2337,6 +2384,8 @@ impl EngineDriver {
                         outcome,
                         detail,
                         turn: retained_turn,
+                        timings,
+                        wall_ms,
                         status,
                     },
                 )
@@ -2350,6 +2399,7 @@ impl EngineDriver {
                 self.clear_pending_state();
                 self.last_compaction = CompactionPersistCursor::default();
                 self.base_policy.execution_mode = self.current_execution_mode;
+                self.base_policy.actor_sandbox_mode = self.current_actor_sandbox_mode;
                 self.base_policy.workspace_state = self.inspection.state;
                 self.base_policy.max_context = self.engine.policy().max_context;
                 let reset_policy = self.effective_policy();
@@ -2624,6 +2674,7 @@ impl EngineDriver {
         &mut self,
         op_id: OpId,
         approved: bool,
+        approve_for_session: bool,
         event_tx: &mpsc::Sender<UiEvent>,
     ) -> Result<(), EngineError> {
         if self.active_amend_op.is_some() || (approved && self.workspace.is_none()) {
@@ -2647,6 +2698,9 @@ impl EngineDriver {
         }
 
         if approved {
+            if approve_for_session {
+                self.session_commands_approved = true;
+            }
             let effective_policy = self.effective_policy();
             if let Err(err_code) = is_tool_permitted(&effective_policy, &pending.name) {
                 let result = blocked_tool_result(&pending.name, err_code);
@@ -3040,6 +3094,46 @@ impl EngineDriver {
 
         let status = self.status_snapshot();
         self.emit_event(event_tx, UiEvent::ModeChanged { mode, status })
+            .await;
+        Ok(())
+    }
+
+    async fn handle_set_actor_sandbox_mode(
+        &mut self,
+        new_mode: ActorSandboxMode,
+        event_tx: &mpsc::Sender<UiEvent>,
+    ) -> Result<(), EngineError> {
+        if !self
+            .require_idle(
+                "cannot change actor sandbox mode while operation is active",
+                event_tx,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        if let Err(err) = self
+            .run_ws_blocking(move |ws| {
+                ws.set_actor_sandbox_mode(new_mode);
+                Ok(())
+            })
+            .await
+        {
+            self.emit_workspace_error(event_tx, &err).await;
+            return Ok(());
+        }
+        let old_mode = self.current_actor_sandbox_mode;
+        self.current_actor_sandbox_mode = new_mode;
+        self.base_policy.actor_sandbox_mode = new_mode;
+        let updated_policy = self.effective_policy();
+        self.engine.set_policy_while_idle(updated_policy);
+
+        if new_mode.is_more_permissive_than(old_mode) {
+            self.session_commands_approved = false;
+        }
+
+        let status = self.status_snapshot();
+        self.emit_event(event_tx, UiEvent::StatusUpdated(status))
             .await;
         Ok(())
     }
@@ -3543,16 +3637,22 @@ fn blocked_tool_result(name: &str, err_code: &str) -> ToolResult {
     }
 }
 
-fn parse_command_approval_fields(raw_arguments: &str) -> (String, Option<u64>) {
+fn parse_command_approval_fields(raw_arguments: &str) -> (String, Option<String>, Option<u64>) {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_arguments) {
         let cmd = val
             .get("command")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_string();
+        let cwd = val
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let timeout_secs = val.get("timeout_secs").and_then(serde_json::Value::as_u64);
-        (cmd, timeout_secs)
+        (cmd, cwd, timeout_secs)
     } else {
-        (String::new(), None)
+        (String::new(), None, None)
     }
 }

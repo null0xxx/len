@@ -696,6 +696,105 @@ fn resolve_home_dir(
     })
 }
 
+enum AllowEntryKind<'a> {
+    HomeRelative(&'a str),
+    Absolute,
+}
+
+fn validate_allow_entry_lexical<'a>(
+    entry: &'a Path,
+    kind: &str,
+) -> Result<AllowEntryKind<'a>, WorkspaceError> {
+    if path_has_parent_or_nul(entry) {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "{kind} entry `{}` contains forbidden `..` or NUL",
+            entry.display()
+        )));
+    }
+    let Some(raw) = entry.to_str() else {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "non-UTF-8 path in {kind}"
+        )));
+    };
+    if raw.contains('\0') || is_blank_allow(raw) {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "invalid {kind} path `{raw}`: must be non-blank and NUL-free"
+        )));
+    }
+    if raw == "~" || raw == "~/" {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "invalid {kind} path `{raw}`: bare `~` or `~/` is forbidden"
+        )));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "invalid {kind} path `{raw}`: invalid `~/` subpath"
+            )));
+        }
+        let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+        validate_allow_suffix(trimmed, kind, raw)?;
+        Ok(AllowEntryKind::HomeRelative(rest))
+    } else if let Some(rest) = raw.strip_prefix('/') {
+        let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+        if trimmed.is_empty() {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "invalid {kind} path `{raw}`: blanket root `/` is forbidden"
+            )));
+        }
+        validate_allow_suffix(trimmed, kind, raw)?;
+        Ok(AllowEntryKind::Absolute)
+    } else {
+        Err(WorkspaceError::InvalidPath(format!(
+            "{kind} entry `{raw}` must be an absolute path or `~/...`"
+        )))
+    }
+}
+
+/// Shared strict lexical validation for `actor_read_allow`, `sandbox.read_allow`, and `sandbox.rw_allow`.
+pub(crate) fn validate_actor_allow_entry(entry: &Path) -> Result<(), String> {
+    validate_allow_entry_lexical(entry, "allow")
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Shared strict lexical validation and `~/` expansion for `actor_read_allow`,
+/// `sandbox.read_allow`, and `sandbox.rw_allow`.
+pub(crate) fn expand_actor_allow_entry(
+    entry: &Path,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    expand_allow_entry_inner(entry, "allow", home).map_err(|e| e.to_string())
+}
+
+fn expand_allow_entry_inner(
+    entry: &Path,
+    kind: &str,
+    env_home: Option<&OsStr>,
+) -> Result<PathBuf, WorkspaceError> {
+    let expanded = match validate_allow_entry_lexical(entry, kind)? {
+        AllowEntryKind::HomeRelative(rest) => {
+            let home = resolve_home_dir(env_home, kind, entry.to_str().unwrap_or_default())?;
+            home.join(rest)
+        }
+        AllowEntryKind::Absolute => entry.to_path_buf(),
+    };
+    if path_has_parent_or_nul(&expanded) {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "expanded {kind} entry `{}` contains forbidden `..` or NUL",
+            expanded.display()
+        )));
+    }
+    Ok(expanded)
+}
+
+fn has_curdir_or_trailing_slash(p: &Path) -> bool {
+    let bytes = p.as_os_str().as_bytes();
+    bytes.ends_with(b"/")
+        || bytes.split(|&b| b == b'/').any(|seg| seg == b".")
+        || p.components().any(|c| matches!(c, Component::CurDir))
+}
+
 /// Validate and expand `read_allow` / `rw_allow` entries matching `lenrek`'s strict rules
 /// (absolute or `~/...`, no blank/NUL/relative/`.`/`..`, no bare `~` or `/`).
 fn validate_and_expand_allow_entries(
@@ -705,58 +804,7 @@ fn validate_and_expand_allow_entries(
 ) -> Result<Vec<PathBuf>, WorkspaceError> {
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        if path_has_parent_or_nul(entry) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "{kind} entry `{}` contains forbidden `..` or NUL",
-                entry.display()
-            )));
-        }
-        let Some(raw) = entry.to_str() else {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "non-UTF-8 path in {kind}"
-            )));
-        };
-        if raw.contains('\0') || is_blank_allow(raw) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "invalid {kind} path `{raw}`: must be non-blank and NUL-free"
-            )));
-        }
-        if raw == "~" || raw == "~/" {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "invalid {kind} path `{raw}`: bare `~` or `~/` is forbidden"
-            )));
-        }
-        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-            if rest.is_empty() || rest.starts_with('/') {
-                return Err(WorkspaceError::InvalidPath(format!(
-                    "invalid {kind} path `{raw}`: invalid `~/` subpath"
-                )));
-            }
-            let trimmed = rest.strip_suffix('/').unwrap_or(rest);
-            validate_allow_suffix(trimmed, kind, raw)?;
-            let home = resolve_home_dir(env_home, kind, raw)?;
-            home.join(rest)
-        } else if let Some(rest) = raw.strip_prefix('/') {
-            let trimmed = rest.strip_suffix('/').unwrap_or(rest);
-            if trimmed.is_empty() {
-                return Err(WorkspaceError::InvalidPath(format!(
-                    "invalid {kind} path `{raw}`: blanket root `/` is forbidden"
-                )));
-            }
-            validate_allow_suffix(trimmed, kind, raw)?;
-            entry.clone()
-        } else {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "{kind} entry `{raw}` must be an absolute path or `~/...`"
-            )));
-        };
-        if path_has_parent_or_nul(&expanded) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "expanded {kind} entry `{}` contains forbidden `..` or NUL",
-                expanded.display()
-            )));
-        }
-        out.push(expanded);
+        out.push(expand_allow_entry_inner(entry, kind, env_home)?);
     }
     Ok(out)
 }
@@ -771,19 +819,23 @@ fn resolve_allowed_toolchain_home_from_env(
     default_dot_dir: &str,
 ) -> Option<PathBuf> {
     let candidate = if let Some(p) = explicit {
-        if !p.is_absolute() || path_has_parent_or_nul(p) {
+        if !p.is_absolute() || path_has_parent_or_nul(p) || has_curdir_or_trailing_slash(p) {
             return None;
         }
         p.to_path_buf()
     } else if let Some(raw) = env_override.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(raw);
-        if !p.is_absolute() || path_has_parent_or_nul(&p) {
+        if !p.is_absolute() || path_has_parent_or_nul(&p) || has_curdir_or_trailing_slash(&p) {
             return None;
         }
         p
     } else {
         validate_home_dir(env_home).ok()?.join(default_dot_dir)
     };
+
+    if has_curdir_or_trailing_slash(&candidate) {
+        return None;
+    }
 
     // Must exist on host as a real non-symlink directory.
     let meta = fs::symlink_metadata(&candidate).ok()?;
@@ -1834,6 +1886,29 @@ mod tests {
             ),
             None
         );
+
+        // 8. expand_actor_allow_entry validates HOME and allow entries identically
+        assert_eq!(
+            expand_actor_allow_entry(Path::new("~/.cargo/bin"), Some(home_dir.as_os_str()))
+                .unwrap(),
+            home_dir.join(".cargo/bin")
+        );
+        assert_eq!(
+            expand_actor_allow_entry(Path::new("/usr/bin"), None).unwrap(),
+            PathBuf::from("/usr/bin")
+        );
+        for bad_home in [
+            None,
+            Some(""),
+            Some("relative/home"),
+            Some("/"),
+            Some("/home/../evil"),
+        ] {
+            assert!(
+                expand_actor_allow_entry(Path::new("~/.cargo"), bad_home.map(OsStr::new)).is_err(),
+                "expected HOME={bad_home:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2517,5 +2592,83 @@ mod tests {
             fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
             "ref: refs/heads/main\n"
         );
+    }
+
+    #[test]
+    fn resolve_allowed_toolchain_home_rejects_leaf_symlink_via_trailing_slash_or_curdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let target_dir = tmp.path().join("real_cargo");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let sym = allowed.join("sym_cargo");
+        std::os::unix::fs::symlink(&target_dir, &sym).unwrap();
+        let real_subdir = allowed.join("real_sub");
+        fs::create_dir_all(&real_subdir).unwrap();
+
+        let allowed_dirs = vec![allowed.clone()];
+
+        // Clean real directory works
+        let resolved_real = resolve_allowed_toolchain_home_from_env(
+            Some(&real_subdir),
+            &allowed_dirs,
+            None,
+            None,
+            ".cargo",
+        );
+        assert_eq!(resolved_real, Some(fs::canonicalize(&real_subdir).unwrap()));
+
+        // Symlink itself and trailing `/` or `/.` bypass attempts MUST all return None
+        let sym_trailing_slash = PathBuf::from(format!("{}/", sym.display()));
+        let sym_trailing_dot = PathBuf::from(format!("{}/.", sym.display()));
+        let sym_trailing_dot_slash = PathBuf::from(format!("{}/./", sym.display()));
+        let real_trailing_slash = PathBuf::from(format!("{}/", real_subdir.display()));
+        let real_interior_dot = allowed.join(".").join("real_sub");
+
+        for bad in [
+            &sym,
+            &sym_trailing_slash,
+            &sym_trailing_dot,
+            &sym_trailing_dot_slash,
+            &real_trailing_slash,
+            &real_interior_dot,
+        ] {
+            assert_eq!(
+                resolve_allowed_toolchain_home_from_env(
+                    Some(bad),
+                    &allowed_dirs,
+                    None,
+                    None,
+                    ".cargo",
+                ),
+                None,
+                "candidate `{}` must be rejected",
+                bad.display()
+            );
+            assert_eq!(
+                resolve_allowed_toolchain_home_from_env(
+                    None,
+                    &allowed_dirs,
+                    Some(bad.as_os_str()),
+                    None,
+                    ".cargo",
+                ),
+                None,
+                "env override `{}` must be rejected",
+                bad.display()
+            );
+        }
+
+        // Shared lexical validator checks
+        assert!(validate_actor_allow_entry(Path::new("~/toolchain")).is_ok());
+        assert!(validate_actor_allow_entry(Path::new("/opt/toolchain")).is_ok());
+        for invalid in [
+            "", "   ", ".", "..", "~", "~/", "~//sub", "/", "rel/path", "/a/./b", "/a/../b",
+        ] {
+            assert!(
+                validate_actor_allow_entry(Path::new(invalid)).is_err(),
+                "`{invalid}` must be rejected"
+            );
+        }
     }
 }

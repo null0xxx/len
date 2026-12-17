@@ -3,7 +3,7 @@
 //! (Law Authorization, Ask-mode `run_command`, `/amend` pre-probe confirmation, `/revert`).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use len_core::{Composer, ConfirmId, OpId, ProposalId, ProposalUserDecision};
+use len_core::{ActorSandboxMode, Composer, ConfirmId, OpId, ProposalId, ProposalUserDecision};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -128,6 +128,7 @@ pub enum ApprovalAction {
     CommandDecision {
         op_id: OpId,
         approved: bool,
+        approve_for_session: bool,
     },
     AmendCommitDecision {
         proposal_id: ProposalId,
@@ -1287,10 +1288,17 @@ impl CommandApprovalModal {
             KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::CommandDecision {
                 op_id: self.req.op_id,
                 approved: true,
+                approve_for_session: false,
+            },
+            KeyCode::Char('a') => ApprovalAction::CommandDecision {
+                op_id: self.req.op_id,
+                approved: true,
+                approve_for_session: true,
             },
             KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::CommandDecision {
                 op_id: self.req.op_id,
                 approved: false,
+                approve_for_session: false,
             },
             _ => ApprovalAction::None,
         }
@@ -1302,11 +1310,16 @@ impl CommandApprovalModal {
             return;
         }
         frame.render_widget(Clear, popup);
+        let title = match self.req.actor_sandbox_mode {
+            ActorSandboxMode::Confined => " Confirm Confined Command ",
+            ActorSandboxMode::Networked => " Confirm Networked Command ",
+            ActorSandboxMode::Host => " Confirm HOST Command ",
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(theme.modal_border)
             .style(theme.modal_bg)
-            .title(" Confirm Confined Command (Profile::Actor) ");
+            .title(title);
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -1314,7 +1327,18 @@ impl CommandApprovalModal {
             .req
             .timeout_secs
             .map_or_else(|| "default".to_string(), |s| format!("{s}s"));
-        let lines = vec![
+        let sandbox_span = match self.req.actor_sandbox_mode {
+            ActorSandboxMode::Confined => Span::styled(
+                "confined (namespaces + Landlock ABI V3, no network)",
+                theme.muted,
+            ),
+            ActorSandboxMode::Networked => Span::styled(
+                "networked (namespaces + Landlock ABI V3, network enabled)",
+                theme.notice,
+            ),
+            ActorSandboxMode::Host => Span::styled(" HOST (no Landlock) ", theme.danger_badge),
+        };
+        let mut lines = vec![
             Line::from(vec![
                 Span::styled("call_id: ", theme.muted),
                 Span::styled(
@@ -1323,10 +1347,15 @@ impl CommandApprovalModal {
                 ),
                 Span::styled(format!("  timeout: {timeout_label}"), theme.muted),
             ]),
-            Line::from(Span::styled(
-                "Sandbox: namespaces + Landlock ABI V3 (W' RW only, protected RO)",
-                theme.muted,
-            )),
+            Line::from(vec![Span::styled("Sandbox: ", theme.muted), sandbox_span]),
+        ];
+        if let Some(ref cwd) = self.req.cwd {
+            lines.push(Line::from(vec![
+                Span::styled("cwd: ", theme.muted),
+                Span::styled(sanitize_visible_single_line(cwd), theme.assistant_body),
+            ]));
+        }
+        lines.extend([
             Line::default(),
             Line::from(Span::styled("Command:", theme.tool_header)),
             Line::from(Span::styled(
@@ -1335,10 +1364,10 @@ impl CommandApprovalModal {
             )),
             Line::default(),
             Line::from(Span::styled(
-                "[y/Enter] Approve Execution · [n/Esc] Deny",
+                "[y/Enter] Approve · [a] Approve for session · [n/Esc] Deny",
                 theme.footer_hint,
             )),
-        ];
+        ]);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }

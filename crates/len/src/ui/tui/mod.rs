@@ -20,7 +20,8 @@ use crossterm::event::{
 use futures_util::StreamExt;
 use ignore::WalkBuilder;
 use len_core::{
-    Composer, EnginePhase, ExecutionMode, ProposalUserDecision, StreamDelta, WorkspaceState,
+    ActorSandboxMode, Composer, EnginePhase, ExecutionMode, ProposalUserDecision, StreamDelta,
+    Timings, WorkspaceState,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -102,6 +103,11 @@ const SLASH_COMMANDS: &[SlashDef] = &[
         name: "/mode",
         usage: "/mode <read-only|shadow|ask|auto>",
         description: "Switch workspace execution mode",
+    },
+    SlashDef {
+        name: "/sandbox",
+        usage: "/sandbox [confined|networked|host]",
+        description: "Inspect or switch actor command sandbox tier",
     },
     SlashDef {
         name: "/context",
@@ -227,6 +233,8 @@ pub struct TuiApp {
     pub mouse_enabled: bool,
     pub spinner_tick: usize,
     pub last_status_flash: Option<(String, Instant)>,
+    pub last_timings: Option<Timings>,
+    pub last_wall_ms: u64,
     pub at_scan_seq: u64,
     pub last_transcript_area: Rect,
     pub composer_area: Rect,
@@ -255,6 +263,8 @@ impl TuiApp {
             mouse_enabled,
             spinner_tick: 0,
             last_status_flash: None,
+            last_timings: None,
+            last_wall_ms: 0,
             at_scan_seq: 0,
             last_transcript_area: Rect::ZERO,
             composer_area: Rect::ZERO,
@@ -503,9 +513,13 @@ impl TuiApp {
                 outcome,
                 detail,
                 turn,
+                timings,
+                wall_ms,
                 status,
             } => {
                 self.status = status;
+                self.last_timings = timings;
+                self.last_wall_ms = wall_ms;
                 self.active_modal = None;
                 self.transcript
                     .finish_turn(turn_id, outcome, detail.as_deref(), turn.as_ref());
@@ -513,6 +527,8 @@ impl TuiApp {
             }
             UiEvent::SessionReset { status, .. } => {
                 self.status = status;
+                self.last_timings = None;
+                self.last_wall_ms = 0;
                 self.transcript.clear();
                 self.active_modal = None;
                 self.overlay = None;
@@ -565,6 +581,8 @@ impl TuiApp {
                 ..
             } => {
                 self.status = status;
+                self.last_timings = None;
+                self.last_wall_ms = 0;
                 self.pinned_state_preview = pinned_state_block;
                 self.transcript
                     .hydrate_turns(&turns, compacted_summary.as_deref());
@@ -679,6 +697,7 @@ impl TuiApp {
                     vec![TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
                         op_id: m.req.op_id,
                         approved: false,
+                        approve_for_session: false,
                     })]
                 }
                 ActiveModal::AmendConfirm(m) => {
@@ -1110,11 +1129,16 @@ impl TuiApp {
                     approved,
                 })]
             }
-            ApprovalAction::CommandDecision { op_id, approved } => {
+            ApprovalAction::CommandDecision {
+                op_id,
+                approved,
+                approve_for_session,
+            } => {
                 self.active_modal = None;
                 vec![TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
                     op_id,
                     approved,
+                    approve_for_session,
                 })]
             }
             ApprovalAction::AmendCommitDecision {
@@ -1264,7 +1288,7 @@ impl TuiApp {
                 .map(|c| CompletionItem {
                     insert_text: if matches!(
                         c.name,
-                        "/commit" | "/mode" | "/model" | "/sessions" | "/copy"
+                        "/commit" | "/mode" | "/model" | "/sandbox" | "/sessions" | "/copy"
                     ) {
                         format!("{} ", c.name)
                     } else {
@@ -1272,6 +1296,36 @@ impl TuiApp {
                     },
                     display: c.usage.to_string(),
                     detail: c.description.to_string(),
+                })
+                .collect();
+            self.completion = if matches.is_empty() {
+                None
+            } else {
+                Some(CompletionPopup {
+                    kind: CompletionKind::Slash,
+                    items: matches,
+                    selected: 0,
+                })
+            };
+            return Vec::new();
+        }
+
+        if let Some(arg_prefix) = trimmed.strip_prefix("/sandbox ")
+            && !arg_prefix.contains([' ', '\n', '\t'])
+        {
+            let arg_lower = arg_prefix.to_ascii_lowercase();
+            let modes = [
+                ("confined", "Isolated network + Landlock ABI V3"),
+                ("networked", "Outbound network + Landlock ABI V3"),
+                ("host", "HOST mode (no Landlock / PID ns)"),
+            ];
+            let matches: Vec<CompletionItem> = modes
+                .iter()
+                .filter(|(m, _)| m.starts_with(&arg_lower))
+                .map(|(m, desc)| CompletionItem {
+                    insert_text: format!("/sandbox {m}"),
+                    display: (*m).to_string(),
+                    detail: (*desc).to_string(),
                 })
                 .collect();
             self.completion = if matches.is_empty() {
@@ -1495,6 +1549,33 @@ impl TuiApp {
                     Vec::new()
                 }
             }
+            "sandbox" => match arg.to_ascii_lowercase().as_str() {
+                "" => {
+                    let mode = self.status.actor_sandbox_mode.as_str();
+                    self.flash_notice(format!("Actor sandbox mode: {mode}"));
+                    self.transcript.push_notice(
+                        &format!(
+                            "Actor sandbox mode: {mode} (use /sandbox <confined|networked|host>)"
+                        ),
+                        false,
+                    );
+                    Vec::new()
+                }
+                "confined" => vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
+                    ActorSandboxMode::Confined,
+                ))],
+                "networked" => vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
+                    ActorSandboxMode::Networked,
+                ))],
+                "host" => vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
+                    ActorSandboxMode::Host,
+                ))],
+                _ => {
+                    self.transcript
+                        .push_notice("Usage: /sandbox [confined|networked|host]", true);
+                    Vec::new()
+                }
+            },
             "context" => {
                 self.overlay = Some(Overlay::Context);
                 Vec::new()
@@ -1709,6 +1790,12 @@ impl TuiApp {
             Span::styled(" ○ Offline ", self.theme.badge_offline)
         };
 
+        let sandbox_span = match self.status.actor_sandbox_mode {
+            ActorSandboxMode::Confined => Span::styled(" [confined] ", self.theme.header_meta),
+            ActorSandboxMode::Networked => Span::styled(" [networked] ", self.theme.notice),
+            ActorSandboxMode::Host => Span::styled(" [HOST] ", self.theme.danger_badge),
+        };
+
         let mut row1 = vec![
             Span::styled(" len ", self.theme.header_title),
             conn_span,
@@ -1716,6 +1803,7 @@ impl TuiApp {
                 format!(" [{}] ", self.status.execution_mode.as_str()),
                 mode_style,
             ),
+            sandbox_span,
             Span::styled(format!(" [{ws_badge}] "), ws_style),
         ];
         if area.width >= 60 {
@@ -1773,7 +1861,7 @@ impl TuiApp {
                     " {phase_str} · ctx {}/{} ({pct}%) · session {}",
                     self.status.estimated_prompt_tokens,
                     self.status.effective_budget,
-                    &self.status.session_id[..8.min(self.status.session_id.len())]
+                    short_sanitized_session_id(&self.status.session_id, 8)
                 )
             };
             lines.push(Line::from(Span::styled(row2, self.theme.header_meta)));
@@ -1854,10 +1942,27 @@ impl TuiApp {
             )));
         }
         if area.height >= 2 {
-            lines.push(Line::from(Span::styled(
-                " /help · /commit · /discard · /amend · /revert · /sessions · /model · /mode · /context · /copy",
-                self.theme.footer_hint,
-            )));
+            let mut timing_parts = Vec::new();
+            if let Some(ref t) = self.last_timings {
+                if let Some(tps) = t.predicted_per_second {
+                    timing_parts.push(format!("{tps:.1} tok/s"));
+                }
+                if let Some(cache_n) = t.cache_n {
+                    timing_parts.push(format!("cache_n {cache_n}"));
+                }
+            }
+            if self.last_wall_ms > 0 {
+                timing_parts.push(format!("{}ms", self.last_wall_ms));
+            }
+            let row2_text = if timing_parts.is_empty() {
+                " /help · /commit · /discard · /amend · /revert · /sessions · /model · /mode · /sandbox · /context · /copy".to_string()
+            } else {
+                format!(
+                    " {} · /help · /sandbox · /mode · /model · /context",
+                    timing_parts.join(" · ")
+                )
+            };
+            lines.push(Line::from(Span::styled(row2_text, self.theme.footer_hint)));
         }
         frame.render_widget(Paragraph::new(lines), area);
     }
@@ -1981,7 +2086,8 @@ impl TuiApp {
         let mut lines = vec![
             Line::from(format!(
                 "Session: {} (seq={})",
-                self.status.session_id, self.status.session_seq
+                sanitize_visible_single_line(&self.status.session_id),
+                self.status.session_seq
             )),
             Line::from(format!(
                 "Workspace: {} ({:?})",
@@ -2092,7 +2198,7 @@ impl TuiApp {
                         Line::from(Span::styled(
                             format!(
                                 "[{}] {} #{} ({}) {}",
-                                &hit.session_id[..8.min(hit.session_id.len())],
+                                short_sanitized_session_id(&hit.session_id, 8),
                                 sanitize_visible_single_line(&hit.title),
                                 hit.seq,
                                 hit.role,
@@ -2131,7 +2237,7 @@ impl TuiApp {
                     Line::from(Span::styled(
                         format!(
                             "{} | turns={} | {} | {}",
-                            &s.session_id[..12.min(s.session_id.len())],
+                            short_sanitized_session_id(&s.session_id, 12),
                             s.turn_count,
                             model,
                             title
@@ -2206,6 +2312,13 @@ impl TuiApp {
                 .saturating_sub(usize::from(inner.height.saturating_sub(1))) as u16;
         frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }
+}
+
+fn short_sanitized_session_id(raw: &str, max_chars: usize) -> String {
+    sanitize_visible_single_line(raw)
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 /// Bounded `.gitignore`-aware workspace file scan using `ignore::WalkBuilder` inside `spawn_blocking`.
@@ -2604,6 +2717,7 @@ mod tests {
             session_seq: 1,
             phase: EnginePhase::Idle,
             execution_mode: ExecutionMode::Ask,
+            actor_sandbox_mode: ActorSandboxMode::Confined,
             workspace_state: WorkspaceState::Governed,
             workspace_root: PathBuf::from("/tmp/sample-ws"),
             head_hash: Some("abcdef123456".to_string()),
@@ -2872,7 +2986,9 @@ mod tests {
             op_id: OpId::new(9),
             call_id: "call_1".to_string(),
             command: "cargo test\x1b]52;c;xx\x07".to_string(),
+            cwd: None,
             timeout_secs: Some(30),
+            actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
         }));
         let cmd_screen = render_app_to_string(&mut app, 90, 24);
@@ -2883,6 +2999,7 @@ mod tests {
             vec![TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
                 op_id: OpId::new(9),
                 approved: true,
+                approve_for_session: false,
             })]
         );
 
@@ -3149,7 +3266,9 @@ mod tests {
             op_id: OpId::new(2),
             call_id: "c1".to_string(),
             command: "echo hi".to_string(),
+            cwd: None,
             timeout_secs: None,
+            actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
         }));
         assert!(app.active_modal.is_some());
@@ -3158,6 +3277,8 @@ mod tests {
             outcome: len_core::TurnOutcome::Cancelled,
             detail: Some("cancelled".to_string()),
             turn: None,
+            timings: None,
+            wall_ms: 0,
             status: sample_status(true),
         });
         assert!(app.active_modal.is_none());
@@ -3447,7 +3568,9 @@ mod tests {
             op_id: OpId::new(1),
             call_id: "c1".to_string(),
             command: "echo test".to_string(),
+            cwd: None,
             timeout_secs: None,
+            actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
         }));
         assert_eq!(app.handle_sigint(), TuiAction::CancelTurn);
@@ -3460,6 +3583,8 @@ mod tests {
             outcome: len_core::TurnOutcome::Cancelled,
             detail: Some("cancelled".to_string()),
             turn: None,
+            timings: None,
+            wall_ms: 0,
             status: sample_status(true),
         });
         let mut streaming_status = sample_status(true);
@@ -3700,5 +3825,234 @@ mod tests {
             (80, 24),
         );
         assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn sandbox_slash_command_completions_masthead_host_badge_footer_timings_and_modal() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = make_app(true);
+
+        // 1. `/san` completes to `/sandbox ` and `/sandbox ` offers confined/networked/host
+        for ch in ['/', 's', 'a', 'n'] {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), (90, 24));
+        }
+        let popup = app.completion.as_ref().expect("slash completion");
+        assert!(popup.items.iter().any(|it| it.insert_text == "/sandbox "));
+        app.handle_key(KeyEvent::from(KeyCode::Tab), (90, 24));
+        assert_eq!(app.composer.text(), "/sandbox ");
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')), (90, 24));
+        let sub_popup = app.completion.as_ref().expect("sandbox arg completion");
+        assert_eq!(sub_popup.items.len(), 1);
+        assert_eq!(sub_popup.items[0].insert_text, "/sandbox host");
+        app.handle_key(KeyEvent::from(KeyCode::Tab), (90, 24));
+        assert_eq!(app.composer.text(), "/sandbox host");
+
+        // Submitting `/sandbox host` dispatches SetActorSandboxMode(Host)
+        let acts = app.handle_key(KeyEvent::from(KeyCode::Enter), (90, 24));
+        assert_eq!(
+            acts,
+            vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
+                ActorSandboxMode::Host
+            ))]
+        );
+
+        // Bare `/sandbox` with no args displays current sandbox mode notice without command
+        app.composer.set_text("/sandbox");
+        let empty_acts = app.handle_key(KeyEvent::from(KeyCode::Enter), (90, 24));
+        assert!(empty_acts.is_empty());
+        assert!(
+            app.last_status_flash
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("confined"))
+        );
+
+        // 2. Host mode renders [HOST] badge in masthead with danger_badge style
+        let mut host_status = sample_status(true);
+        host_status.actor_sandbox_mode = ActorSandboxMode::Host;
+        app.handle_ui_event(UiEvent::StatusUpdated(host_status.clone()));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row0: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let host_col = row0.find("[HOST]").expect("[HOST] badge in masthead");
+        assert_eq!(
+            buf[(host_col as u16, 0)].style().fg,
+            app.theme.danger_badge.fg
+        );
+
+        // 3. Footer displays tok/s and cache_n on TurnFinished, clears on SessionReset
+        app.handle_ui_event(UiEvent::TurnFinished {
+            turn_id: TurnId::new(1),
+            outcome: len_core::TurnOutcome::Completed,
+            detail: None,
+            turn: None,
+            timings: Some(Timings {
+                cache_n: Some(256),
+                prompt_n: Some(100),
+                prompt_ms: Some(10.0),
+                prompt_per_second: Some(1000.0),
+                predicted_n: Some(50),
+                predicted_ms: Some(1000.0),
+                predicted_per_second: Some(42.5),
+            }),
+            wall_ms: 1010,
+            status: host_status.clone(),
+        });
+        let with_timings = render_app_to_string(&mut app, 100, 24);
+        assert!(with_timings.contains("42.5 tok/s"));
+        assert!(with_timings.contains("cache_n 256"));
+        assert!(with_timings.contains("1010ms"));
+
+        // Footer displays wall_ms even when timings is None
+        app.handle_ui_event(UiEvent::TurnFinished {
+            turn_id: TurnId::new(2),
+            outcome: len_core::TurnOutcome::Completed,
+            detail: None,
+            turn: None,
+            timings: None,
+            wall_ms: 420,
+            status: host_status.clone(),
+        });
+        let with_wall_only = render_app_to_string(&mut app, 100, 24);
+        assert!(with_wall_only.contains("420ms"));
+
+        app.handle_ui_event(UiEvent::SessionReset {
+            session_id: "01NEW".to_string(),
+            session_seq: 2,
+            status: sample_status(true),
+        });
+        assert!(app.last_timings.is_none());
+        assert_eq!(app.last_wall_ms, 0);
+        let after_reset = render_app_to_string(&mut app, 100, 24);
+        assert!(!after_reset.contains("420ms"));
+
+        // 4. CommandApprovalModal shows sanitized cwd, HOST (no Landlock) danger highlight, and [a] approve_for_session
+        app.handle_ui_event(UiEvent::CommandApprovalRequested(CommandApprovalRequest {
+            op_id: OpId::new(19),
+            call_id: "call_host\x1b[31m".to_string(),
+            command: "cargo test".to_string(),
+            cwd: Some("crates/sub\x1b]52;c;xx\x07".to_string()),
+            timeout_secs: Some(90),
+            actor_sandbox_mode: ActorSandboxMode::Host,
+            raw_arguments: "{}".to_string(),
+        }));
+        let mut modal_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        modal_term.draw(|f| app.render(f)).unwrap();
+        let mbuf = modal_term.backend().buffer();
+        let full_modal: String = (0..24)
+            .map(|y| (0..100).map(|x| mbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_modal.contains("HOST (no Landlock)"));
+        assert!(full_modal.contains("[a] Approve for session"));
+        assert!(full_modal.contains("crates/sub"));
+        assert!(!full_modal.contains("\x1b[31m"));
+        assert!(!full_modal.contains("\x1b]52"));
+        // Verify danger_badge fg on "HOST (no Landlock)" row
+        let mut found_danger_cell = false;
+        for y in 0..24 {
+            let line: String = (0..100).map(|x| mbuf[(x, y)].symbol()).collect();
+            if let Some(pos) = line.find("HOST (no Landlock)") {
+                found_danger_cell = mbuf[(pos as u16, y)].style().fg == app.theme.danger_badge.fg;
+                break;
+            }
+        }
+        assert!(
+            found_danger_cell,
+            "HOST (no Landlock) must use theme.danger_badge style"
+        );
+
+        assert_eq!(
+            app.handle_key(KeyEvent::from(KeyCode::Char('a')), (100, 24)),
+            vec![TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
+                op_id: OpId::new(19),
+                approved: true,
+                approve_for_session: true,
+            })]
+        );
+    }
+
+    #[test]
+    fn session_id_sanitization_and_char_truncation_in_masthead_context_and_sessions_overlays() {
+        let mut app = make_app(true);
+        // Multi-byte UTF-8 crossing byte offsets 8 and 12 + ESC CSI + BiDi controls
+        let hostile_sid = "a\u{202e}🔥\x1b[31mb🔥cdef\u{2066}🔥tail";
+        assert_eq!(short_sanitized_session_id(hostile_sid, 8), "a🔥^[[31m");
+        assert_eq!(
+            short_sanitized_session_id(hostile_sid, 12),
+            "a🔥^[[31mb🔥cd"
+        );
+        // Boundary directly inside multi-byte scalar without preceding escapes
+        assert_eq!(
+            short_sanitized_session_id("1234567🔥901🔥tail", 8),
+            "1234567🔥"
+        );
+
+        app.status.session_id = hostile_sid.to_string();
+
+        // 1. Masthead renders sanitized char-truncated session_id without panic or raw ESC/BiDi
+        // (`ratatui` places a trailing space cell after double-width glyphs like `🔥`).
+        let masthead_screen = render_app_to_string(&mut app, 120, 24);
+        assert!(masthead_screen.contains("session a🔥 ^[[31m"));
+        assert!(!masthead_screen.contains('\x1b'));
+        assert!(!masthead_screen.chars().any(sanitize::is_bidi_control));
+
+        // Width-1 multi-byte + boundary emoji on byte index 8 also renders cleanly
+        app.status.session_id = "1234567🔥\x1b[31m\u{202e}tail".to_string();
+        let masthead_boundary = render_app_to_string(&mut app, 120, 24);
+        assert!(masthead_boundary.contains("session 1234567🔥"));
+        assert!(!masthead_boundary.contains('\x1b'));
+        assert!(!masthead_boundary.chars().any(sanitize::is_bidi_control));
+
+        // 2. Context overlay renders sanitized full session_id without raw ESC/BiDi
+        app.status.session_id = hostile_sid.to_string();
+        app.overlay = Some(Overlay::Context);
+        let context_screen = render_app_to_string(&mut app, 120, 28);
+        assert!(context_screen.contains("Session: a🔥 ^[[31mb🔥 cdef🔥 tail"));
+        assert!(!context_screen.contains('\x1b'));
+        assert!(!context_screen.chars().any(sanitize::is_bidi_control));
+
+        // 3. Sessions overlay (session list mode) renders sanitized 12-char session_id
+        let mut so = SessionsOverlay {
+            sessions: vec![SessionSummary {
+                session_id: hostile_sid.to_string(),
+                workspace_root: None,
+                model: Some("local".to_string()),
+                created_ts: "2026-01-01T00:00:00Z".to_string(),
+                updated_ts: "2026-01-01T00:00:01Z".to_string(),
+                turn_count: 2,
+                title: "session row".to_string(),
+                forked_from: None,
+            }],
+            ..Default::default()
+        };
+        app.overlay = Some(Overlay::Sessions(Box::new(so.clone())));
+        let sessions_list_screen = render_app_to_string(&mut app, 120, 28);
+        assert!(sessions_list_screen.contains("a🔥 ^[[31mb🔥 cd"));
+        assert!(!sessions_list_screen.contains('\x1b'));
+        assert!(!sessions_list_screen.chars().any(sanitize::is_bidi_control));
+
+        // 4. Sessions overlay (search hit mode) renders sanitized 8-char session_id
+        so.search_active = true;
+        so.search_hits = vec![SearchHit {
+            session_id: "xy\u{202e}🔥\x1b[32mz🔥tail".to_string(),
+            seq: 1,
+            role: "assistant".to_string(),
+            snippet: "match".to_string(),
+            title: "hit title".to_string(),
+            model: None,
+            updated_ts: "2026-01-01T00:00:01Z".to_string(),
+        }];
+        app.overlay = Some(Overlay::Sessions(Box::new(so)));
+        let sessions_search_screen = render_app_to_string(&mut app, 120, 28);
+        assert!(sessions_search_screen.contains("[xy🔥 ^[[32]"));
+        assert!(!sessions_search_screen.contains('\x1b'));
+        assert!(
+            !sessions_search_screen
+                .chars()
+                .any(sanitize::is_bidi_control)
+        );
     }
 }

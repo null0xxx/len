@@ -9,6 +9,13 @@ use super::{
     ProviderTransportError, ServerCapabilities,
 };
 
+pub(crate) const EXTRA_BODY_RESERVED_KEYS: &[&str] = &["messages", "tools", "stream", "model"];
+
+#[must_use]
+pub(crate) fn is_reserved_extra_body_key(key: &str) -> bool {
+    EXTRA_BODY_RESERVED_KEYS.contains(&key)
+}
+
 #[must_use]
 pub fn build_chat_completion_payload(
     config: &ProviderConfig,
@@ -140,6 +147,13 @@ pub fn build_chat_completion_payload(
         } else if capabilities.supports_return_progress {
             root.insert("return_progress".to_string(), Value::Bool(true));
         }
+    }
+
+    for (key, value) in &config.extra_body {
+        if is_reserved_extra_body_key(key) || disabled.contains(key.as_str()) {
+            continue;
+        }
+        root.insert(key.clone(), value.clone());
     }
 
     Value::Object(root)

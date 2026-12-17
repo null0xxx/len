@@ -1,15 +1,17 @@
 //! Read-only XDG runtime configuration and explicit init writer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use len_core::{
     ActorSandboxMode, CorePolicy, DEFAULT_SYSTEM_PROMPT, ExecutionMode, MAX_CONFIG_FILE_BYTES,
-    MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_CALLS_PER_TURN, NetworkPolicy, ReasoningHistoryPolicy,
-    ThinkMode, WorkspaceState,
+    MAX_ROUNDS_CEILING, MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_CALLS_PER_TURN_CEILING, NetworkPolicy, ReasoningHistoryPolicy, ThinkMode,
+    WorkspaceState,
 };
+use lenrek::kernel::{CONFIG_FILE, STORE_DIR, matches_prefix, normalize_rel_path};
 use rustix::fd::AsFd;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, fdatasync, fstat, fsync, openat, statat, unlinkat,
@@ -19,11 +21,27 @@ use rustix::process::getuid;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::provider::wire::is_reserved_extra_body_key;
 use crate::store::{
     StoreError, ensure_secure_dir_0700, open_existing_dir_checked, open_secure_file_0600,
     read_fd_bounded, write_all_fd, write_atomic_0600,
 };
-use crate::workspace::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
+use crate::workspace::actor::{
+    ACTOR_MAX_COMMAND_TIMEOUT_CEILING_SECS, DEFAULT_ACTOR_MAX_COMMAND_TIMEOUT_SECS,
+    is_denied_actor_env_key, is_valid_posix_env_name, validate_actor_allow_entry,
+};
+use crate::workspace::{ActorSandboxPolicy, DEFAULT_COMMAND_TIMEOUT_SECS};
+
+pub const MAX_EXTRA_BODY_KEYS: usize = 32;
+pub const MAX_EXTRA_BODY_DEPTH: usize = 4;
+pub const MAX_EXTRA_BODY_JSON_BYTES: usize = 16 * 1024;
+pub const MIN_PROVIDER_CONNECT_TIMEOUT_SECS: u64 = 1;
+pub const MAX_PROVIDER_CONNECT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_PROVIDER_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const MIN_PROVIDER_EVENT_TIMEOUT_SECS: u64 = 5;
+pub const MAX_PROVIDER_EVENT_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_PROVIDER_FIRST_EVENT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
@@ -49,12 +67,26 @@ execution_mode = "ask"
 # Explicit host-only read-only toolchain paths exposed to confined run_command
 actor_read_allow = []
 
+# [sandbox]
+# mode = "confined" # "confined", "networked", or "host"
+# read_allow = []
+# rw_allow = []
+# env_allow = []
+# ro_workspace_mounts = [".git"]
+# max_command_timeout_secs = 300
+
+# [provider]
+# connect_timeout_secs = 10
+# first_event_timeout_secs = 300
+# stream_idle_timeout_secs = 90
+
 [generation]
 max_tokens = 8192
 # temperature = 1.0
 # top_p = 0.95
 # think_mode = "tagged"
 # reasoning_history = "current_turn"
+# [generation.extra_body]
 
 [context]
 fallback_max_context = 131072
@@ -66,6 +98,8 @@ compact_low_watermark_pct = 55
 [tools]
 enabled = true
 max_rounds = 16
+# max_tool_calls_per_round = 16
+# max_tool_calls_per_turn = 64
 max_read_bytes = 65536
 max_dir_entries = 200
 max_search_matches = 50
@@ -302,6 +336,7 @@ pub struct GenerationConfig {
     pub enable_thinking: Option<bool>,
     pub think_mode: ThinkMode,
     pub reasoning_history: ReasoningHistoryPolicy,
+    pub extra_body: BTreeMap<String, toml::Value>,
 }
 
 impl Default for GenerationConfig {
@@ -320,6 +355,155 @@ impl Default for GenerationConfig {
             enable_thinking: None,
             think_mode: ThinkMode::Tagged,
             reasoning_history: ReasoningHistoryPolicy::CurrentTurn,
+            extra_body: BTreeMap::new(),
+        }
+    }
+}
+
+impl GenerationConfig {
+    /// Validate and convert `[generation].extra_body` to JSON values honoring Law I.3 caps.
+    pub fn validated_extra_body(&self) -> Result<BTreeMap<String, serde_json::Value>, ConfigError> {
+        if self.extra_body.len() > MAX_EXTRA_BODY_KEYS {
+            return Err(ConfigError::Validation {
+                detail: format!(
+                    "generation.extra_body supports at most {MAX_EXTRA_BODY_KEYS} top-level keys (got {})",
+                    self.extra_body.len()
+                ),
+            });
+        }
+        let mut out = BTreeMap::new();
+        for (key, value) in &self.extra_body {
+            if is_reserved_extra_body_key(key) {
+                return Err(ConfigError::Validation {
+                    detail: format!("generation.extra_body must not define reserved key `{key}`"),
+                });
+            }
+            let converted = toml_value_to_json(value, 1, key)?;
+            out.insert(key.clone(), converted);
+        }
+        let serialized = serde_json::to_vec(&out).map_err(|e| ConfigError::Validation {
+            detail: format!("generation.extra_body JSON serialization failed: {e}"),
+        })?;
+        if serialized.len() > MAX_EXTRA_BODY_JSON_BYTES {
+            return Err(ConfigError::Validation {
+                detail: format!(
+                    "generation.extra_body serialized JSON exceeds {MAX_EXTRA_BODY_JSON_BYTES} bytes (got {})",
+                    serialized.len()
+                ),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn toml_value_to_json(
+    value: &toml::Value,
+    depth: usize,
+    key_ctx: &str,
+) -> Result<serde_json::Value, ConfigError> {
+    if depth > MAX_EXTRA_BODY_DEPTH {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "generation.extra_body entry `{key_ctx}` exceeds max nesting depth {MAX_EXTRA_BODY_DEPTH}"
+            ),
+        });
+    }
+    match value {
+        toml::Value::String(s) => Ok(serde_json::Value::String(s.clone())),
+        toml::Value::Integer(i) => Ok(serde_json::Value::Number((*i).into())),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| ConfigError::Validation {
+                detail: format!(
+                    "generation.extra_body entry `{key_ctx}` contains non-finite float `{f}`"
+                ),
+            }),
+        toml::Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        toml::Value::Datetime(_) => Err(ConfigError::Validation {
+            detail: format!(
+                "generation.extra_body entry `{key_ctx}` contains unsupported TOML Datetime"
+            ),
+        }),
+        toml::Value::Array(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(toml_value_to_json(item, depth + 1, key_ctx)?);
+            }
+            Ok(serde_json::Value::Array(arr))
+        }
+        toml::Value::Table(tbl) => {
+            let mut obj = serde_json::Map::with_capacity(tbl.len());
+            for (k, v) in tbl {
+                obj.insert(k.clone(), toml_value_to_json(v, depth + 1, key_ctx)?);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+    }
+}
+
+fn default_ro_workspace_mounts() -> Vec<String> {
+    vec![".git".to_string()]
+}
+
+const fn default_sandbox_max_command_timeout_secs() -> u64 {
+    DEFAULT_ACTOR_MAX_COMMAND_TIMEOUT_SECS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub mode: ActorSandboxMode,
+    pub read_allow: Vec<PathBuf>,
+    pub rw_allow: Vec<PathBuf>,
+    pub env_allow: Vec<String>,
+    #[serde(default = "default_ro_workspace_mounts")]
+    pub ro_workspace_mounts: Vec<String>,
+    #[serde(default = "default_sandbox_max_command_timeout_secs")]
+    pub max_command_timeout_secs: u64,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            mode: ActorSandboxMode::Confined,
+            read_allow: Vec::new(),
+            rw_allow: Vec::new(),
+            env_allow: Vec::new(),
+            ro_workspace_mounts: default_ro_workspace_mounts(),
+            max_command_timeout_secs: DEFAULT_ACTOR_MAX_COMMAND_TIMEOUT_SECS,
+        }
+    }
+}
+
+const fn default_provider_connect_timeout_secs() -> u64 {
+    DEFAULT_PROVIDER_CONNECT_TIMEOUT_SECS
+}
+
+const fn default_provider_first_event_timeout_secs() -> u64 {
+    DEFAULT_PROVIDER_FIRST_EVENT_TIMEOUT_SECS
+}
+
+const fn default_provider_stream_idle_timeout_secs() -> u64 {
+    DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT_SECS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderSection {
+    #[serde(default = "default_provider_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_provider_first_event_timeout_secs")]
+    pub first_event_timeout_secs: u64,
+    #[serde(default = "default_provider_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+}
+
+impl Default for ProviderSection {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: DEFAULT_PROVIDER_CONNECT_TIMEOUT_SECS,
+            first_event_timeout_secs: DEFAULT_PROVIDER_FIRST_EVENT_TIMEOUT_SECS,
+            stream_idle_timeout_secs: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT_SECS,
         }
     }
 }
@@ -411,6 +595,8 @@ pub struct AppConfig {
     pub stream: bool,
     pub execution_mode: ExecutionMode,
     pub actor_read_allow: Vec<PathBuf>,
+    pub sandbox: SandboxConfig,
+    pub provider: ProviderSection,
     pub generation: GenerationConfig,
     pub context: ContextConfig,
     pub tools: ToolsConfig,
@@ -429,6 +615,8 @@ impl Default for AppConfig {
             stream: true,
             execution_mode: ExecutionMode::Ask,
             actor_read_allow: Vec::new(),
+            sandbox: SandboxConfig::default(),
+            provider: ProviderSection::default(),
             generation: GenerationConfig::default(),
             context: ContextConfig::default(),
             tools: ToolsConfig::default(),
@@ -456,6 +644,25 @@ impl AppConfig {
             .filter(|m| !m.is_empty());
     }
 
+    /// Deduplicated merge of `[sandbox].read_allow` and legacy top-level `actor_read_allow`,
+    /// preserving first-seen order.
+    #[must_use]
+    pub fn effective_read_allow(&self) -> Vec<PathBuf> {
+        let mut merged =
+            Vec::with_capacity(self.sandbox.read_allow.len() + self.actor_read_allow.len());
+        for path in self
+            .sandbox
+            .read_allow
+            .iter()
+            .chain(self.actor_read_allow.iter())
+        {
+            if !merged.contains(path) {
+                merged.push(path.clone());
+            }
+        }
+        merged
+    }
+
     #[must_use]
     pub fn to_core_policy(
         &self,
@@ -466,7 +673,7 @@ impl AppConfig {
             system_prompt: system_prompt.to_string(),
             model: self.model.clone().unwrap_or_default(),
             execution_mode: self.execution_mode,
-            actor_sandbox_mode: ActorSandboxMode::default(),
+            actor_sandbox_mode: self.sandbox.mode,
             network_policy: self.network_policy,
             reasoning_history: self.generation.reasoning_history,
             think_mode: self.generation.think_mode,
@@ -494,6 +701,7 @@ pub struct ConfigLoadOptions {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub execution_mode: Option<ExecutionMode>,
+    pub actor_sandbox_mode: Option<ActorSandboxMode>,
     pub allow_private_network: bool,
     pub no_tools: bool,
     pub no_stream: bool,
@@ -562,6 +770,9 @@ impl RuntimeConfig {
         if let Some(mode) = opts.execution_mode {
             config.execution_mode = mode;
         }
+        if let Some(sandbox_mode) = opts.actor_sandbox_mode {
+            config.sandbox.mode = sandbox_mode;
+        }
         if opts.allow_private_network {
             config.network_policy = NetworkPolicy::Private;
         }
@@ -617,6 +828,20 @@ impl RuntimeConfig {
             xdg,
             workspace,
         })
+    }
+
+    /// Construct the single-source-of-truth [`ActorSandboxPolicy`] from merged trusted config.
+    #[must_use]
+    pub fn effective_actor_sandbox_policy(&self) -> ActorSandboxPolicy {
+        ActorSandboxPolicy {
+            mode: self.config.sandbox.mode,
+            read_allow: self.config.effective_read_allow(),
+            rw_allow: self.config.sandbox.rw_allow.clone(),
+            env_allow: self.config.sandbox.env_allow.clone(),
+            ro_workspace_mounts: self.config.sandbox.ro_workspace_mounts.clone(),
+            max_command_timeout_secs: self.config.sandbox.max_command_timeout_secs,
+            cargo_home: None,
+        }
     }
 }
 
@@ -882,26 +1107,121 @@ pub fn validate_config(cfg: &AppConfig) -> Result<(), ConfigError> {
     validate_base_url(&cfg.base_url, cfg.network_policy)?;
 
     for path in &cfg.actor_read_allow {
-        let raw = path.to_string_lossy();
-        let is_tilde_subpath = raw.strip_prefix("~/").is_some_and(|rest| !rest.is_empty());
-        let has_parent = path.components().any(|c| matches!(c, Component::ParentDir));
-        if raw.is_empty()
-            || raw.contains('\0')
-            || has_parent
-            || (!path.is_absolute() && !is_tilde_subpath)
-        {
+        validate_actor_allow_entry(path).map_err(|detail| ConfigError::Validation {
+            detail: format!("actor_read_allow: {detail}"),
+        })?;
+    }
+
+    validate_sandbox_config(&cfg.sandbox)?;
+    validate_provider_section(&cfg.provider)?;
+    validate_generation_config(&cfg.generation)?;
+    validate_context_config(&cfg.context)?;
+    validate_tools_config(&cfg.tools, &cfg.sandbox)?;
+    Ok(())
+}
+
+fn validate_ro_workspace_mount_entry(raw: &str) -> Result<(), ConfigError> {
+    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "sandbox.ro_workspace_mounts entry `{raw}` must be a non-empty relative path"
+            ),
+        });
+    }
+    let rel = normalize_rel_path(raw).map_err(|e| ConfigError::Validation {
+        detail: format!("sandbox.ro_workspace_mounts entry `{raw}` is invalid: {e}"),
+    })?;
+    if rel.is_empty()
+        || rel == "."
+        || rel == CONFIG_FILE
+        || matches_prefix(&rel, CONFIG_FILE)
+        || rel
+            .split('/')
+            .any(|seg| seg == STORE_DIR || seg == "." || seg == "..")
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "sandbox.ro_workspace_mounts entry `{raw}` is forbidden (`{CONFIG_FILE}` / `{STORE_DIR}` / traversal disallowed)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_sandbox_config(sandbox: &SandboxConfig) -> Result<(), ConfigError> {
+    for path in &sandbox.read_allow {
+        validate_actor_allow_entry(path).map_err(|detail| ConfigError::Validation {
+            detail: format!("sandbox.read_allow: {detail}"),
+        })?;
+    }
+    for path in &sandbox.rw_allow {
+        validate_actor_allow_entry(path).map_err(|detail| ConfigError::Validation {
+            detail: format!("sandbox.rw_allow: {detail}"),
+        })?;
+    }
+    for name in &sandbox.env_allow {
+        if !is_valid_posix_env_name(name) {
             return Err(ConfigError::Validation {
                 detail: format!(
-                    "actor_read_allow entry must be an absolute path or `~/...` without NUL bytes or `..` (got '{}')",
-                    path.display()
+                    "sandbox.env_allow entry `{name}` must be a valid ASCII POSIX env name `[A-Za-z_][A-Za-z0-9_]*`"
+                ),
+            });
+        }
+        if is_denied_actor_env_key(name) {
+            return Err(ConfigError::Validation {
+                detail: format!(
+                    "sandbox.env_allow entry `{name}` is forbidden by credential deny-list"
                 ),
             });
         }
     }
+    for mount in &sandbox.ro_workspace_mounts {
+        validate_ro_workspace_mount_entry(mount)?;
+    }
+    if sandbox.max_command_timeout_secs < 1
+        || sandbox.max_command_timeout_secs > ACTOR_MAX_COMMAND_TIMEOUT_CEILING_SECS
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "sandbox.max_command_timeout_secs must be in 1..={ACTOR_MAX_COMMAND_TIMEOUT_CEILING_SECS} (got {})",
+                sandbox.max_command_timeout_secs
+            ),
+        });
+    }
+    Ok(())
+}
 
-    validate_generation_config(&cfg.generation)?;
-    validate_context_config(&cfg.context)?;
-    validate_tools_config(&cfg.tools)?;
+fn validate_provider_section(provider: &ProviderSection) -> Result<(), ConfigError> {
+    if provider.connect_timeout_secs < MIN_PROVIDER_CONNECT_TIMEOUT_SECS
+        || provider.connect_timeout_secs > MAX_PROVIDER_CONNECT_TIMEOUT_SECS
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "provider.connect_timeout_secs must be in {MIN_PROVIDER_CONNECT_TIMEOUT_SECS}..={MAX_PROVIDER_CONNECT_TIMEOUT_SECS} (got {})",
+                provider.connect_timeout_secs
+            ),
+        });
+    }
+    if provider.first_event_timeout_secs < MIN_PROVIDER_EVENT_TIMEOUT_SECS
+        || provider.first_event_timeout_secs > MAX_PROVIDER_EVENT_TIMEOUT_SECS
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "provider.first_event_timeout_secs must be in {MIN_PROVIDER_EVENT_TIMEOUT_SECS}..={MAX_PROVIDER_EVENT_TIMEOUT_SECS} (got {})",
+                provider.first_event_timeout_secs
+            ),
+        });
+    }
+    if provider.stream_idle_timeout_secs < MIN_PROVIDER_EVENT_TIMEOUT_SECS
+        || provider.stream_idle_timeout_secs > MAX_PROVIDER_EVENT_TIMEOUT_SECS
+    {
+        return Err(ConfigError::Validation {
+            detail: format!(
+                "provider.stream_idle_timeout_secs must be in {MIN_PROVIDER_EVENT_TIMEOUT_SECS}..={MAX_PROVIDER_EVENT_TIMEOUT_SECS} (got {})",
+                provider.stream_idle_timeout_secs
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -963,6 +1283,7 @@ fn validate_generation_config(generation: &GenerationConfig) -> Result<(), Confi
             });
         }
     }
+    generation.validated_extra_body()?;
     Ok(())
 }
 
@@ -996,9 +1317,9 @@ fn validate_context_config(context: &ContextConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_tools_config(tools: &ToolsConfig) -> Result<(), ConfigError> {
+fn validate_tools_config(tools: &ToolsConfig, sandbox: &SandboxConfig) -> Result<(), ConfigError> {
     for (name, val, min, max) in [
-        ("tools.max_rounds", tools.max_rounds, 1, 32),
+        ("tools.max_rounds", tools.max_rounds, 1, MAX_ROUNDS_CEILING),
         (
             "tools.max_tool_calls_per_round",
             tools.max_tool_calls_per_round,
@@ -1009,7 +1330,7 @@ fn validate_tools_config(tools: &ToolsConfig) -> Result<(), ConfigError> {
             "tools.max_tool_calls_per_turn",
             tools.max_tool_calls_per_turn,
             tools.max_tool_calls_per_round,
-            MAX_TOOL_CALLS_PER_TURN,
+            MAX_TOOL_CALLS_PER_TURN_CEILING,
         ),
         (
             "tools.max_read_bytes",
@@ -1032,12 +1353,12 @@ fn validate_tools_config(tools: &ToolsConfig) -> Result<(), ConfigError> {
         }
     }
     if tools.default_command_timeout_secs < 1
-        || tools.default_command_timeout_secs > MAX_COMMAND_TIMEOUT_SECS
+        || tools.default_command_timeout_secs > sandbox.max_command_timeout_secs
     {
         return Err(ConfigError::Validation {
             detail: format!(
-                "tools.default_command_timeout_secs must be in 1..={MAX_COMMAND_TIMEOUT_SECS} (got {})",
-                tools.default_command_timeout_secs
+                "tools.default_command_timeout_secs must be in 1..={} (got {})",
+                sandbox.max_command_timeout_secs, tools.default_command_timeout_secs
             ),
         });
     }
@@ -1555,6 +1876,7 @@ max_tool_calls_per_turn = 16
         assert!(starter_raw.contains("# model = \"\""));
         assert!(starter_raw.contains("network_policy = \"loopback\""));
         let parsed = AppConfig::from_toml_str(&starter_raw, &report.config_path).unwrap();
+        assert_eq!(parsed, AppConfig::default());
         assert_eq!(parsed.schema_version, 1);
         assert_eq!(parsed.model, None);
         assert_eq!(parsed.generation.max_tokens, Some(8192));
@@ -1659,7 +1981,7 @@ max_tool_calls_per_turn = 16
             "schema_version = 1\n[context]\ncompact_low_watermark_pct = 90\n",
             "schema_version = 1\n[tools]\nmax_rounds = 0\n",
             "schema_version = 1\n[tools]\ndefault_command_timeout_secs = 0\n",
-            "schema_version = 1\n[tools]\ndefault_command_timeout_secs = 301\n",
+            "schema_version = 1\n[tools]\ndefault_command_timeout_secs = 601\n",
         ] {
             let err = AppConfig::from_toml_str(bad_toml, Path::new("/tmp/test.toml")).unwrap_err();
             assert!(matches!(err, ConfigError::Validation { .. }));
@@ -1902,5 +2224,168 @@ max_tool_calls_per_turn = 16
             matches!(err_mode_sys, ConfigError::PermissionError { .. }),
             "0666 system.md must be rejected, got {err_mode_sys:?}"
         );
+    }
+
+    #[test]
+    fn sandbox_provider_tools_extra_body_and_cli_override_rules() {
+        let valid_toml = r#"
+schema_version = 1
+actor_read_allow = ["/opt/legacy", "~/shared"]
+
+[sandbox]
+mode = "networked"
+read_allow = ["~/shared", "/opt/toolchains"]
+rw_allow = ["~/.cache/build", "/var/cache/build"]
+env_allow = ["RUSTFLAGS", "CARGO_TERM_COLOR"]
+ro_workspace_mounts = [".git", "target/cache"]
+max_command_timeout_secs = 1800
+
+[provider]
+connect_timeout_secs = 15
+first_event_timeout_secs = 600
+stream_idle_timeout_secs = 120
+
+[generation]
+temperature = 0.2
+
+[generation.extra_body]
+min_p = 0.05
+repeat_penalty = 1.15
+nested = { a = { b = { c = 42 } } }
+
+[tools]
+max_rounds = 64
+max_tool_calls_per_turn = 128
+default_command_timeout_secs = 1200
+"#;
+        let cfg = AppConfig::from_toml_str(valid_toml, Path::new("valid.toml")).unwrap();
+        assert_eq!(cfg.sandbox.mode, ActorSandboxMode::Networked);
+        assert_eq!(
+            cfg.effective_read_allow(),
+            vec![
+                PathBuf::from("~/shared"),
+                PathBuf::from("/opt/toolchains"),
+                PathBuf::from("/opt/legacy"),
+            ]
+        );
+        assert_eq!(cfg.provider.connect_timeout_secs, 15);
+        assert_eq!(cfg.provider.first_event_timeout_secs, 600);
+        assert_eq!(cfg.provider.stream_idle_timeout_secs, 120);
+        assert_eq!(cfg.tools.max_rounds, 64);
+        assert_eq!(cfg.tools.max_tool_calls_per_turn, 128);
+        assert_eq!(cfg.tools.default_command_timeout_secs, 1200);
+        assert_eq!(
+            cfg.to_core_policy("sys", WorkspaceState::Governed)
+                .actor_sandbox_mode,
+            ActorSandboxMode::Networked
+        );
+
+        let extra = cfg.generation.validated_extra_body().unwrap();
+        assert_eq!(extra.get("min_p"), Some(&serde_json::json!(0.05)));
+        assert_eq!(extra.get("repeat_penalty"), Some(&serde_json::json!(1.15)));
+        assert_eq!(
+            extra.get("nested"),
+            Some(&serde_json::json!({ "a": { "b": { "c": 42 } } }))
+        );
+
+        // Out-of-bounds [tools] vs sandbox.max_command_timeout_secs and updated ceilings
+        for bad in [
+            "schema_version = 1\n[sandbox]\nmax_command_timeout_secs = 1800\n[tools]\ndefault_command_timeout_secs = 1801\n",
+            "schema_version = 1\n[sandbox]\nmax_command_timeout_secs = 0\n",
+            "schema_version = 1\n[sandbox]\nmax_command_timeout_secs = 1801\n",
+            "schema_version = 1\n[tools]\nmax_rounds = 65\n",
+            "schema_version = 1\n[tools]\nmax_tool_calls_per_turn = 129\n",
+            // [provider] bounds
+            "schema_version = 1\n[provider]\nconnect_timeout_secs = 0\n",
+            "schema_version = 1\n[provider]\nconnect_timeout_secs = 121\n",
+            "schema_version = 1\n[provider]\nfirst_event_timeout_secs = 4\n",
+            "schema_version = 1\n[provider]\nfirst_event_timeout_secs = 3601\n",
+            "schema_version = 1\n[provider]\nstream_idle_timeout_secs = 4\n",
+            "schema_version = 1\n[provider]\nstream_idle_timeout_secs = 3601\n",
+            // [sandbox] read_allow / rw_allow strict lexical rules
+            "schema_version = 1\n[sandbox]\nread_allow = [\"~\"]\n",
+            "schema_version = 1\n[sandbox]\nread_allow = [\"~/\"]\n",
+            "schema_version = 1\n[sandbox]\nread_allow = [\"~//sub\"]\n",
+            "schema_version = 1\n[sandbox]\nread_allow = [\"/\"]\n",
+            "schema_version = 1\n[sandbox]\nrw_allow = [\"rel/path\"]\n",
+            "schema_version = 1\n[sandbox]\nrw_allow = [\"\"]\n",
+            "schema_version = 1\n[sandbox]\nrw_allow = [\"/a/../b\"]\n",
+            "schema_version = 1\n[sandbox]\nrw_allow = [\"/a/./b\"]\n",
+            // [sandbox] env_allow strict rules
+            "schema_version = 1\n[sandbox]\nenv_allow = [\"LEN_API_KEY\"]\n",
+            "schema_version = 1\n[sandbox]\nenv_allow = [\"MY_SECRET_TOKEN\"]\n",
+            "schema_version = 1\n[sandbox]\nenv_allow = [\"1BAD\"]\n",
+            "schema_version = 1\n[sandbox]\nenv_allow = [\"BAD-NAME\"]\n",
+            // [sandbox] ro_workspace_mounts strict rules
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\"/etc\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\"..\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\".\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\"\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\".lenrek\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\"sub/.lenrek/data\"]\n",
+            "schema_version = 1\n[sandbox]\nro_workspace_mounts = [\"lenrek.toml\"]\n",
+            // [generation.extra_body] reserved keys, Datetime, NaN/Inf, depth > 4
+            "schema_version = 1\n[generation.extra_body]\nmessages = []\n",
+            "schema_version = 1\n[generation.extra_body]\ntools = []\n",
+            "schema_version = 1\n[generation.extra_body]\nstream = false\n",
+            "schema_version = 1\n[generation.extra_body]\nmodel = \"bad\"\n",
+            "schema_version = 1\n[generation.extra_body]\nts = 2026-12-17T00:00:00Z\n",
+            "schema_version = 1\n[generation.extra_body]\nbad_float = nan\n",
+            "schema_version = 1\n[generation.extra_body]\nbad_inf = inf\n",
+            "schema_version = 1\n[generation.extra_body]\nnested = { a = { b = { c = { d = 1 } } } }\n",
+        ] {
+            let err = AppConfig::from_toml_str(bad, Path::new("bad.toml")).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation { .. }),
+                "expected Validation error for:\n{bad}\ngot: {err:?}"
+            );
+        }
+
+        // > 32 top-level extra_body keys rejected
+        let mut too_many = String::from("schema_version = 1\n[generation.extra_body]\n");
+        for i in 0..33 {
+            too_many.push_str(&format!("k{i} = {i}\n"));
+        }
+        assert!(matches!(
+            AppConfig::from_toml_str(&too_many, Path::new("many.toml")),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        // > 16 KiB serialized JSON rejected
+        let mut too_big = String::from("schema_version = 1\n[generation.extra_body]\n");
+        too_big.push_str(&format!("big = \"{}\"\n", "x".repeat(16 * 1024)));
+        assert!(matches!(
+            AppConfig::from_toml_str(&too_big, Path::new("big.toml")),
+            Err(ConfigError::Validation { .. })
+        ));
+
+        // ConfigLoadOptions::actor_sandbox_mode precedence overrides config file and populates policy
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let xdg = XdgDirs::resolve_with_env(env_from(&[("HOME", home.to_str().unwrap())])).unwrap();
+        ensure_secure_dir_0700(&xdg.config_dir).unwrap();
+        let cfg_file = xdg.config_file();
+        std::fs::write(
+            &cfg_file,
+            b"schema_version = 1\n[sandbox]\nmode = \"confined\"\nread_allow = [\"/opt/r\"]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rt = RuntimeConfig::load_with_env(
+            &ConfigLoadOptions {
+                workspace: Some(ws),
+                actor_sandbox_mode: Some(ActorSandboxMode::Host),
+                ..Default::default()
+            },
+            env_from(&[("HOME", home.to_str().unwrap())]),
+        )
+        .unwrap();
+        assert_eq!(rt.config.sandbox.mode, ActorSandboxMode::Host);
+        let policy = rt.effective_actor_sandbox_policy();
+        assert_eq!(policy.mode, ActorSandboxMode::Host);
+        assert_eq!(policy.read_allow, vec![PathBuf::from("/opt/r")]);
     }
 }

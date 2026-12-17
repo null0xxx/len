@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use len_core::engine::EnginePhase;
 use len_core::ids::{ProposalId, ShadowId, TurnId};
-use len_core::policy::{CorePolicy, ExecutionMode, NetworkPolicy, ThinkMode, WorkspaceState};
-use len_core::protocol::{ApiFunctionCall, ApiToolCall, CompletionOutcome, StreamDelta};
+use len_core::policy::{
+    ActorSandboxMode, CorePolicy, ExecutionMode, NetworkPolicy, ThinkMode, WorkspaceState,
+};
+use len_core::protocol::{ApiFunctionCall, ApiToolCall, CompletionOutcome, StreamDelta, Timings};
 use len_core::transcript::TurnOutcome;
 use len_core::{GovernanceKind, ProposalUserDecision};
 use serde_json::json;
@@ -150,6 +152,19 @@ stream = false
 execution_mode = "auto"
 actor_read_allow = ["~/shared/public.txt"]
 
+[sandbox]
+mode = "networked"
+read_allow = ["/opt/toolchains"]
+rw_allow = ["~/.cache/cargo"]
+env_allow = ["RUSTFLAGS"]
+ro_workspace_mounts = [".git", "target"]
+max_command_timeout_secs = 900
+
+[provider]
+connect_timeout_secs = 12
+first_event_timeout_secs = 600
+stream_idle_timeout_secs = 180
+
 [context]
 fallback_max_context = 32768
 
@@ -166,6 +181,10 @@ seed = 42
 think_mode = "off"
 reasoning_effort = "low"
 enable_thinking = false
+
+[generation.extra_body]
+mirostat = 2
+custom_flags = { strict = true }
 
 [tools]
 max_read_bytes = 65536
@@ -229,6 +248,14 @@ default_command_timeout_secs = 45
         Some("low")
     );
     assert_eq!(provider_cfg.sampling.enable_thinking, Some(false));
+    assert_eq!(provider_cfg.timeouts.connect, Duration::from_secs(12));
+    assert_eq!(provider_cfg.timeouts.first_event, Duration::from_secs(600));
+    assert_eq!(provider_cfg.timeouts.stream_idle, Duration::from_secs(180));
+    assert_eq!(provider_cfg.extra_body.get("mirostat"), Some(&json!(2)));
+    assert_eq!(
+        provider_cfg.extra_body.get("custom_flags"),
+        Some(&json!({ "strict": true }))
+    );
 
     let app_only = provider_config_from_app(
         &AppConfig::default(),
@@ -238,8 +265,10 @@ default_command_timeout_secs = 45
     assert_eq!(app_only.session_id, "sid-app");
     assert!(app_only.api_key.is_some());
 
+    let cargo_home = root.join("cargo_home");
     let driver_cfg = DriverConfig {
         trust_law: true,
+        actor_cargo_home: Some(cargo_home.clone()),
         ..DriverConfig::default()
     };
     let ws_cfg = workspace_config_from_runtime(&runtime, "sid-1", &driver_cfg);
@@ -247,10 +276,30 @@ default_command_timeout_secs = 45
     assert_eq!(ws_cfg.max_dir_entries, 128);
     assert_eq!(ws_cfg.max_search_matches, 64);
     assert_eq!(ws_cfg.default_command_timeout_secs, 45);
+    assert!(ws_cfg.actor_read_allow.is_empty());
+    assert!(ws_cfg.actor_cargo_home.is_none());
+    assert_eq!(ws_cfg.actor_sandbox.mode, ActorSandboxMode::Networked);
     assert_eq!(
-        ws_cfg.actor_read_allow,
-        vec!["~/shared/public.txt".to_string()]
+        ws_cfg.actor_sandbox.read_allow,
+        vec![
+            std::path::PathBuf::from("/opt/toolchains"),
+            std::path::PathBuf::from("~/shared/public.txt"),
+        ]
     );
+    assert_eq!(
+        ws_cfg.actor_sandbox.rw_allow,
+        vec![std::path::PathBuf::from("~/.cache/cargo")]
+    );
+    assert_eq!(
+        ws_cfg.actor_sandbox.env_allow,
+        vec!["RUSTFLAGS".to_string()]
+    );
+    assert_eq!(
+        ws_cfg.actor_sandbox.ro_workspace_mounts,
+        vec![".git".to_string(), "target".to_string()]
+    );
+    assert_eq!(ws_cfg.actor_sandbox.max_command_timeout_secs, 900);
+    assert_eq!(ws_cfg.actor_sandbox.cargo_home, Some(cargo_home));
     assert_eq!(ws_cfg.execution_mode, ExecutionMode::Auto);
     assert!(ws_cfg.trust_law);
 
@@ -679,6 +728,7 @@ async fn ask_mode_run_command_approval_denial_and_cancellation() {
         .send(UiCommand::CommandApprovalDecision {
             op_id: req.op_id,
             approved: true,
+            approve_for_session: false,
         })
         .await
         .unwrap();
@@ -711,6 +761,7 @@ async fn ask_mode_run_command_approval_denial_and_cancellation() {
         .send(UiCommand::CommandApprovalDecision {
             op_id: req2.op_id,
             approved: false,
+            approve_for_session: false,
         })
         .await
         .unwrap();
@@ -4768,4 +4819,504 @@ fn hydration_enforces_no_tools_and_readonly_doom_isolation_and_relaxes_replay_li
     let with_tools_policy = test_policy(ExecutionMode::Ask, WorkspaceState::Governed);
     let ten_tool_empty = len_core::Engine::new(with_tools_policy).estimate_prompt_tokens();
     assert!(hydrated.engine.estimate_prompt_tokens() < ten_tool_empty);
+}
+
+#[tokio::test]
+async fn set_actor_sandbox_mode_updates_snapshot_and_is_rejected_while_busy() {
+    let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Ask);
+    ws.set_command_handler(|cmd, _| Ok((0, format!("ran: {cmd}"))));
+
+    let provider = Arc::new(
+        ReplayMockProvider::new("sess-sandbox-mode")
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: tool_outcome(vec![ApiToolCall {
+                    id: "c1".to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: "run_command".to_string(),
+                        arguments: json!({"command": "echo hi", "cwd": "sub"}).to_string(),
+                    },
+                }]),
+            })
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("done"),
+            }),
+    );
+
+    let store = Arc::new(EphemeralStore::new());
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Ask, WorkspaceState::Governed),
+        provider,
+        Box::new(ws),
+        store,
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+
+    assert_eq!(
+        fetch_status(&mut session).await.actor_sandbox_mode,
+        ActorSandboxMode::Confined
+    );
+
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Networked))
+        .await
+        .unwrap();
+    let evs = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::StatusUpdated(s) if s.actor_sandbox_mode == ActorSandboxMode::Networked)
+    })
+    .await;
+    let snap = evs
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            UiEvent::StatusUpdated(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(snap.actor_sandbox_mode, ActorSandboxMode::Networked);
+
+    // Trigger run_command in Ask mode -> request carries updated mode and cwd
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "run".to_string(),
+        })
+        .await
+        .unwrap();
+    let evs = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    let req = evs
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::CommandApprovalRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(req.actor_sandbox_mode, ActorSandboxMode::Networked);
+    assert_eq!(req.cwd.as_deref(), Some("sub"));
+
+    // Attempting to change sandbox mode while busy must emit a Notice and keep Networked
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Host))
+        .await
+        .unwrap();
+    let evs = recv_until(&mut session, |ev| matches!(ev, UiEvent::Notice { .. })).await;
+    assert!(evs.iter().any(|ev| matches!(
+        ev,
+        UiEvent::Notice { message } if message.contains("active")
+    )));
+    assert_eq!(
+        fetch_status(&mut session).await.actor_sandbox_mode,
+        ActorSandboxMode::Networked
+    );
+
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: req.op_id,
+            approved: false,
+            approve_for_session: false,
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn session_command_approval_auto_approves_until_escalation_or_new_session() {
+    let seen_cmds = Arc::new(AtomicUsize::new(0));
+    let seen_cmds_clone = Arc::clone(&seen_cmds);
+    let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Ask);
+    ws.set_command_handler(move |cmd, _| {
+        seen_cmds_clone.fetch_add(1, Ordering::SeqCst);
+        Ok((0, format!("ran: {cmd}")))
+    });
+
+    let cmd_turn = |id: &str| ReplayTurn::DeltasAndOutcome {
+        deltas: vec![],
+        outcome: tool_outcome(vec![ApiToolCall {
+            id: id.to_string(),
+            kind: "function".to_string(),
+            function: ApiFunctionCall {
+                name: "run_command".to_string(),
+                arguments: json!({"command": format!("echo {id}")}).to_string(),
+            },
+        }]),
+    };
+
+    let provider = Arc::new(
+        ReplayMockProvider::new("sess-session-approval")
+            // 1. Prompt A: asks, approved for session
+            .push_turn(cmd_turn("t1"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d1"),
+            })
+            // 2. Prompt B (same mode Confined): auto-approved, NO prompt
+            .push_turn(cmd_turn("t2"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d2"),
+            })
+            // 3. After Confined -> Networked escalation: asks again, re-approve for session
+            .push_turn(cmd_turn("t3"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d3"),
+            })
+            // 4. After Networked -> Confined narrowing: preserved, NO prompt
+            .push_turn(cmd_turn("t4"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d4"),
+            })
+            // 5. After Confined -> Host escalation: asks again, re-approve for session
+            .push_turn(cmd_turn("t5"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d5"),
+            })
+            // 6. After Host -> Networked narrowing: preserved, NO prompt
+            .push_turn(cmd_turn("t6"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d6"),
+            })
+            // 7. After /new (NewSession): asks again!
+            .push_turn(cmd_turn("t7"))
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("d7"),
+            }),
+    );
+
+    let store = Arc::new(EphemeralStore::new());
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Ask, WorkspaceState::Governed),
+        provider,
+        Box::new(ws),
+        store,
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+
+    // 1. Prompt A -> asks -> approve for session
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p1".into(),
+        })
+        .await
+        .unwrap();
+    let evs = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    let req1 = evs
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::CommandApprovalRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: req1.op_id,
+            approved: true,
+            approve_for_session: true,
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 1);
+
+    // 2. Prompt B -> auto-approved without modal
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p2".into(),
+        })
+        .await
+        .unwrap();
+    let evs2 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert!(
+        !evs2
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::CommandApprovalRequested(_)))
+    );
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 2);
+
+    // 3. Escalate Confined -> Networked -> session approval cleared, asks again
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Networked))
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::StatusUpdated(s) if s.actor_sandbox_mode == ActorSandboxMode::Networked)
+    })
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p3".into(),
+        })
+        .await
+        .unwrap();
+    let evs3 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    let req3 = evs3
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::CommandApprovalRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(req3.actor_sandbox_mode, ActorSandboxMode::Networked);
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: req3.op_id,
+            approved: true,
+            approve_for_session: true,
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 3);
+
+    // 4. Narrow Networked -> Confined -> preserved!
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Confined))
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::StatusUpdated(s) if s.actor_sandbox_mode == ActorSandboxMode::Confined)
+    })
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p4".into(),
+        })
+        .await
+        .unwrap();
+    let evs4 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert!(
+        !evs4
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::CommandApprovalRequested(_)))
+    );
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 4);
+
+    // 5. Escalate Confined -> Host -> cleared, asks again!
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Host))
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::StatusUpdated(s) if s.actor_sandbox_mode == ActorSandboxMode::Host)
+    })
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p5".into(),
+        })
+        .await
+        .unwrap();
+    let evs5 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    let req5 = evs5
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::CommandApprovalRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(req5.actor_sandbox_mode, ActorSandboxMode::Host);
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: req5.op_id,
+            approved: true,
+            approve_for_session: true,
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 5);
+
+    // 6. Narrow Host -> Networked -> preserved!
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::Networked))
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::StatusUpdated(s) if s.actor_sandbox_mode == ActorSandboxMode::Networked)
+    })
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p6".into(),
+        })
+        .await
+        .unwrap();
+    let evs6 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert!(
+        !evs6
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::CommandApprovalRequested(_)))
+    );
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 6);
+
+    // 7. /new resets session approval -> asks again!
+    session.send(UiCommand::NewSession).await.unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::SessionReset { .. })
+    })
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "p7".into(),
+        })
+        .await
+        .unwrap();
+    let evs7 = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    let req7 = evs7
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::CommandApprovalRequested(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: req7.op_id,
+            approved: false,
+            approve_for_session: false,
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    assert_eq!(seen_cmds.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn turn_finished_propagates_latest_timings_and_accumulated_wall_ms() {
+    let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Auto);
+    ws.set_command_handler(|_, _| Ok((0, "ok".to_string())));
+
+    let round1_timings = Timings {
+        cache_n: Some(12),
+        prompt_n: Some(50),
+        prompt_ms: Some(100.0),
+        prompt_per_second: Some(500.0),
+        predicted_n: Some(10),
+        predicted_ms: Some(200.0),
+        predicted_per_second: Some(50.0),
+    };
+    let round2_timings = Timings {
+        cache_n: Some(64),
+        prompt_n: Some(80),
+        prompt_ms: Some(80.0),
+        prompt_per_second: Some(1000.0),
+        predicted_n: Some(20),
+        predicted_ms: Some(250.0),
+        predicted_per_second: Some(80.0),
+    };
+
+    let mut round1_outcome = tool_outcome(vec![ApiToolCall {
+        id: "r1".to_string(),
+        kind: "function".to_string(),
+        function: ApiFunctionCall {
+            name: "run_command".to_string(),
+            arguments: json!({"command": "echo r1"}).to_string(),
+        },
+    }]);
+    round1_outcome.timings = Some(round1_timings);
+    round1_outcome.wall_ms = 25;
+
+    let mut round2_outcome = stop_outcome("final");
+    round2_outcome.timings = Some(round2_timings.clone());
+    round2_outcome.wall_ms = 40;
+
+    let provider = Arc::new(
+        ReplayMockProvider::new("sess-timings")
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: round1_outcome,
+            })
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: round2_outcome,
+            }),
+    );
+
+    let store = Arc::new(EphemeralStore::new());
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Auto, WorkspaceState::Governed),
+        provider,
+        Box::new(ws),
+        store,
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "go".into(),
+        })
+        .await
+        .unwrap();
+    let evs = recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::TurnFinished { .. })
+    })
+    .await;
+    let (timings, wall_ms) = evs
+        .iter()
+        .find_map(|ev| match ev {
+            UiEvent::TurnFinished {
+                timings, wall_ms, ..
+            } => Some((timings.clone(), *wall_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(wall_ms, 65);
+    assert_eq!(timings, Some(round2_timings));
 }

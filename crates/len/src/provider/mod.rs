@@ -5,7 +5,7 @@ pub mod network;
 pub mod replay;
 pub mod wire;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -147,6 +147,7 @@ pub struct ProviderConfig {
     pub sampling: SamplingConfig,
     pub caps: WireByteCaps,
     pub tls_ca_cert_pem: Option<Vec<u8>>,
+    pub extra_body: BTreeMap<String, Value>,
 }
 
 impl Default for ProviderConfig {
@@ -167,6 +168,7 @@ impl Default for ProviderConfig {
             sampling: SamplingConfig::default(),
             caps: WireByteCaps::default(),
             tls_ca_cert_pem: None,
+            extra_body: BTreeMap::new(),
         }
     }
 }

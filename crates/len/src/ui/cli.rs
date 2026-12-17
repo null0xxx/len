@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand as ClapSubcommand, ValueEnum, error::ErrorKind};
 use len_core::{
-    ApiMessage, CoreEffect, CoreInput, CorePolicy, Engine, ExecutionMode, GovernanceKind, OpId,
-    ReasoningHistoryPolicy, StreamDelta, ToolKind, TurnOutcome, WorkspaceState,
+    ActorSandboxMode, ApiMessage, CoreEffect, CoreInput, CorePolicy, Engine, ExecutionMode,
+    GovernanceKind, OpId, ReasoningHistoryPolicy, StreamDelta, ToolKind, TurnOutcome,
+    WorkspaceState,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,8 +31,9 @@ use crate::store::jsonl::{ForkTarget, RecordKind};
 use crate::store::{SessionStore, StoreError, XdgJsonlStore};
 use crate::ui::oneshot::{
     DoctorOptions, JSON_SCHEMA_VERSION, OneshotRunOptions, OutputFormat, StdinComposeOptions,
-    config_error_exit_code, read_and_compose_prompt, run_doctor, run_oneshot,
-    safe_open_regular_read, sanitize_tty_line, write_stdout_bytes, write_stdout_json_line,
+    config_error_exit_code, load_and_prepend_includes, read_and_compose_prompt, run_doctor,
+    run_oneshot, safe_open_regular_read, sanitize_tty_line, write_stdout_bytes,
+    write_stdout_json_line,
 };
 use crate::ui::tui::run_tui;
 use crate::ui::tui::sanitize::sanitize_strip_ansi;
@@ -63,6 +65,23 @@ impl From<CliExecutionMode> for ExecutionMode {
             CliExecutionMode::Shadow => Self::Shadow,
             CliExecutionMode::Ask => Self::Ask,
             CliExecutionMode::Auto => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ActorSandboxArg {
+    Confined,
+    Networked,
+    Host,
+}
+
+impl From<ActorSandboxArg> for ActorSandboxMode {
+    fn from(value: ActorSandboxArg) -> Self {
+        match value {
+            ActorSandboxArg::Confined => Self::Confined,
+            ActorSandboxArg::Networked => Self::Networked,
+            ActorSandboxArg::Host => Self::Host,
         }
     }
 }
@@ -115,6 +134,12 @@ pub struct Cli {
 
     #[arg(long = "mode", value_enum, global = true)]
     pub mode: Option<CliExecutionMode>,
+
+    #[arg(long = "actor-sandbox", value_enum, global = true)]
+    pub actor_sandbox: Option<ActorSandboxArg>,
+
+    #[arg(long = "include", global = true, value_name = "PATH")]
+    pub include: Vec<PathBuf>,
 
     #[arg(long = "trust-law", global = true)]
     pub trust_law: bool,
@@ -540,6 +565,21 @@ async fn run_cli_with_update_transport<T: ReleaseTransport + Send + Sync + 'stat
 ) -> CliExit {
     let format = cli.output_format();
 
+    if !cli.include.is_empty() && cli.command.is_some() {
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        let code = emit_cli_error(
+            format,
+            "invalid_arguments",
+            "--include cannot be used with subcommands; provide a prompt via -p/--prompt-file or piped stdin",
+            EXIT_USAGE,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        return CliExit::Code(code);
+    }
+
     if let Some(Subcommand::Init { force }) = cli.command {
         return CliExit::Code(run_init(format, force));
     }
@@ -608,6 +648,7 @@ fn load_runtime_from_cli(cli: &Cli) -> Result<RuntimeConfig, (u8, &'static str, 
         base_url: cli.base_url.clone(),
         model: cli.model.clone(),
         execution_mode: cli.mode.map(ExecutionMode::from),
+        actor_sandbox_mode: cli.actor_sandbox.map(ActorSandboxMode::from),
         allow_private_network: cli.allow_private_network,
         no_tools: cli.no_tools,
         no_stream: cli.no_stream,
@@ -760,6 +801,20 @@ fn select_launch_target(
     LaunchTarget::Oneshot
 }
 
+fn reject_include_on_tui_launch(
+    include_count: usize,
+    target: LaunchTarget,
+) -> Result<(), (u8, &'static str, &'static str)> {
+    if include_count > 0 && target == LaunchTarget::Tui {
+        return Err((
+            EXIT_USAGE,
+            "invalid_arguments",
+            "--include requires a prompt (-p/--prompt-file or piped stdin) and cannot be used when launching interactive TUI",
+        ));
+    }
+    Ok(())
+}
+
 async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
     let format = cli.output_format();
     let stdin_is_tty = io::stdin().is_terminal();
@@ -823,6 +878,21 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
             ));
         }
         LaunchTarget::Tui => {
+            if let Err((exit, code, msg)) =
+                reject_include_on_tui_launch(cli.include.len(), LaunchTarget::Tui)
+            {
+                let mut stdout = io::stdout().lock();
+                let mut stderr = io::stderr().lock();
+                return ExitCode::from(emit_cli_error(
+                    format,
+                    code,
+                    msg,
+                    exit,
+                    false,
+                    &mut stdout,
+                    &mut stderr,
+                ));
+            }
             return match run_tui(runtime, driver_config).await {
                 Ok(code) => code,
                 Err(err) => {
@@ -898,8 +968,26 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
         }
     };
 
+    let prompt_with_includes =
+        match load_and_prepend_includes(&runtime.workspace, &cli.include, &composed.prompt) {
+            Ok(p) => p,
+            Err(err) => {
+                let mut stdout = io::stdout().lock();
+                let mut stderr = io::stderr().lock();
+                return ExitCode::from(emit_cli_error(
+                    format,
+                    &err.code,
+                    &err.message,
+                    err.exit_code,
+                    err.is_gate_error,
+                    &mut stdout,
+                    &mut stderr,
+                ));
+            }
+        };
+
     let oneshot_opts = OneshotRunOptions {
-        prompt: composed.prompt,
+        prompt: prompt_with_includes,
         execution_mode: runtime.config.execution_mode,
         mode_explicit: cli.mode.is_some(),
         output_format: format,
@@ -1069,6 +1157,26 @@ fn map_provider_err(err: &ProviderTransportError) -> (u8, &'static str) {
     }
 }
 
+fn build_status_json_payload(
+    runtime: &RuntimeConfig,
+    insp: &crate::workspace::WorkspaceInspection,
+    session_count: usize,
+) -> Value {
+    json!({
+        "workspace": insp,
+        "config_source": runtime.source.as_str(),
+        "config_path": runtime.config_path,
+        "system_prompt_source": runtime.system_prompt_source.as_str(),
+        "system_prompt_path": runtime.system_prompt_path,
+        "execution_mode": runtime.config.execution_mode.as_str(),
+        "actor_sandbox_mode": runtime.config.sandbox.mode.as_str(),
+        "base_url": runtime.config.base_url,
+        "model": runtime.config.model,
+        "network_policy": runtime.config.network_policy.as_str(),
+        "session_count": session_count,
+    })
+}
+
 fn run_status(cli: &Cli, runtime: &RuntimeConfig) -> u8 {
     let format = cli.output_format();
     let stdout_is_tty = io::stdout().is_terminal();
@@ -1101,28 +1209,18 @@ fn run_status(cli: &Cli, runtime: &RuntimeConfig) -> u8 {
         OutputFormat::Json | OutputFormat::StreamJson => emit_json_success(
             format,
             "status",
-            json!({
-                "workspace": insp,
-                "config_source": runtime.source.as_str(),
-                "config_path": runtime.config_path,
-                "system_prompt_source": runtime.system_prompt_source.as_str(),
-                "system_prompt_path": runtime.system_prompt_path,
-                "execution_mode": runtime.config.execution_mode.as_str(),
-                "base_url": runtime.config.base_url,
-                "model": runtime.config.model,
-                "network_policy": runtime.config.network_policy.as_str(),
-                "session_count": session_count,
-            }),
+            build_status_json_payload(runtime, &insp, session_count),
             &mut stdout,
         ),
         OutputFormat::Plain => {
             let mut out = format!(
-                "workspace: {} ({})\nconfig: {} ({})\nexecution_mode: {}\nbase_url: {} (policy={})\nmodel: {}\nsessions: {}\n",
+                "workspace: {} ({})\nconfig: {} ({})\nexecution_mode: {}\nactor_sandbox_mode: {}\nbase_url: {} (policy={})\nmodel: {}\nsessions: {}\n",
                 insp.state.as_str(),
                 sanitize_tty_line(&insp.root.display().to_string(), stdout_is_tty),
                 sanitize_tty_line(runtime.source.as_str(), stdout_is_tty),
                 sanitize_tty_line(&runtime.config_path.display().to_string(), stdout_is_tty),
                 runtime.config.execution_mode.as_str(),
+                runtime.config.sandbox.mode.as_str(),
                 sanitize_tty_line(&runtime.config.base_url, stdout_is_tty),
                 runtime.config.network_policy.as_str(),
                 runtime.config.model.as_deref().map_or_else(
@@ -5278,5 +5376,91 @@ mod tests {
                 .await
                 .unwrap_code();
         assert_eq!(code_stream, EXIT_USAGE);
+    }
+
+    #[tokio::test]
+    async fn actor_sandbox_flag_status_payload_and_include_fail_closed_rules() {
+        use crate::update::MockReleaseTransport;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let inc = ws.join("notes.txt");
+        std::fs::write(&inc, "context\n").unwrap();
+
+        // 1. --actor-sandbox overrides runtime sandbox mode and populates status JSON payload
+        for (flag, expected) in [
+            ("confined", ActorSandboxMode::Confined),
+            ("networked", ActorSandboxMode::Networked),
+            ("host", ActorSandboxMode::Host),
+        ] {
+            let cli = parse_cli_from([
+                "len",
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--actor-sandbox",
+                flag,
+                "status",
+            ])
+            .unwrap();
+            let rt = load_runtime_from_cli(&cli).unwrap();
+            assert_eq!(rt.config.sandbox.mode, expected);
+            let insp = inspect_workspace(&rt.workspace).unwrap();
+            let payload = build_status_json_payload(&rt, &insp, 0);
+            assert_eq!(payload["actor_sandbox_mode"], expected.as_str());
+        }
+
+        // 2. --include rejected fail-closed (EXIT_USAGE=2) on EVERY subcommand
+        let subcommand_args: [&[&str]; 10] = [
+            &["health"],
+            &["status"],
+            &["config"],
+            &["doctor"],
+            &["sessions", "list"],
+            &["revert"],
+            &["init"],
+            &["gc"],
+            &["replay", "trace.jsonl"],
+            &["update", "--check"],
+        ];
+        for args in subcommand_args {
+            let mut argv = vec!["len", "--include", inc.to_str().unwrap()];
+            argv.extend_from_slice(args);
+            let cli = parse_cli_from(argv).unwrap();
+            let code =
+                run_cli_with_update_transport(cli, Arc::new(MockReleaseTransport::default()))
+                    .await
+                    .unwrap_code();
+            assert_eq!(
+                code, EXIT_USAGE,
+                "--include with subcommand `{args:?}` must exit {EXIT_USAGE}"
+            );
+        }
+
+        // 3. --include rejected on TUI launch (no prompt/stdin), allowed on Oneshot target
+        assert!(matches!(
+            reject_include_on_tui_launch(1, LaunchTarget::Tui),
+            Err((EXIT_USAGE, "invalid_arguments", _))
+        ));
+        assert!(reject_include_on_tui_launch(1, LaunchTarget::Oneshot).is_ok());
+        assert!(reject_include_on_tui_launch(0, LaunchTarget::Tui).is_ok());
+
+        // 4. Multiple --include paths parsed in order and loaded with prompt
+        let cli_prompt = parse_cli_from([
+            "len",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--include",
+            "notes.txt",
+            "--include",
+            inc.to_str().unwrap(),
+            "-p",
+            "run prompt",
+        ])
+        .unwrap();
+        assert_eq!(cli_prompt.include.len(), 2);
+        let merged = load_and_prepend_includes(&ws, &cli_prompt.include, "run prompt").unwrap();
+        assert!(merged.ends_with("\n\nrun prompt"));
+        assert_eq!(merged.matches("<included_file ").count(), 2);
     }
 }

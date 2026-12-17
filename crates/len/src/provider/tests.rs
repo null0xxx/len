@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2419,4 +2419,58 @@ async fn streamed_completion_total_cap_and_props_cap_and_503_http_date_with_json
     ));
 
     srv.await.unwrap();
+}
+
+#[test]
+fn extra_body_merges_custom_keys_respects_disabled_and_never_overwrites_reserved() {
+    let mut extra_body = BTreeMap::new();
+    extra_body.insert("min_p".to_string(), serde_json::json!(0.05));
+    extra_body.insert("repeat_penalty".to_string(), serde_json::json!(1.1));
+    extra_body.insert(
+        "grammar_options".to_string(),
+        serde_json::json!({ "strict": true, "max_depth": 4 }),
+    );
+    extra_body.insert(
+        "messages".to_string(),
+        serde_json::json!([{ "role": "user", "content": "hijack" }]),
+    );
+    extra_body.insert("tools".to_string(), serde_json::json!(["bad"]));
+    extra_body.insert("stream".to_string(), serde_json::json!(false));
+    extra_body.insert("model".to_string(), serde_json::json!("hijacked-model"));
+    extra_body.insert("cap_disabled".to_string(), serde_json::json!(42));
+    extra_body.insert("req_disabled".to_string(), serde_json::json!(99));
+
+    let cfg = ProviderConfig {
+        model: Some("local-model".to_string()),
+        stream: true,
+        extra_body,
+        ..Default::default()
+    };
+
+    let mut req = CompletionRequest::new(vec![ApiMessage::user("hello")], vec![]);
+    req.disabled_fields.insert("req_disabled".to_string());
+
+    let mut caps = ServerCapabilities::default();
+    caps.disabled_fields.insert("cap_disabled".to_string());
+
+    let payload = build_chat_completion_payload(&cfg, &req, &caps, None);
+    let obj = payload.as_object().expect("payload must be JSON object");
+
+    assert_eq!(obj.get("min_p"), Some(&serde_json::json!(0.05)));
+    assert_eq!(obj.get("repeat_penalty"), Some(&serde_json::json!(1.1)));
+    assert_eq!(
+        obj.get("grammar_options"),
+        Some(&serde_json::json!({ "strict": true, "max_depth": 4 }))
+    );
+
+    assert!(!obj.contains_key("cap_disabled"));
+    assert!(!obj.contains_key("req_disabled"));
+
+    assert_eq!(obj.get("model"), Some(&serde_json::json!("local-model")));
+    assert_eq!(obj.get("stream"), Some(&serde_json::json!(true)));
+    assert!(!obj.contains_key("tools"));
+    assert_eq!(
+        obj.get("messages"),
+        Some(&serde_json::json!([{ "role": "user", "content": "hello" }]))
+    );
 }
