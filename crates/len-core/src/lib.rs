@@ -20,9 +20,10 @@ pub use engine::{
 pub use ids::{ConfirmId, OpId, ProposalId, ShadowId, TurnId};
 pub use patch::{EditHunk, EditRequest, LineEnding, PatchError, PatchResult, apply_edits};
 pub use policy::{
-    CorePolicy, DEFAULT_SYSTEM_PROMPT, ExecutionMode, MAX_COMPLETION_BYTES, MAX_CONFIG_FILE_BYTES,
-    MAX_METADATA_BODY_BYTES, MAX_PASTE_BYTES, MAX_SSE_LINE_BYTES, MAX_STDIN_BYTES,
-    MAX_TOOL_ARGS_BYTES, MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_CALLS_PER_TURN, NetworkPolicy,
+    ActorSandboxMode, CorePolicy, DEFAULT_SYSTEM_PROMPT, ExecutionMode, MAX_COMPLETION_BYTES,
+    MAX_CONFIG_FILE_BYTES, MAX_METADATA_BODY_BYTES, MAX_PASTE_BYTES, MAX_ROUNDS_CEILING,
+    MAX_SSE_LINE_BYTES, MAX_STDIN_BYTES, MAX_TOOL_ARGS_BYTES, MAX_TOOL_CALLS_PER_ROUND,
+    MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_CALLS_PER_TURN_CEILING, NetworkPolicy,
     ReasoningHistoryPolicy, ThinkMode, WorkspaceState,
 };
 pub use protocol::{

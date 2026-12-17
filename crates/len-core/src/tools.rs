@@ -428,19 +428,23 @@ fn build_tool_schema(name: &str) -> Option<Value> {
             let mut p = BTreeMap::new();
             p.insert(
                 "command".to_string(),
-                prop_string("Shell command to execute inside the confined actor sandbox."),
+                prop_string("Shell command to execute."),
+            );
+            p.insert(
+                "cwd".to_string(),
+                prop_string("Optional workspace-relative working directory (default '.')."),
             );
             p.insert(
                 "timeout_secs".to_string(),
                 prop_int(
-                    "Optional execution timeout in seconds (1..=300).",
+                    "Optional execution timeout in seconds (1..=1800).",
                     1,
-                    Some(300),
+                    Some(1800),
                 ),
             );
             Some(wrap_tool(
                 "run_command",
-                "Execute a command in the isolated actor sandbox over the shadow workspace.",
+                "Execute a command over the shadow workspace.",
                 p,
                 &["command"],
             ))
@@ -575,5 +579,67 @@ mod tests {
             assert_eq!(classify_tool_kind(padded), None);
             assert_eq!(is_tool_permitted(&policy, padded), Err("unknown_tool"));
         }
+    }
+
+    #[test]
+    fn run_command_schema_shape_neutrality_and_readonly_exclusion() {
+        let schema = build_tool_schema("run_command").expect("run_command schema must exist");
+        let serialized = serde_json::to_string(&schema).unwrap();
+        assert!(
+            !serialized.to_ascii_lowercase().contains("confined"),
+            "run_command schema must use neutral descriptions: {serialized}"
+        );
+
+        let params = &schema["function"]["parameters"];
+        assert_eq!(params["additionalProperties"], Value::Bool(false));
+        assert_eq!(
+            params["required"],
+            Value::Array(vec![Value::from("command")])
+        );
+
+        let props = params["properties"].as_object().unwrap();
+        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["command", "cwd", "timeout_secs"]);
+
+        assert_eq!(props["command"]["type"], "string");
+        assert_eq!(props["cwd"]["type"], "string");
+        assert_eq!(
+            props["cwd"]["description"],
+            "Optional workspace-relative working directory (default '.')."
+        );
+        assert_eq!(props["timeout_secs"]["type"], "integer");
+        assert_eq!(props["timeout_secs"]["minimum"], 1);
+        assert_eq!(props["timeout_secs"]["maximum"], 1800);
+        assert_eq!(
+            props["timeout_secs"]["description"],
+            "Optional execution timeout in seconds (1..=1800)."
+        );
+
+        let ro_policy = CorePolicy {
+            execution_mode: ExecutionMode::ReadOnly,
+            ..Default::default()
+        };
+        let ro_schemas = session_tool_schemas(&ro_policy);
+        assert!(
+            !ro_schemas
+                .iter()
+                .any(|s| s["function"]["name"] == "run_command")
+        );
+        assert_eq!(
+            is_tool_permitted(&ro_policy, "run_command"),
+            Err("read_only_mode")
+        );
+
+        let ask_policy = CorePolicy {
+            execution_mode: ExecutionMode::Ask,
+            workspace_state: WorkspaceState::Unmanaged,
+            ..Default::default()
+        };
+        let ask_schemas = session_tool_schemas(&ask_policy);
+        assert!(
+            ask_schemas
+                .iter()
+                .any(|s| s["function"]["name"] == "run_command")
+        );
     }
 }

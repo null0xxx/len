@@ -14,6 +14,10 @@ pub const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_PASTE_BYTES: usize = 128 * 1024;
 
+/// Configurable agent-loop policy ceilings.
+pub const MAX_TOOL_CALLS_PER_TURN_CEILING: usize = 128;
+pub const MAX_ROUNDS_CEILING: usize = 64;
+
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are len, a concise, accurate local engineering assistant. Answer directly in the user's language without filler. When workspace tools are available, inspect exact files instead of guessing.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,6 +44,48 @@ impl ExecutionMode {
     #[must_use]
     pub const fn allows_mutations(self) -> bool {
         !matches!(self, Self::ReadOnly)
+    }
+}
+
+/// Sandbox confinement mode for `run_command` actor execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActorSandboxMode {
+    #[default]
+    Confined,
+    Networked,
+    Host,
+}
+
+impl ActorSandboxMode {
+    /// Canonical kebab-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confined => "confined",
+            Self::Networked => "networked",
+            Self::Host => "host",
+        }
+    }
+
+    /// Whether actor command execution allows outbound network access.
+    #[must_use]
+    pub const fn allows_network(self) -> bool {
+        matches!(self, Self::Networked | Self::Host)
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Confined => 0,
+            Self::Networked => 1,
+            Self::Host => 2,
+        }
+    }
+
+    /// Whether `self` is strictly more permissive than `other` (`Confined < Networked < Host`).
+    #[must_use]
+    pub const fn is_more_permissive_than(self, other: Self) -> bool {
+        self.rank() > other.rank()
     }
 }
 
@@ -139,6 +185,8 @@ pub struct CorePolicy {
     pub system_prompt: String,
     pub model: String,
     pub execution_mode: ExecutionMode,
+    #[serde(default)]
+    pub actor_sandbox_mode: ActorSandboxMode,
     pub network_policy: NetworkPolicy,
     pub reasoning_history: ReasoningHistoryPolicy,
     pub think_mode: ThinkMode,
@@ -163,6 +211,7 @@ impl Default for CorePolicy {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             model: String::new(),
             execution_mode: ExecutionMode::Ask,
+            actor_sandbox_mode: ActorSandboxMode::Confined,
             network_policy: NetworkPolicy::Loopback,
             reasoning_history: ReasoningHistoryPolicy::CurrentTurn,
             think_mode: ThinkMode::Tagged,
@@ -258,5 +307,109 @@ mod tests {
         assert_eq!(policy.high_watermark_tokens(), 680);
         assert_eq!(policy.low_watermark_tokens(), 440);
         assert_eq!(policy.budget_pct_tokens(75), 600);
+    }
+
+    #[test]
+    fn policy_ceilings_and_defaults() {
+        assert_eq!(MAX_TOOL_CALLS_PER_TURN, 32);
+        assert_eq!(MAX_TOOL_CALLS_PER_TURN_CEILING, 128);
+        assert_eq!(MAX_ROUNDS_CEILING, 64);
+        const {
+            assert!(MAX_TOOL_CALLS_PER_TURN_CEILING >= MAX_TOOL_CALLS_PER_TURN);
+        }
+        assert_eq!(ActorSandboxMode::default(), ActorSandboxMode::Confined);
+        let policy = CorePolicy::default();
+        assert_eq!(policy.actor_sandbox_mode, ActorSandboxMode::Confined);
+        assert!(MAX_ROUNDS_CEILING >= policy.max_rounds);
+    }
+
+    #[test]
+    fn actor_sandbox_mode_helpers_and_permissiveness_matrix() {
+        assert_eq!(ActorSandboxMode::Confined.as_str(), "confined");
+        assert_eq!(ActorSandboxMode::Networked.as_str(), "networked");
+        assert_eq!(ActorSandboxMode::Host.as_str(), "host");
+
+        assert!(!ActorSandboxMode::Confined.allows_network());
+        assert!(ActorSandboxMode::Networked.allows_network());
+        assert!(ActorSandboxMode::Host.allows_network());
+
+        let modes = [
+            ActorSandboxMode::Confined,
+            ActorSandboxMode::Networked,
+            ActorSandboxMode::Host,
+        ];
+        let expected = [
+            [false, false, false],
+            [true, false, false],
+            [true, true, false],
+        ];
+        for (i, &lhs) in modes.iter().enumerate() {
+            for (j, &rhs) in modes.iter().enumerate() {
+                assert_eq!(
+                    lhs.is_more_permissive_than(rhs),
+                    expected[i][j],
+                    "matrix mismatch for {lhs:?} vs {rhs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn actor_sandbox_mode_serde_roundtrip_and_invalid_rejection() {
+        for (mode, wire) in [
+            (ActorSandboxMode::Confined, "\"confined\""),
+            (ActorSandboxMode::Networked, "\"networked\""),
+            (ActorSandboxMode::Host, "\"host\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            assert_eq!(encoded, wire);
+            let decoded: ActorSandboxMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        for invalid in [
+            "\"\"",
+            "\"Confined\"",
+            "\"CONFINED\"",
+            "\"unconfined\"",
+            "\"read-only\"",
+            "\"private\"",
+            "\" confined\"",
+            "\"host \"",
+            "123",
+            "null",
+        ] {
+            assert!(
+                serde_json::from_str::<ActorSandboxMode>(invalid).is_err(),
+                "expected {invalid} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn core_policy_deserializes_without_actor_sandbox_mode_for_backward_compat() {
+        let baseline = CorePolicy::default();
+        let mut value = serde_json::to_value(&baseline).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        assert!(obj.remove("actor_sandbox_mode").is_some());
+
+        let legacy_json = serde_json::to_string(&value).unwrap();
+        let decoded: CorePolicy = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded, baseline);
+        assert_eq!(decoded.actor_sandbox_mode, ActorSandboxMode::Confined);
+
+        let mut networked_value = serde_json::to_value(&baseline).unwrap();
+        networked_value["actor_sandbox_mode"] = serde_json::Value::String("networked".to_string());
+        let networked: CorePolicy = serde_json::from_value(networked_value).unwrap();
+        assert_eq!(networked.actor_sandbox_mode, ActorSandboxMode::Networked);
+
+        let mut host_value = serde_json::to_value(&baseline).unwrap();
+        host_value["actor_sandbox_mode"] = serde_json::Value::String("host".to_string());
+        let host: CorePolicy = serde_json::from_value(host_value).unwrap();
+        assert_eq!(host.actor_sandbox_mode, ActorSandboxMode::Host);
+
+        let mut bad_value = serde_json::to_value(&baseline).unwrap();
+        bad_value["actor_sandbox_mode"] = serde_json::Value::String("bogus".to_string());
+        assert!(serde_json::from_value::<CorePolicy>(bad_value).is_err());
     }
 }

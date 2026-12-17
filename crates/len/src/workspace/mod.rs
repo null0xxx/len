@@ -2,11 +2,17 @@
 //! Law III state detection, universal write deny-list, `read_set` drift verification, and
 //! `SafeDir`-backed workspace tools.
 
+pub mod actor;
 pub mod governed;
 mod in_memory;
 pub mod tools;
 pub mod unmanaged;
 
+pub use actor::{
+    ACTOR_MAX_COMMAND_TIMEOUT_CEILING_SECS, ActorCommandRequest, ActorCommandRunner,
+    ActorSandboxPolicy, DEFAULT_ACTOR_MAX_COMMAND_TIMEOUT_SECS, LenrekActorRunner, MockActorRunner,
+    RecordedActorInvocation,
+};
 pub use governed::GovernedWorkspace;
 pub use in_memory::{InMemoryFile, InMemoryUndoEntry, InMemoryWorkspace};
 pub use unmanaged::UnmanagedWorkspace;
@@ -17,7 +23,8 @@ use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use len_core::{
-    ExecutionMode, GovernanceKind, PatchError, ProposalId, ShadowId, TurnId, WorkspaceState,
+    ActorSandboxMode, ExecutionMode, GovernanceKind, PatchError, ProposalId, ShadowId, TurnId,
+    WorkspaceState,
 };
 use lenrek::fs::{LeafKind, SafeDir};
 use lenrek::kernel::{CONFIG_FILE, LenrekError, STORE_DIR, matches_prefix, normalize_rel_path};
@@ -257,6 +264,8 @@ impl Default for SandboxExecPaths {
 pub struct WorkspaceConfig {
     pub execution_mode: ExecutionMode,
     pub trust_law: bool,
+    /// Host-only actor sandbox policy strictly from user config / CLI / TUI (never repo `lenrek.toml`).
+    pub actor_sandbox: ActorSandboxPolicy,
     /// Strictly populated from user `$XDG_CONFIG_HOME/len/config.toml` (never repo `lenrek.toml`).
     pub actor_read_allow: Vec<PathBuf>,
     /// Optional explicit read-only `CARGO_HOME` forwarded when permitted by host config.
@@ -275,6 +284,7 @@ impl Default for WorkspaceConfig {
         Self {
             execution_mode: ExecutionMode::Ask,
             trust_law: false,
+            actor_sandbox: ActorSandboxPolicy::default(),
             actor_read_allow: Vec::new(),
             actor_cargo_home: None,
             max_read_bytes: MAX_READ_FILE_OUTPUT_BYTES,
@@ -681,6 +691,10 @@ pub trait Workspace: Send {
     fn inspection(&self) -> WorkspaceInspection;
     fn execution_mode(&self) -> ExecutionMode;
     fn set_execution_mode(&mut self, mode: ExecutionMode);
+    fn actor_sandbox_mode(&self) -> ActorSandboxMode {
+        ActorSandboxMode::Confined
+    }
+    fn set_actor_sandbox_mode(&mut self, _mode: ActorSandboxMode) {}
     fn active_shadow_id(&self) -> Option<ShadowId>;
     fn dirty_file_count(&self) -> usize;
     fn is_amend_mode(&self) -> bool;
@@ -849,6 +863,11 @@ pub fn normalize_dir_path(raw: &str) -> Result<Option<String>, WorkspaceError> {
         return Ok(None);
     }
     let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+    if trimmed.starts_with('/') {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "invalid directory path `{raw}`"
+        )));
+    }
     let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed == "." {
         return Ok(None);
@@ -1035,8 +1054,19 @@ mod tests {
             );
         }
         assert_eq!(normalize_file_path("./src/lib.rs").unwrap(), "src/lib.rs");
+        assert_eq!(normalize_dir_path("").unwrap(), None);
         assert_eq!(normalize_dir_path(".").unwrap(), None);
+        assert_eq!(normalize_dir_path("./").unwrap(), None);
         assert_eq!(normalize_dir_path("src/").unwrap(), Some("src".to_string()));
+        for bad_dir in ["/", ".//", "///", "/etc", "./src/.."] {
+            assert!(
+                matches!(
+                    normalize_dir_path(bad_dir).unwrap_err(),
+                    WorkspaceError::InvalidPath(_)
+                ),
+                "expected invalid dir path for `{bad_dir}`"
+            );
+        }
 
         for denied in [
             ".git",
@@ -1553,5 +1583,95 @@ mod tests {
         );
         assert!(!re_err.ok);
         assert_eq!(re_err.error_code.as_deref(), Some("invalid_regex"));
+
+        // actor_sandbox_mode getter/setter and run_command cwd validation
+        assert_eq!(ws.actor_sandbox_mode(), ActorSandboxMode::Confined);
+        ws.set_actor_sandbox_mode(ActorSandboxMode::Networked);
+        assert_eq!(ws.actor_sandbox_mode(), ActorSandboxMode::Networked);
+        let ok_cwd = ws.execute_tool(
+            "run_command",
+            r#"{"command":"true","cwd":"src"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(ok_cwd.ok, "valid cwd failed: {}", ok_cwd.output_for_api);
+        for bad_cwd in [
+            "../escape",
+            "/",
+            ".//",
+            "/tmp",
+            "",
+            "missing_dir",
+            "src/a.rs",
+        ] {
+            let err_cwd = ws.execute_tool(
+                "run_command",
+                &json!({"command": "true", "cwd": bad_cwd}).to_string(),
+                &ToolContext {
+                    turn_id: TurnId::new(1),
+                    command_approved: true,
+                    cancel_fd: None,
+                },
+            );
+            assert!(!err_cwd.ok, "expected bad cwd `{bad_cwd}` to fail");
+            assert_eq!(err_cwd.error_code.as_deref(), Some("invalid_arguments"));
+        }
+    }
+
+    #[test]
+    fn in_memory_failing_command_handler_rolls_back_new_shadow_and_preserves_existing() {
+        let mut ws = InMemoryWorkspace::new(WorkspaceState::Unmanaged, ExecutionMode::Auto);
+        ws.seed_live_file("a.txt", "hello\n", false);
+        ws.set_command_handler(|_, _| Err("command runner crashed".to_string()));
+
+        // 1. No pre-existing shadow: failure rolls back new shadow cleanly (shadow_active == false)
+        let err = ws.execute_tool(
+            "run_command",
+            r#"{"command":"echo hi"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!err.ok);
+        assert_eq!(err.error_code.as_deref(), Some("sandbox_error"));
+        assert!(err.shadow_id.is_none());
+        assert!(ws.active_shadow_id().is_none());
+        let diff_res = ws.execute_tool("shadow_diff", "{}", &ToolContext::default());
+        assert!(diff_res.ok);
+        let diff_v: Value = serde_json::from_str(&diff_res.output_for_api).unwrap();
+        assert_eq!(diff_v["shadow_active"], false);
+
+        // 2. Existing shadow created in Turn 1: Turn 2 failing command_handler keeps Turn 1 shadow active
+        let write_res = ws.execute_tool(
+            "write_file",
+            r#"{"path":"a.txt","content":"updated\n"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                ..Default::default()
+            },
+        );
+        assert!(write_res.ok);
+        let sid = ws.active_shadow_id().expect("shadow active");
+
+        let err2 = ws.execute_tool(
+            "run_command",
+            r#"{"command":"echo hi"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!err2.ok);
+        assert_eq!(err2.error_code.as_deref(), Some("sandbox_error"));
+        assert_eq!(ws.active_shadow_id(), Some(sid));
+        let diff_res2 = ws.execute_tool("shadow_diff", "{}", &ToolContext::default());
+        let diff_v2: Value = serde_json::from_str(&diff_res2.output_for_api).unwrap();
+        assert_eq!(diff_v2["shadow_active"], true);
     }
 }

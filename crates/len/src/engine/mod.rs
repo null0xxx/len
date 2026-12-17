@@ -24,9 +24,9 @@ use crate::store::index::{SearchHit, SessionSummary};
 use crate::store::jsonl::{ForkResult, ForkTarget};
 use crate::store::{StoreError, StorePaths};
 use crate::workspace::{
-    AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput,
-    SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult, UnmanagedStorageRoots,
-    WorkspaceConfig, WorkspaceError,
+    ActorSandboxPolicy, AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome,
+    RevertStageOutput, SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult,
+    UnmanagedStorageRoots, WorkspaceConfig, WorkspaceError,
 };
 
 pub use cancel::EngineHandle;
@@ -270,6 +270,11 @@ pub fn workspace_config_from_runtime(
     WorkspaceConfig {
         execution_mode: runtime.config.execution_mode,
         trust_law: driver.trust_law,
+        actor_sandbox: ActorSandboxPolicy {
+            read_allow: runtime.config.actor_read_allow.clone(),
+            cargo_home: driver.actor_cargo_home.clone(),
+            ..ActorSandboxPolicy::default()
+        },
         actor_read_allow: runtime.config.actor_read_allow.clone(),
         actor_cargo_home: driver.actor_cargo_home.clone(),
         max_read_bytes: runtime.config.tools.max_read_bytes,

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use globset::Glob;
 use len_core::patch::{detect_line_ending, sha256_hex};
 use len_core::{
-    EditRequest, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
-    apply_edits,
+    ActorSandboxMode, EditRequest, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId,
+    WorkspaceState, apply_edits,
 };
 use lenrek::kernel::{CONFIG_FILE, matches_prefix};
 use regex::RegexBuilder;
@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use super::tools::{
     MAX_DIFF_FILE_BYTES, MAX_GREP_FILE_BYTES, MAX_GREP_LINE_CHARS, UnifiedDiffAcc,
-    no_active_shadow_diff_result, parse_edit_args, push_utf8_capped_limit,
+    no_active_shadow_diff_result, parse_edit_args, parse_run_command_preflight,
+    push_utf8_capped_limit, resolve_run_command_approval_and_timeout,
 };
 use super::{
     AmendStageOutput, CommitOutcome, DEFAULT_GLOB_MAX_RESULTS, DEFAULT_GREP_MAX_MATCHES,
@@ -25,7 +26,7 @@ use super::{
     RevertStageOutput, ShadowStatus, StageGovernanceOutcome, StagedProposal, ToolContext,
     ToolResult, Workspace, WorkspaceConfig, WorkspaceError, WorkspaceInspection,
     is_universally_denied_write_path, normalize_dir_path, normalize_file_path, opt_bool, opt_str,
-    opt_u64, opt_usize, parse_tool_args, req_str,
+    opt_usize, parse_tool_args, req_str,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +130,10 @@ impl InMemoryWorkspace {
             staged_proposal: None,
             staged_amend: None,
             undo_stack: Vec::new(),
-            config: WorkspaceConfig::default(),
+            config: WorkspaceConfig {
+                execution_mode: mode,
+                ..WorkspaceConfig::default()
+            },
             command_handler: None,
             probe_handler: None,
         }
@@ -975,20 +979,32 @@ impl InMemoryWorkspace {
         args: &Value,
         ctx: &ToolContext<'_>,
     ) -> Result<ToolResult, WorkspaceError> {
-        let cmd = req_str(args, "command")?;
-        if cmd.trim().is_empty() {
-            return Err(WorkspaceError::InvalidArguments(
-                "command must be non-empty".to_string(),
-            ));
-        }
+        let prepared = parse_run_command_preflight(args, self.mode)?;
         self.check_ready_for_mutation()?;
-        if self.mode == ExecutionMode::Ask && !ctx.command_approved {
-            return Err(WorkspaceError::ApprovalRequired(
-                "run_command requires user approval in ask mode".to_string(),
-            ));
+        let _ = resolve_run_command_approval_and_timeout(
+            args,
+            self.mode,
+            &self.config,
+            ctx.command_approved,
+        )?;
+        if let Some(ref rel_dir) = prepared.cwd {
+            if self.active_view().contains_key(rel_dir) {
+                return Err(WorkspaceError::InvalidArguments(format!(
+                    "cwd `{rel_dir}` is a file, not a directory"
+                )));
+            }
+            if !self
+                .active_view()
+                .keys()
+                .any(|k| matches_prefix(k, rel_dir))
+            {
+                return Err(WorkspaceError::InvalidArguments(format!(
+                    "cwd `{rel_dir}` is not an existing directory in workspace"
+                )));
+            }
         }
-        let _ = opt_u64(args, "timeout_secs")?;
 
+        let shadow_was_none = self.shadow_files.is_none();
         let sid = self.ensure_shadow_and_checkpoint(ctx.turn_id)?;
         let before = self.shadow_files.clone().unwrap_or_default();
         let (exit_code, output) = if let Some(handler) = &mut self.command_handler {
@@ -996,7 +1012,15 @@ impl InMemoryWorkspace {
                 .shadow_files
                 .as_mut()
                 .ok_or_else(|| WorkspaceError::Rejected("no active shadow".to_string()))?;
-            handler(cmd, shadow).map_err(WorkspaceError::Sandbox)?
+            match handler(prepared.command, shadow) {
+                Ok(res) => res,
+                Err(msg) => {
+                    if shadow_was_none {
+                        let _ = self.rollback_turn(ctx.turn_id);
+                    }
+                    return Err(WorkspaceError::Sandbox(msg));
+                }
+            }
         } else {
             (0, String::new())
         };
@@ -1026,17 +1050,13 @@ impl InMemoryWorkspace {
                 }
             }
         }
-        if !denied_touched.is_empty() {
-            return Err(WorkspaceError::LawOrthogonalityViolation(format!(
-                "run_command modified denied path(s) and was restored: {}",
-                denied_touched.join(", ")
-            )));
-        }
 
-        // Verify W ⊥ L protection after command: restore any protected files touched.
-        if self.state == WorkspaceState::Governed && !self.amend_mode {
-            let mut tampered = Vec::new();
-            let protected: BTreeSet<String> = self
+        // Verify W ⊥ L protection after command: in WorldStep restore any protected paths
+        // touched; in /amend restore any unprotected World paths touched.
+        let mut tampered = Vec::new();
+        if self.state == WorkspaceState::Governed {
+            let check_protected = !self.amend_mode;
+            let guarded: BTreeSet<String> = self
                 .live_files
                 .keys()
                 .chain(
@@ -1045,10 +1065,10 @@ impl InMemoryWorkspace {
                         .into_iter()
                         .flat_map(|s| s.keys()),
                 )
-                .filter(|k| self.is_protected_path(k))
+                .filter(|k| self.is_protected_path(k) == check_protected)
                 .cloned()
                 .collect();
-            for p in protected {
+            for p in guarded {
                 let expected = self.live_files.get(&p).cloned();
                 let actual = self.shadow_files.as_ref().and_then(|s| s.get(&p)).cloned();
                 if expected != actual {
@@ -1065,12 +1085,23 @@ impl InMemoryWorkspace {
                     }
                 }
             }
-            if !tampered.is_empty() {
-                return Err(WorkspaceError::LawOrthogonalityViolation(format!(
-                    "run_command modified protected path(s) and was restored: {}",
-                    tampered.join(", ")
-                )));
-            }
+        }
+        if !denied_touched.is_empty() {
+            return Err(WorkspaceError::LawOrthogonalityViolation(format!(
+                "run_command modified denied path(s) and was restored: {}",
+                denied_touched.join(", ")
+            )));
+        }
+        if !tampered.is_empty() {
+            let layer = if self.amend_mode {
+                "unprotected World path(s) during /amend"
+            } else {
+                "protected path(s)"
+            };
+            return Err(WorkspaceError::LawOrthogonalityViolation(format!(
+                "run_command modified {layer} and was restored: {}",
+                tampered.join(", ")
+            )));
         }
 
         let mutation_applied = self.shadow_files.as_ref() != Some(&before);
@@ -1123,6 +1154,15 @@ impl Workspace for InMemoryWorkspace {
 
     fn set_execution_mode(&mut self, mode: ExecutionMode) {
         self.mode = mode;
+        self.config.execution_mode = mode;
+    }
+
+    fn actor_sandbox_mode(&self) -> ActorSandboxMode {
+        self.config.actor_sandbox.mode
+    }
+
+    fn set_actor_sandbox_mode(&mut self, mode: ActorSandboxMode) {
+        self.config.actor_sandbox.mode = mode;
     }
 
     fn active_shadow_id(&self) -> Option<ShadowId> {
@@ -1589,5 +1629,108 @@ impl Workspace for InMemoryWorkspace {
             new_head: top.parent_id,
             changed_files: top.delta_summary.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_amend_run_command_restores_unprotected_world_and_allows_protected() {
+        let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Auto);
+        ws.set_protected_prefixes(["tests".to_string()]);
+        ws.seed_live_file("lenrek.toml", "[law]\nprotect = [\"tests\"]\n", false);
+        ws.seed_live_file("tests/t.rs", "pub const P: i32 = 1;\n", false);
+        ws.seed_live_file("src/a.rs", "pub fn a() -> i32 { 1 }\n", false);
+        ws.seed_live_file("src/b.rs", "pub fn b() -> i32 { 2 }\n", false);
+
+        ws.set_command_handler(|cmd, shadow| {
+            match cmd {
+                "touch_protected" => {
+                    shadow.insert(
+                        "tests/t.rs".to_string(),
+                        InMemoryFile {
+                            bytes: b"pub const P: i32 = 2;\n".to_vec(),
+                            exec: false,
+                            mtime_ns: 2_000_000,
+                        },
+                    );
+                }
+                "mutate_world" => {
+                    shadow.insert(
+                        "src/a.rs".to_string(),
+                        InMemoryFile {
+                            bytes: b"pub fn a() -> i32 { 999 }\n".to_vec(),
+                            exec: false,
+                            mtime_ns: 2_000_000,
+                        },
+                    );
+                    shadow.remove("src/b.rs");
+                    shadow.insert(
+                        "src/new.rs".to_string(),
+                        InMemoryFile {
+                            bytes: b"pub fn rogue() {}\n".to_vec(),
+                            exec: false,
+                            mtime_ns: 2_000_000,
+                        },
+                    );
+                }
+                _ => {}
+            }
+            Ok((0, String::new()))
+        });
+
+        ws.enter_amend_mode().unwrap();
+
+        // 1. Touching protected Law path in /amend run_command succeeds
+        let ok_res = ws.execute_tool(
+            "run_command",
+            r#"{"command":"touch_protected"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(
+            ok_res.ok,
+            "protected edit in /amend should succeed: {}",
+            ok_res.output_for_api
+        );
+        assert!(ok_res.mutation_applied);
+
+        // 2. Modifying, deleting, or adding unprotected World files in /amend run_command
+        //    restores all World entries from live_files, preserves prior protected edit, and
+        //    returns LawOrthogonalityViolation.
+        let err_res = ws.execute_tool(
+            "run_command",
+            r#"{"command":"mutate_world"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!err_res.ok);
+        assert_eq!(
+            err_res.error_code.as_deref(),
+            Some("law_orthogonality_violation")
+        );
+
+        let shadow = ws.shadow_files.as_ref().expect("active shadow preserved");
+        assert_eq!(
+            shadow.get("src/a.rs").unwrap().bytes,
+            b"pub fn a() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            shadow.get("src/b.rs").unwrap().bytes,
+            b"pub fn b() -> i32 { 2 }\n"
+        );
+        assert!(!shadow.contains_key("src/new.rs"));
+        assert_eq!(
+            shadow.get("tests/t.rs").unwrap().bytes,
+            b"pub const P: i32 = 2;\n"
+        );
     }
 }

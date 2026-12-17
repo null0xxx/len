@@ -3,18 +3,15 @@
 //! `Profile::Actor` / `Profile::Probe` sandbox execution helpers.
 
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsStr;
-use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use globset::Glob;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use len_core::patch::sha256_hex;
-use len_core::{EditHunk, EditRequest, LineEnding, apply_edits};
+use len_core::{EditHunk, EditRequest, ExecutionMode, LineEnding, apply_edits};
 use lenrek::fs::{
     BlobSource, SafeDir, StageLocation, UnignoredPutMode, apply_delta_disk_with, read_dir_raw,
     remove_tree_force_in,
@@ -24,8 +21,7 @@ use lenrek::kernel::{
     is_protected, matches_prefix, normalize_rel_path,
 };
 use lenrek::sandbox::{
-    ConfinedOutput, ConfinedSpec, ProbeOutcome, ProbeReport, Profile, SandboxExecConfig,
-    new_run_tmp, run_confined_captured, run_probes_with,
+    ConfinedOutput, ProbeOutcome, ProbeReport, SandboxExecConfig, new_run_tmp, run_probes_with,
 };
 use regex::RegexBuilder;
 use rustix::fs::{
@@ -37,13 +33,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
+use super::actor::{
+    ActorCommandRequest, ActorCommandRunner, ActorSandboxPolicy, LenrekActorRunner,
+    normalize_actor_cwd,
+};
 use super::{
     DEFAULT_GLOB_MAX_RESULTS, DEFAULT_GREP_MAX_MATCHES, DEFAULT_READ_FILE_MAX_LINES,
     MAX_COMMAND_TIMEOUT_SECS, MAX_GLOB_RESULTS, MAX_GREP_MATCHES, MAX_LIST_DIR_ENTRIES,
     MAX_READ_FILE_LINES, MAX_READ_FILE_OUTPUT_BYTES, ProbeOutcomePreview, ReadFileSnapshot,
-    SandboxExecPaths, ToolResult, WorkspaceError, is_universally_denied_write_path,
-    map_lenrek_error, normalize_dir_path, normalize_file_path, opt_bool, opt_str, opt_usize,
-    req_str,
+    SandboxExecPaths, ToolResult, WorkspaceConfig, WorkspaceError,
+    is_universally_denied_write_path, map_lenrek_error, normalize_dir_path, normalize_file_path,
+    opt_bool, opt_str, opt_u64, opt_usize, req_str,
 };
 
 const MAX_GITIGNORE_BYTES: usize = 1024 * 1024;
@@ -1764,7 +1764,7 @@ pub fn clean_denied_paths_in_shadow(
     Ok(cleaned.into_iter().collect())
 }
 
-fn collect_existing_git_paths(w_prime: &Path) -> Vec<String> {
+pub(crate) fn collect_existing_git_paths(w_prime: &Path) -> Vec<String> {
     let Ok(root) = SafeDir::open_root(w_prime) else {
         return Vec::new();
     };
@@ -1812,6 +1812,75 @@ fn collect_existing_git_paths(w_prime: &Path) -> Vec<String> {
     found
 }
 
+pub(crate) struct PreparedRunCommand<'a> {
+    pub(crate) command: &'a str,
+    pub(crate) cwd: Option<String>,
+}
+
+pub(crate) fn parse_run_command_preflight<'a>(
+    args: &'a Value,
+    execution_mode: ExecutionMode,
+) -> Result<PreparedRunCommand<'a>, WorkspaceError> {
+    let command = req_str(args, "command")?;
+    if command.trim().is_empty() {
+        return Err(WorkspaceError::InvalidArguments(
+            "command must be non-empty".to_string(),
+        ));
+    }
+    let cwd = normalize_actor_cwd(opt_str(args, "cwd")?)?;
+    if execution_mode == ExecutionMode::ReadOnly {
+        return Err(WorkspaceError::ReadOnlyMode);
+    }
+    Ok(PreparedRunCommand { command, cwd })
+}
+
+pub(crate) fn resolve_run_command_approval_and_timeout(
+    args: &Value,
+    execution_mode: ExecutionMode,
+    config: &WorkspaceConfig,
+    command_approved: bool,
+) -> Result<u64, WorkspaceError> {
+    if execution_mode == ExecutionMode::Ask && !command_approved {
+        return Err(WorkspaceError::ApprovalRequired(
+            "run_command requires user approval in ask mode".to_string(),
+        ));
+    }
+    let max_timeout = config.actor_sandbox.effective_max_command_timeout_secs();
+    Ok(opt_u64(args, "timeout_secs")?
+        .unwrap_or(config.default_command_timeout_secs)
+        .clamp(1, max_timeout))
+}
+
+pub(crate) struct ActorRunTarget<'a> {
+    pub(crate) ws_root: &'a Path,
+    pub(crate) w_prime: &'a Path,
+    pub(crate) law: &'a LawConfig,
+    pub(crate) ro_bind_protected: bool,
+}
+
+pub(crate) fn build_actor_command_request<'a>(
+    target: ActorRunTarget<'a>,
+    config: &'a WorkspaceConfig,
+    prepared: &'a PreparedRunCommand<'a>,
+    timeout_secs: u64,
+    cancel_fd: Option<BorrowedFd<'a>>,
+) -> ActorCommandRequest<'a> {
+    ActorCommandRequest {
+        ws_root: target.ws_root,
+        w_prime: target.w_prime,
+        law: target.law,
+        ro_bind_protected: target.ro_bind_protected,
+        policy: &config.actor_sandbox,
+        legacy_read_allow: &config.actor_read_allow,
+        legacy_cargo_home: config.actor_cargo_home.as_deref(),
+        exec_paths: &config.sandbox_exec,
+        command: prepared.command,
+        cwd: prepared.cwd.as_deref(),
+        timeout_secs,
+        cancel_fd,
+    }
+}
+
 /// Execute an untrusted shell command strictly under `Profile::Actor` (NEVER `Profile::ActorHost`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_confined_actor_command(
@@ -1826,188 +1895,25 @@ pub fn run_confined_actor_command(
     timeout_secs: u64,
     cancel_fd: Option<BorrowedFd<'_>>,
 ) -> Result<ConfinedOutput, WorkspaceError> {
-    let clamped_timeout = timeout_secs.clamp(1, MAX_COMMAND_TIMEOUT_SECS);
-    let canon_w_live = fs::canonicalize(ws_root).map_err(WorkspaceError::from)?;
-    let run_tmp = new_run_tmp(&canon_w_live).map_err(map_lenrek_error)?;
-    let run_tmp_safe = SafeDir::open_root(&run_tmp.path).map_err(map_lenrek_error)?;
-    let _home_dir = run_tmp_safe
-        .ensure_subdir("home", 0o700)
-        .map_err(map_lenrek_error)?;
-
-    let sandbox_home = run_tmp.path.join("home");
-    let cargo_target_dir = canon_w_live.join("target");
-    let host_path = std::env::var_os("PATH")
-        .and_then(|v| v.into_string().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
-
-    let mut argv = vec![
-        "env".to_string(),
-        "-i".to_string(),
-        format!("PATH={host_path}"),
-        format!("HOME={}", sandbox_home.display()),
-        format!("TMPDIR={}", run_tmp.path.display()),
-        format!("PWD={}", canon_w_live.display()),
-        format!("CARGO_TARGET_DIR={}", cargo_target_dir.display()),
-    ];
-    for var in ["TERM", "LANG", "LC_ALL"] {
-        if let Some(val) = std::env::var_os(var).and_then(|v| v.into_string().ok())
-            && !val.is_empty()
-        {
-            argv.push(format!("{var}={val}"));
-        }
-    }
-    let validated_actor_read_allow = validate_and_expand_actor_read_allow(
-        actor_read_allow,
-        std::env::var_os("HOME").as_deref(),
-    )?;
-    if let Some(ch) = resolve_allowed_cargo_home(actor_cargo_home, &validated_actor_read_allow) {
-        argv.push(format!("CARGO_HOME={}", ch.display()));
-    }
-    argv.push("/bin/sh".to_string());
-    argv.push("-c".to_string());
-    argv.push(command.to_string());
-
-    let mut effective_law = law.clone();
-    if ro_bind_protected {
-        for git_rel in collect_existing_git_paths(w_prime) {
-            if !effective_law.protect.iter().any(|p| p == &git_rel) {
-                effective_law.protect.push(git_rel);
-            }
-        }
-    }
-
-    let exec_cfg = SandboxExecConfig {
-        exec_arg: exec_paths.exec_arg.clone(),
-        init_arg: exec_paths.init_arg.clone(),
-        ro_bind_protected,
-        actor_read_allow: validated_actor_read_allow,
+    let policy = ActorSandboxPolicy {
+        max_command_timeout_secs: MAX_COMMAND_TIMEOUT_SECS,
+        ..ActorSandboxPolicy::default()
     };
-    let spec = ConfinedSpec {
-        ws_path: &canon_w_live,
+    let clamped_timeout = timeout_secs.clamp(1, policy.effective_max_command_timeout_secs());
+    LenrekActorRunner.run(&ActorCommandRequest {
+        ws_root,
         w_prime,
-        run_tmp: &run_tmp.path,
-        profile: Profile::Actor,
-        law: &effective_law,
-        argv: &argv,
-        exec_cfg: &exec_cfg,
-        timeout_secs: Some(clamped_timeout),
-    };
-
-    match &exec_paths.helper_exe {
-        None => run_confined_captured(&spec, cancel_fd).map_err(map_lenrek_error),
-        #[cfg(test)]
-        Some(helper) => test_helper::run_confined_via_helper(helper, &spec, cancel_fd),
-        #[cfg(not(test))]
-        Some(_) => Err(WorkspaceError::Sandbox(
-            "external sandbox helper binary is only supported in unit tests".to_string(),
-        )),
-    }
-}
-
-fn path_has_parent_or_nul(p: &Path) -> bool {
-    p.as_os_str().as_bytes().contains(&b'\0')
-        || p.components().any(|c| matches!(c, Component::ParentDir))
-}
-
-fn resolve_allowed_cargo_home(
-    explicit: Option<&Path>,
-    actor_read_allow: &[PathBuf],
-) -> Option<PathBuf> {
-    let env_ch = std::env::var_os("CARGO_HOME");
-    let env_home = std::env::var_os("HOME");
-    resolve_allowed_cargo_home_from_env(
-        explicit,
-        actor_read_allow,
-        env_ch.as_deref(),
-        env_home.as_deref(),
-    )
-}
-
-fn resolve_allowed_cargo_home_from_env(
-    explicit: Option<&Path>,
-    actor_read_allow: &[PathBuf],
-    env_cargo_home: Option<&OsStr>,
-    env_home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        if !p.is_absolute() || path_has_parent_or_nul(p) {
-            return None;
-        }
-        return fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf()));
-    }
-    let env_ch = env_cargo_home
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && !path_has_parent_or_nul(p))?;
-    let home = env_home
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && !path_has_parent_or_nul(p));
-    for allow in actor_read_allow {
-        let Some(exp) = expand_allow_tilde(allow, home.as_deref()) else {
-            continue;
-        };
-        if path_has_parent_or_nul(&exp) {
-            continue;
-        }
-        if !(env_ch == exp || env_ch.starts_with(&exp)) {
-            continue;
-        }
-        if let (Ok(canon_ch), Ok(canon_exp)) = (fs::canonicalize(&env_ch), fs::canonicalize(&exp)) {
-            if canon_ch == canon_exp || canon_ch.starts_with(&canon_exp) {
-                return Some(canon_ch);
-            }
-        } else if exp.symlink_metadata().is_err() {
-            return Some(env_ch);
-        }
-    }
-    None
-}
-
-fn validate_and_expand_actor_read_allow(
-    entries: &[PathBuf],
-    env_home: Option<&OsStr>,
-) -> Result<Vec<PathBuf>, WorkspaceError> {
-    let home = env_home
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && !path_has_parent_or_nul(p));
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if path_has_parent_or_nul(entry) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "actor_read_allow entry `{}` contains forbidden `..` or NUL",
-                entry.display()
-            )));
-        }
-        let Some(exp) = expand_allow_tilde(entry, home.as_deref()) else {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "actor_read_allow entry `{}` must be an absolute path or `~/...` with valid HOME",
-                entry.display()
-            )));
-        };
-        if path_has_parent_or_nul(&exp) {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "expanded actor_read_allow entry `{}` contains forbidden `..` or NUL",
-                exp.display()
-            )));
-        }
-        out.push(exp);
-    }
-    Ok(out)
-}
-
-fn expand_allow_tilde(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let s = p.to_str()?;
-    if let Some(rest) = s.strip_prefix("~/") {
-        if rest.is_empty() {
-            return None;
-        }
-        let h = home?;
-        if h.is_absolute() {
-            return Some(h.join(rest));
-        }
-        return None;
-    }
-    p.is_absolute().then(|| p.to_path_buf())
+        law,
+        ro_bind_protected,
+        policy: &policy,
+        legacy_read_allow: actor_read_allow,
+        legacy_cargo_home: actor_cargo_home,
+        exec_paths,
+        command,
+        cwd: None,
+        timeout_secs: clamped_timeout,
+        cancel_fd,
+    })
 }
 
 /// Run workspace `[[invariant]]` probes strictly under `Profile::Probe` after `AuthorizedLaw`.
@@ -2025,6 +1931,9 @@ pub fn run_probes_confined(
         init_arg: exec_paths.init_arg.clone(),
         ro_bind_protected: false,
         actor_read_allow: Vec::new(),
+        actor_allow_network: false,
+        actor_rw_allow: Vec::new(),
+        ro_bind_from_live: Vec::new(),
     };
     match &exec_paths.helper_exe {
         None => run_probes_with(
@@ -2063,7 +1972,7 @@ pub fn probe_outcomes_to_preview(outcomes: &[ProbeOutcome]) -> Vec<ProbeOutcomeP
 }
 
 #[cfg(test)]
-mod test_helper {
+pub(crate) mod test_helper {
     use std::collections::{BTreeSet, VecDeque};
     use std::ffi::OsString;
     use std::fs;
@@ -2083,7 +1992,7 @@ mod test_helper {
     use rustix::event::{PollFd, PollFlags, Timespec};
     use rustix::fs::OFlags;
     use rustix::io::Errno;
-    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 
     use super::super::{SandboxExecPaths, WorkspaceError, map_lenrek_error};
 
@@ -2111,6 +2020,9 @@ mod test_helper {
             init_arg: exec_paths.init_arg.clone(),
             ro_bind_protected: false,
             actor_read_allow: Vec::new(),
+            actor_allow_network: false,
+            actor_rw_allow: Vec::new(),
+            ro_bind_from_live: Vec::new(),
         };
 
         for inv in &spec.invariant {
@@ -2181,7 +2093,17 @@ mod test_helper {
         Ok(minimal)
     }
 
-    pub(super) fn run_confined_via_helper(
+    fn kill_child_for_profile(child: &mut std::process::Child, profile: Profile) {
+        if profile == Profile::ActorHost {
+            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        }
+        let _ = child.kill();
+        if profile == Profile::ActorHost {
+            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        }
+    }
+
+    pub(crate) fn run_confined_via_helper(
         helper: &Path,
         spec: &ConfinedSpec<'_>,
         cancel_fd: Option<BorrowedFd<'_>>,
@@ -2211,11 +2133,7 @@ mod test_helper {
         let prof_str = match spec.profile {
             Profile::Probe => "probe",
             Profile::Actor => "actor",
-            Profile::ActorHost => {
-                return Err(WorkspaceError::Sandbox(
-                    "Profile::ActorHost is forbidden".to_string(),
-                ));
-            }
+            Profile::ActorHost => "actor-host",
         };
         let mut cmd = Command::new(helper);
         cmd.arg(&spec.exec_cfg.exec_arg)
@@ -2246,25 +2164,37 @@ mod test_helper {
                     cmd.arg("--ro-bind").arg(rel);
                 }
             }
-            for arp in &spec.exec_cfg.actor_read_allow {
-                cmd.arg("--actor-read").arg(arp);
+            for rel in &spec.exec_cfg.ro_bind_from_live {
+                cmd.arg("--ro-live").arg(rel);
+            }
+            if spec.profile == Profile::Actor {
+                for arp in &spec.exec_cfg.actor_read_allow {
+                    cmd.arg("--actor-read").arg(arp);
+                }
+                for arw in &spec.exec_cfg.actor_rw_allow {
+                    cmd.arg("--actor-rw").arg(arw);
+                }
+                if spec.exec_cfg.actor_allow_network {
+                    cmd.arg("--actor-net");
+                }
             }
         }
         cmd.arg("--status-stdin").arg("--").args(spec.argv);
 
-        const SAFE_VARS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ"];
-        let clean_env: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(k, _)| {
-                let ks = k.to_string_lossy();
-                SAFE_VARS.contains(&ks.as_ref())
-                    || ks.starts_with("LC_")
-                    || (spec.profile == Profile::Probe
-                        && spec.law.env_allow.iter().any(|a| a == &ks))
-            })
-            .collect();
-        cmd.env_clear()
-            .envs(clean_env)
-            .stdin(Stdio::from(status_w))
+        if spec.profile != Profile::ActorHost {
+            const SAFE_VARS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ"];
+            let clean_env: Vec<(OsString, OsString)> = std::env::vars_os()
+                .filter(|(k, _)| {
+                    let ks = k.to_string_lossy();
+                    SAFE_VARS.contains(&ks.as_ref())
+                        || ks.starts_with("LC_")
+                        || (spec.profile == Profile::Probe
+                            && spec.law.env_allow.iter().any(|a| a == &ks))
+                })
+                .collect();
+            cmd.env_clear().envs(clean_env);
+        }
+        cmd.stdin(Stdio::from(status_w))
             .stdout(Stdio::from(stdout_w))
             .stderr(Stdio::from(stderr_w));
 
@@ -2275,11 +2205,14 @@ mod test_helper {
         let deadline = Instant::now().checked_add(Duration::from_secs(timeout_secs));
         let mut pipes = HelperPipes::new(status_r, stdout_r, stderr_r);
         let mut child_status: Option<ExitStatus> = None;
+        let mut actor_host_child_exited = false;
         let mut timed_out = false;
         let mut cancelled = false;
 
         while pipes.any_open() || child_status.is_none() {
-            if child_status.is_none()
+            let can_reap = spec.profile != Profile::ActorHost || !pipes.any_open();
+            if can_reap
+                && child_status.is_none()
                 && let Some(st) = child.try_wait().map_err(WorkspaceError::from)?
             {
                 child_status = Some(st);
@@ -2291,7 +2224,7 @@ mod test_helper {
                 && Instant::now() >= d
             {
                 timed_out = true;
-                let _ = child.kill();
+                kill_child_for_profile(&mut child, spec.profile);
                 if child_status.is_none() {
                     child_status = Some(child.wait().map_err(WorkspaceError::from)?);
                 }
@@ -2303,6 +2236,7 @@ mod test_helper {
             let mut tags = Vec::with_capacity(5);
             pipes.push_poll_fds(&mut pfds, &mut tags);
             if child_status.is_none()
+                && !actor_host_child_exited
                 && let Some(ref pfd) = pidfd
             {
                 pfds.push(PollFd::new(pfd, PollFlags::IN));
@@ -2314,7 +2248,16 @@ mod test_helper {
             }
 
             let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let ts = rem.map(|d| {
+            let needs_poll_fallback = child_status.is_none()
+                && (pidfd.is_none() || actor_host_child_exited)
+                && !pipes.any_open();
+            let poll_dur = match (rem, needs_poll_fallback) {
+                (Some(r), true) => Some(r.min(Duration::from_millis(25))),
+                (Some(r), false) => Some(r),
+                (None, true) => Some(Duration::from_millis(25)),
+                (None, false) => None,
+            };
+            let ts = poll_dur.map(|d| {
                 Timespec::try_from(d).unwrap_or(Timespec {
                     tv_sec: i64::MAX,
                     tv_nsec: 0,
@@ -2324,7 +2267,7 @@ mod test_helper {
                 Ok(_) => {}
                 Err(Errno::INTR) => continue,
                 Err(e) => {
-                    let _ = child.kill();
+                    kill_child_for_profile(&mut child, spec.profile);
                     let _ = child.wait();
                     return Err(WorkspaceError::Io(format!("poll sandbox child: {e}")));
                 }
@@ -2348,7 +2291,7 @@ mod test_helper {
             drop(pfds);
             if cancel_ready {
                 cancelled = true;
-                let _ = child.kill();
+                kill_child_for_profile(&mut child, spec.profile);
                 if child_status.is_none() {
                     child_status = Some(child.wait().map_err(WorkspaceError::from)?);
                 }
@@ -2357,7 +2300,11 @@ mod test_helper {
             }
             pipes.drain_all()?;
             if pidfd_ready && child_status.is_none() {
-                child_status = child.try_wait().map_err(WorkspaceError::from)?;
+                if spec.profile == Profile::ActorHost && pipes.any_open() {
+                    actor_host_child_exited = true;
+                } else {
+                    child_status = child.try_wait().map_err(WorkspaceError::from)?;
+                }
             }
         }
 
@@ -2365,7 +2312,7 @@ mod test_helper {
             Some(st) => st,
             None => child.wait().map_err(WorkspaceError::from)?,
         };
-        if !cancelled && st.code() == Some(124) {
+        if !cancelled && spec.profile != Profile::ActorHost && st.code() == Some(124) {
             timed_out = true;
         }
         let (status_buf, stdout, stderr) = pipes.finish();
@@ -2591,6 +2538,7 @@ mod test_helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -2920,86 +2868,6 @@ mod tests {
     }
 
     #[test]
-    fn cargo_home_resolution_rejects_parent_traversal_and_symlink_escapes() {
-        let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let allowed_cargo = root.join("allowed/.cargo");
-        let secret_ssh = root.join("allowed/.ssh");
-        fs::create_dir_all(&allowed_cargo).unwrap();
-        fs::create_dir_all(&secret_ssh).unwrap();
-        symlink(&secret_ssh, allowed_cargo.join("escape_link")).unwrap();
-
-        let allow_list = vec![allowed_cargo.clone()];
-
-        // 1. `..` traversal in CARGO_HOME must be rejected
-        let traversal = allowed_cargo.join("../.ssh");
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                None,
-                &allow_list,
-                Some(traversal.as_os_str()),
-                Some(root.as_os_str()),
-            ),
-            None
-        );
-
-        // 2. Symlink escape inside allowed prefix must be rejected after canonicalization
-        let sym_escape = allowed_cargo.join("escape_link");
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                None,
-                &allow_list,
-                Some(sym_escape.as_os_str()),
-                Some(root.as_os_str()),
-            ),
-            None
-        );
-
-        // 3. `..` in actor_read_allow entry must be rejected
-        let bad_allow = vec![allowed_cargo.join("../.ssh")];
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                None,
-                &bad_allow,
-                Some(secret_ssh.as_os_str()),
-                Some(root.as_os_str()),
-            ),
-            None
-        );
-
-        // 4. Valid path under allowed prefix succeeds
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                None,
-                &allow_list,
-                Some(allowed_cargo.as_os_str()),
-                Some(root.as_os_str()),
-            ),
-            Some(allowed_cargo.clone())
-        );
-
-        // 5. Explicit CARGO_HOME with `..` is rejected; valid explicit succeeds
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                Some(&traversal),
-                &allow_list,
-                None,
-                Some(root.as_os_str()),
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_allowed_cargo_home_from_env(
-                Some(&allowed_cargo),
-                &allow_list,
-                None,
-                Some(root.as_os_str()),
-            ),
-            Some(allowed_cargo)
-        );
-    }
-
-    #[test]
     fn list_dir_reports_entry_kinds_hidden_filter_and_grep_handles_regex() {
         let tmp = TempDir::new().unwrap();
         let root_path = fs::canonicalize(tmp.path()).unwrap();
@@ -3051,20 +2919,5 @@ mod tests {
             read_file_safe_with_limit(&root, &json!({"path": "alpha.txt"}), None, 4).unwrap();
         let capped_v: Value = serde_json::from_str(&capped_read.output_for_api).unwrap();
         assert!(capped_v["content"].as_str().unwrap().len() <= 4);
-
-        let home_dir = root_path.join("home_test");
-        let expanded = validate_and_expand_actor_read_allow(
-            &[PathBuf::from("~/.cargo/bin")],
-            Some(home_dir.as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(expanded, vec![home_dir.join(".cargo/bin")]);
-        assert!(
-            validate_and_expand_actor_read_allow(
-                &[PathBuf::from("~/../.ssh")],
-                Some(home_dir.as_os_str()),
-            )
-            .is_err()
-        );
     }
 }

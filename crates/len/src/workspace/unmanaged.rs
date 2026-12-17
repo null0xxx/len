@@ -14,9 +14,12 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use len_core::{ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState};
+use len_core::{
+    ActorSandboxMode, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
+};
 use lenrek::fs::{
     BlobSource, LEASE_CREATING_HEADER, SafeDir, UnignoredPutMode, lease_file_name, lock_exclusive,
     lock_shared_existing, materialize_tree_nosync, read_dir_raw, reap_dead_leased_dirs_in,
@@ -35,20 +38,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::actor::{ActorCommandRunner, LenrekActorRunner};
 use super::tools::{
-    apply_delta_safe, build_unified_diff_preview, clean_denied_paths_in_shadow,
-    compute_tree_fingerprint, confined_output_to_tool_result, delete_file_safe,
-    edit_file_safe_parsed, format_delta_summary, format_shadow_diff_result, glob_safe,
-    grep_safe_with_limit, list_dir_safe_with_limit, no_active_shadow_diff_result, parse_edit_args,
-    probe_safe_dir_file_meta, read_file_safe_with_limit, restore_tree_from_checkpoint,
-    run_confined_actor_command, select_stage_location, store_checkpoint_blobs, write_file_safe,
+    ActorRunTarget, apply_delta_safe, build_actor_command_request, build_unified_diff_preview,
+    clean_denied_paths_in_shadow, compute_tree_fingerprint, confined_output_to_tool_result,
+    delete_file_safe, edit_file_safe_parsed, format_delta_summary, format_shadow_diff_result,
+    glob_safe, grep_safe_with_limit, list_dir_safe_with_limit, no_active_shadow_diff_result,
+    parse_edit_args, parse_run_command_preflight, probe_safe_dir_file_meta,
+    read_file_safe_with_limit, resolve_run_command_approval_and_timeout,
+    restore_tree_from_checkpoint, select_stage_location, store_checkpoint_blobs, write_file_safe,
 };
 use super::{
     AmendStageOutput, CommitOutcome, ReadSet, RevertCommitOutcome, RevertStageOutput,
     StageGovernanceOutcome, StagedProposal, ToolContext, ToolResult, UnmanagedStorageRoots,
     Workspace, WorkspaceConfig, WorkspaceError, WorkspaceInspection,
     is_universally_denied_write_path, map_lenrek_error, normalize_dir_path, normalize_file_path,
-    opt_str, opt_u64, parse_tool_args, req_str,
+    opt_str, parse_tool_args, req_str,
 };
 
 const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by len.\n";
@@ -902,6 +907,7 @@ pub struct UnmanagedWorkspace {
     canon_root: PathBuf,
     ws_id: String,
     config: WorkspaceConfig,
+    actor_runner: Arc<dyn ActorCommandRunner>,
     ignore_law: LawConfig,
     read_set: ReadSet,
     active_shadow: Option<ActiveShadow>,
@@ -914,6 +920,14 @@ pub struct UnmanagedWorkspace {
 
 impl UnmanagedWorkspace {
     pub fn open(root: &Path, config: WorkspaceConfig) -> Result<Self, WorkspaceError> {
+        Self::open_with_runner(root, config, Arc::new(LenrekActorRunner))
+    }
+
+    pub fn open_with_runner(
+        root: &Path,
+        config: WorkspaceConfig,
+        actor_runner: Arc<dyn ActorCommandRunner>,
+    ) -> Result<Self, WorkspaceError> {
         validate_session_id(&config.session_id)?;
         let canon_root = fs::canonicalize(root).map_err(WorkspaceError::from)?;
         let _ = SafeDir::open_root(&canon_root).map_err(map_lenrek_error)?;
@@ -922,6 +936,7 @@ impl UnmanagedWorkspace {
             canon_root,
             ws_id,
             config,
+            actor_runner,
             ignore_law: unmanaged_ignore_law(),
             read_set: ReadSet::new(),
             active_shadow: None,
@@ -1387,24 +1402,15 @@ impl UnmanagedWorkspace {
         args: &Value,
         ctx: &ToolContext<'_>,
     ) -> Result<ToolResult, WorkspaceError> {
-        let cmd = req_str(args, "command")?;
-        if cmd.trim().is_empty() {
-            return Err(WorkspaceError::InvalidArguments(
-                "command must be non-empty".to_string(),
-            ));
-        }
-        if self.config.execution_mode == ExecutionMode::ReadOnly {
-            return Err(WorkspaceError::ReadOnlyMode);
-        }
-        if self.config.execution_mode == ExecutionMode::Ask && !ctx.command_approved {
-            return Err(WorkspaceError::ApprovalRequired(
-                "run_command requires user approval in ask mode".to_string(),
-            ));
-        }
-        let timeout_secs = opt_u64(args, "timeout_secs")?
-            .unwrap_or(self.config.default_command_timeout_secs)
-            .clamp(1, super::MAX_COMMAND_TIMEOUT_SECS);
+        let prepared = parse_run_command_preflight(args, self.config.execution_mode)?;
+        let timeout_secs = resolve_run_command_approval_and_timeout(
+            args,
+            self.config.execution_mode,
+            &self.config,
+            ctx.command_approved,
+        )?;
 
+        let shadow_was_none = self.active_shadow.is_none();
         let sid = self.ensure_shadow_and_checkpoint(ctx.turn_id)?;
         let (w_prime_path, before_tree) = {
             let sh = self
@@ -1418,18 +1424,27 @@ impl UnmanagedWorkspace {
             (sh.path.clone(), t)
         };
 
-        let out = run_confined_actor_command(
-            &self.canon_root,
-            &w_prime_path,
-            &self.ignore_law,
-            true,
-            &self.config.actor_read_allow,
-            self.config.actor_cargo_home.as_deref(),
-            &self.config.sandbox_exec,
-            cmd,
+        let req = build_actor_command_request(
+            ActorRunTarget {
+                ws_root: &self.canon_root,
+                w_prime: &w_prime_path,
+                law: &self.ignore_law,
+                ro_bind_protected: true,
+            },
+            &self.config,
+            &prepared,
             timeout_secs,
             ctx.cancel_fd,
-        )?;
+        );
+        let out = match self.actor_runner.run(&req) {
+            Ok(out) => out,
+            Err(err) => {
+                if shadow_was_none {
+                    let _ = self.rollback_turn(ctx.turn_id);
+                }
+                return Err(err);
+            }
+        };
 
         let sh = self
             .active_shadow
@@ -1488,6 +1503,14 @@ impl Workspace for UnmanagedWorkspace {
 
     fn set_execution_mode(&mut self, mode: ExecutionMode) {
         self.config.execution_mode = mode;
+    }
+
+    fn actor_sandbox_mode(&self) -> ActorSandboxMode {
+        self.config.actor_sandbox.mode
+    }
+
+    fn set_actor_sandbox_mode(&mut self, mode: ActorSandboxMode) {
+        self.config.actor_sandbox.mode = mode;
     }
 
     fn active_shadow_id(&self) -> Option<ShadowId> {
@@ -2069,6 +2092,7 @@ fn reap_in_target_stage_files(ws: &SafeDir, delta: &[DeltaEntry], prefix: &str) 
 
 #[cfg(test)]
 mod tests {
+    use super::super::tools::run_confined_actor_command;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
@@ -3224,5 +3248,102 @@ mod tests {
             "Turn 3 edit after unmanaged rollback_turn(2) failed: {}",
             t3.output_for_api
         );
+    }
+
+    #[test]
+    fn unmanaged_open_with_runner_and_real_kernel_ro_git_mount_stub_cleanup_and_cwd() {
+        use super::super::actor::{ActorSandboxPolicy, MockActorRunner};
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws_path = root.join("project");
+        fs::create_dir_all(ws_path.join(".git")).unwrap();
+        fs::write(ws_path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(ws_path.join("sub")).unwrap();
+        fs::write(ws_path.join("sub/file.txt"), "hello\n").unwrap();
+
+        let roots = UnmanagedStorageRoots {
+            xdg_cache_home: Some(root.join("cache")),
+            xdg_data_home: Some(root.join("data")),
+            home: Some(root.join("home")),
+            var_tmp_root: Some(root.join("var_tmp")),
+        };
+
+        // 1. MockActorRunner seam verification: mode getter/setter, cwd, timeout clamp
+        let mock_runner = Arc::new(MockActorRunner::new());
+        let mut mock_cfg = test_config(roots.clone());
+        mock_cfg.execution_mode = ExecutionMode::Auto;
+        mock_cfg.actor_sandbox = ActorSandboxPolicy {
+            mode: ActorSandboxMode::Confined,
+            max_command_timeout_secs: 750,
+            ..Default::default()
+        };
+        let mut mock_ws =
+            UnmanagedWorkspace::open_with_runner(&ws_path, mock_cfg, mock_runner.clone()).unwrap();
+        assert_eq!(mock_ws.actor_sandbox_mode(), ActorSandboxMode::Confined);
+        mock_ws.set_actor_sandbox_mode(ActorSandboxMode::Networked);
+        assert_eq!(mock_ws.actor_sandbox_mode(), ActorSandboxMode::Networked);
+
+        let mock_res = mock_ws.execute_tool(
+            "run_command",
+            r#"{"command":"pwd","cwd":"sub","timeout_secs":3000}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(mock_res.ok, "mock run_command failed: {mock_res:?}");
+        let recs = mock_runner.recorded();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].mode, ActorSandboxMode::Networked);
+        assert_eq!(recs[0].cwd.as_deref(), Some("sub"));
+        assert_eq!(recs[0].timeout_secs, 750);
+        assert_eq!(recs[0].ro_bind_from_live, vec![".git"]);
+
+        let missing_cwd = mock_ws.execute_tool(
+            "run_command",
+            r#"{"command":"pwd","cwd":"missing_subdir"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!missing_cwd.ok);
+        assert_eq!(missing_cwd.error_code.as_deref(), Some("invalid_arguments"));
+
+        // 2. Real-kernel LenrekActorRunner: RO .git mount from live W, cwd execution, and
+        //    stub cleanup BEFORE clean_denied_paths_in_shadow runs.
+        let mut real_cfg = test_config(roots);
+        real_cfg.execution_mode = ExecutionMode::Auto;
+        real_cfg.sandbox_exec.helper_exe = Some(PathBuf::from("lenrek"));
+        real_cfg.sandbox_exec.exec_arg = "__exec".to_string();
+        real_cfg.sandbox_exec.init_arg = "__exec-init".to_string();
+        let mut real_ws = UnmanagedWorkspace::open(&ws_path, real_cfg).unwrap();
+
+        let real_res = real_ws.execute_tool(
+            "run_command",
+            r#"{"command":"pwd && cat ../.git/HEAD && echo child_out > created.txt","cwd":"sub"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(
+            real_res.ok,
+            "real unmanaged run_command with RO .git mount failed: {}",
+            real_res.output_for_api
+        );
+        let parsed: Value = serde_json::from_str(&real_res.output_for_api).unwrap();
+        let stdout = parsed["stdout"].as_str().unwrap();
+        assert!(stdout.contains(&ws_path.join("sub").display().to_string()));
+        assert!(stdout.contains("ref: refs/heads/main"));
+
+        let sh_path = real_ws.active_shadow.as_ref().unwrap().path.clone();
+        assert!(sh_path.join("sub/created.txt").exists());
+        assert!(!sh_path.join(".git").exists());
+        assert!(!ws_path.join("sub/created.txt").exists());
     }
 }

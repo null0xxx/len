@@ -13,7 +13,9 @@ use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use len_core::{ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState};
+use len_core::{
+    ActorSandboxMode, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
+};
 use lenrek::fs::{
     BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, UnignoredPutMode, lock_shared_existing,
     materialize_tree_nosync, preflight_delta_disk,
@@ -32,21 +34,23 @@ use lenrek::store::{
 };
 use serde_json::{Value, json};
 
+use super::actor::{ActorCommandRunner, LenrekActorRunner};
 use super::tools::{
-    apply_delta_safe, build_unified_diff_preview, build_unified_diff_preview_with,
-    clean_denied_paths_in_shadow, compute_tree_fingerprint, confined_output_to_tool_result,
-    delete_file_safe, edit_file_safe_parsed, format_delta_summary, format_shadow_diff_result,
-    glob_safe, grep_safe_with_limit, list_dir_safe_with_limit, no_active_shadow_diff_result,
-    parse_edit_args, probe_outcomes_to_preview, probe_safe_dir_file_meta,
-    read_file_safe_with_limit, restore_tree_from_checkpoint, run_confined_actor_command,
-    run_probes_confined, select_stage_location, store_checkpoint_blobs, write_file_safe,
+    ActorRunTarget, apply_delta_safe, build_actor_command_request, build_unified_diff_preview,
+    build_unified_diff_preview_with, clean_denied_paths_in_shadow, compute_tree_fingerprint,
+    confined_output_to_tool_result, delete_file_safe, edit_file_safe_parsed, format_delta_summary,
+    format_shadow_diff_result, glob_safe, grep_safe_with_limit, list_dir_safe_with_limit,
+    no_active_shadow_diff_result, parse_edit_args, parse_run_command_preflight,
+    probe_outcomes_to_preview, probe_safe_dir_file_meta, read_file_safe_with_limit,
+    resolve_run_command_approval_and_timeout, restore_tree_from_checkpoint, run_probes_confined,
+    select_stage_location, store_checkpoint_blobs, write_file_safe,
 };
 use super::{
-    AmendStageOutput, CommitOutcome, InvariantPreview, LawAuthPreview, MAX_COMMAND_TIMEOUT_SECS,
-    ReadSet, RevertCommitOutcome, RevertStageOutput, ShadowStatus, StageGovernanceOutcome,
-    StagedProposal, ToolContext, ToolResult, Workspace, WorkspaceConfig, WorkspaceError,
-    WorkspaceInspection, inspect_workspace, is_universally_denied_write_path, map_lenrek_error,
-    normalize_dir_path, normalize_file_path, opt_str, opt_u64, parse_tool_args, req_str,
+    AmendStageOutput, CommitOutcome, InvariantPreview, LawAuthPreview, ReadSet,
+    RevertCommitOutcome, RevertStageOutput, ShadowStatus, StageGovernanceOutcome, StagedProposal,
+    ToolContext, ToolResult, Workspace, WorkspaceConfig, WorkspaceError, WorkspaceInspection,
+    inspect_workspace, is_universally_denied_write_path, map_lenrek_error, normalize_dir_path,
+    normalize_file_path, opt_str, parse_tool_args, req_str,
 };
 
 #[derive(Debug)]
@@ -106,10 +110,11 @@ struct ReadyGoverned {
     cfg_sha: String,
 }
 
-/// Governed workspace adapter wrapping upstream `lenrek` v0.4.0.
+/// Governed workspace adapter wrapping upstream `lenrek`.
 pub struct GovernedWorkspace {
     canon_root: PathBuf,
     config: WorkspaceConfig,
+    actor_runner: Arc<dyn ActorCommandRunner>,
     read_set: ReadSet,
     auth_cache: Option<CachedAuth>,
     amend_mode: bool,
@@ -122,6 +127,14 @@ pub struct GovernedWorkspace {
 
 impl GovernedWorkspace {
     pub fn open(root: &Path, config: WorkspaceConfig) -> Result<Self, WorkspaceError> {
+        Self::open_with_runner(root, config, Arc::new(LenrekActorRunner))
+    }
+
+    pub fn open_with_runner(
+        root: &Path,
+        config: WorkspaceConfig,
+        actor_runner: Arc<dyn ActorCommandRunner>,
+    ) -> Result<Self, WorkspaceError> {
         let canon_root = fs::canonicalize(root).map_err(WorkspaceError::from)?;
         let insp = inspect_workspace(&canon_root)?;
         if insp.state == WorkspaceState::Unmanaged {
@@ -130,6 +143,7 @@ impl GovernedWorkspace {
         Ok(Self {
             canon_root,
             config,
+            actor_runner,
             read_set: ReadSet::new(),
             auth_cache: None,
             amend_mode: false,
@@ -481,6 +495,31 @@ impl GovernedWorkspace {
         })
     }
 
+    fn restore_shadow_delta_from_cas(
+        &self,
+        sh_dir: &SafeDir,
+        objs: &SafeDir,
+        delta: &[DeltaEntry],
+        source_law: Option<&LawConfig>,
+        target_law: Option<&LawConfig>,
+    ) -> Result<(), WorkspaceError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let stage_tmp = new_run_tmp(&self.canon_root).map_err(map_lenrek_error)?;
+        let stage_dir = SafeDir::open_root(&stage_tmp.path).map_err(map_lenrek_error)?;
+        let stage_loc = select_stage_location(sh_dir, &stage_dir, ".len-restore")?;
+        apply_delta_safe(
+            sh_dir,
+            &BlobSource::Cas(objs),
+            stage_loc,
+            delta,
+            source_law,
+            target_law,
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )
+    }
+
     fn verify_and_restore_protected_post_actor(
         &self,
         sh: &ActiveShadow,
@@ -490,9 +529,6 @@ impl GovernedWorkspace {
             clean_denied_paths_in_shadow(&sh.dir, &sh.base_tree, Some(objs), &self.canon_root)?
                 .into_iter()
                 .collect();
-        let stage_tmp = new_run_tmp(&self.canon_root).map_err(map_lenrek_error)?;
-        let stage_dir = SafeDir::open_root(&stage_tmp.path).map_err(map_lenrek_error)?;
-        let stage_loc = select_stage_location(&sh.dir, &stage_dir, ".len-restore")?;
 
         // 1. Check `lenrek.toml` BEFORE scanning with `sh.base_law.law`.
         let expected_cfg = sh.base_tree.get(CONFIG_FILE).cloned();
@@ -512,14 +548,12 @@ impl GovernedWorkspace {
                     old: None,
                     new: Some(exp.clone()),
                 }];
-                apply_delta_safe(
+                self.restore_shadow_delta_from_cas(
                     &sh.dir,
-                    &BlobSource::Cas(objs),
-                    stage_loc,
+                    objs,
                     &restore_delta,
                     None,
                     Some(&sh.base_law.law),
-                    UnignoredPutMode::PreserveIfMatchingOrRestore,
                 )?;
             }
         }
@@ -537,14 +571,12 @@ impl GovernedWorkspace {
             for d in &restore_delta {
                 tampered_paths.insert(d.path.clone());
             }
-            apply_delta_safe(
+            self.restore_shadow_delta_from_cas(
                 &sh.dir,
-                &BlobSource::Cas(objs),
-                stage_loc,
+                objs,
                 &restore_delta,
                 Some(&sh.base_law.law),
                 Some(&sh.base_law.law),
-                UnignoredPutMode::PreserveIfMatchingOrRestore,
             )?;
         }
 
@@ -556,6 +588,61 @@ impl GovernedWorkspace {
             )));
         }
 
+        Ok(u2)
+    }
+
+    fn verify_and_restore_amend_post_actor(
+        &self,
+        sh: &ActiveShadow,
+        objs: &SafeDir,
+    ) -> Result<Tree, WorkspaceError> {
+        let denied =
+            clean_denied_paths_in_shadow(&sh.dir, &sh.base_tree, Some(objs), &self.canon_root)?;
+
+        // Scan W' with immutable base law C1 FIRST so unprotected World mutations are ALWAYS
+        // detected and CAS-restored even if the actor command deleted or corrupted `lenrek.toml`.
+        let u2_base = sh
+            .dir
+            .scan_tree(&sh.base_law.law)
+            .map_err(map_lenrek_error)?;
+        let (w1, _) = project(&sh.base_tree, &sh.base_law.law);
+        let (w2, _) = project(&u2_base, &sh.base_law.law);
+        if w1 != w2 {
+            // Restore modified World entries in /amend mode
+            let restore_delta = diff(&w2, &w1);
+            self.restore_shadow_delta_from_cas(
+                &sh.dir,
+                objs,
+                &restore_delta,
+                Some(&sh.base_law.law),
+                Some(&sh.base_law.law),
+            )?;
+            return Err(WorkspaceError::LawOrthogonalityViolation(
+                "actor modified unprotected World paths during /amend".to_string(),
+            ));
+        }
+
+        if !denied.is_empty() {
+            return Err(WorkspaceError::LawOrthogonalityViolation(format!(
+                "actor created or modified universally denied path(s) during /amend and was cleaned: {}",
+                denied.join(", ")
+            )));
+        }
+
+        let cfg2_bytes = sh
+            .dir
+            .read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)
+            .map_err(map_lenrek_error)?;
+        let cfg2_str = std::str::from_utf8(&cfg2_bytes)
+            .map_err(|_| WorkspaceError::InvalidLawConfig("non-UTF-8 lenrek.toml".to_string()))?;
+        let spec2 = parse_law_toml(cfg2_str)
+            .map_err(|e| WorkspaceError::InvalidLawConfig(e.to_string()))?;
+        let u2 = if spec2.law == sh.base_law.law {
+            u2_base
+        } else {
+            sh.dir.scan_tree(&spec2.law).map_err(map_lenrek_error)?
+        };
+        reject_actor_newly_unignored(&u2, &sh.base_law.law).map_err(map_lenrek_error)?;
         Ok(u2)
     }
 
@@ -685,12 +772,16 @@ impl GovernedWorkspace {
         if self.config.execution_mode == ExecutionMode::ReadOnly {
             return Err(WorkspaceError::ReadOnlyMode);
         }
-        if self.config.execution_mode == ExecutionMode::Shadow {
-            return Err(WorkspaceError::Rejected(
-                "commit_amend forbidden in shadow mode".to_string(),
+        let ready = self.require_ready_governed()?;
+        if let Some(sh) = &self.active_shadow
+            && (ready.base.head().node_hash != sh.base_head_hash
+                || ready.base.world_hash() != sh.base_world_hash
+                || ready.base.law_hash() != sh.base_law_hash)
+        {
+            return Err(WorkspaceError::CasConflict(
+                "repository HEAD changed since shadow creation".to_string(),
             ));
         }
-        let ready = self.require_ready_governed()?;
         let auth = self.get_or_mint_auth(&ready.base, &ready.live_law, &ready.cfg_sha)?;
         let has_store = self.config.execution_mode != ExecutionMode::Shadow;
 
@@ -881,30 +972,16 @@ impl GovernedWorkspace {
         args: &Value,
         ctx: &ToolContext<'_>,
     ) -> Result<ToolResult, WorkspaceError> {
-        let cmd = req_str(args, "command")?;
-        if cmd.trim().is_empty() {
-            return Err(WorkspaceError::InvalidArguments(
-                "command must be non-empty".to_string(),
-            ));
-        }
-        if self.config.execution_mode == ExecutionMode::ReadOnly {
-            return Err(WorkspaceError::ReadOnlyMode);
-        }
-        if self.config.execution_mode == ExecutionMode::Shadow {
-            return Err(WorkspaceError::Rejected(
-                "commit_amend forbidden in shadow mode".to_string(),
-            ));
-        }
+        let prepared = parse_run_command_preflight(args, self.config.execution_mode)?;
         let ready = self.require_ready_governed()?;
-        if self.config.execution_mode == ExecutionMode::Ask && !ctx.command_approved {
-            return Err(WorkspaceError::ApprovalRequired(
-                "run_command requires user approval in ask mode".to_string(),
-            ));
-        }
-        let timeout_secs = opt_u64(args, "timeout_secs")?
-            .unwrap_or(self.config.default_command_timeout_secs)
-            .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+        let timeout_secs = resolve_run_command_approval_and_timeout(
+            args,
+            self.config.execution_mode,
+            &self.config,
+            ctx.command_approved,
+        )?;
 
+        let shadow_was_none = self.active_shadow.is_none();
         let sid = self.ensure_shadow_and_checkpoint(ctx.turn_id)?;
         let (w_prime_path, before_tree, scan_law) = {
             let sh = self
@@ -916,18 +993,27 @@ impl GovernedWorkspace {
             (sh.path.clone(), t, law)
         };
 
-        let out = run_confined_actor_command(
-            &self.canon_root,
-            &w_prime_path,
-            &scan_law,
-            !self.amend_mode,
-            &self.config.actor_read_allow,
-            self.config.actor_cargo_home.as_deref(),
-            &self.config.sandbox_exec,
-            cmd,
+        let req = build_actor_command_request(
+            ActorRunTarget {
+                ws_root: &self.canon_root,
+                w_prime: &w_prime_path,
+                law: &scan_law,
+                ro_bind_protected: !self.amend_mode,
+            },
+            &self.config,
+            &prepared,
             timeout_secs,
             ctx.cancel_fd,
-        )?;
+        );
+        let out = match self.actor_runner.run(&req) {
+            Ok(out) => out,
+            Err(err) => {
+                if shadow_was_none {
+                    let _ = self.rollback_turn(ctx.turn_id);
+                }
+                return Err(err);
+            }
+        };
 
         let sh = self
             .active_shadow
@@ -936,51 +1022,7 @@ impl GovernedWorkspace {
         let after_tree = if !self.amend_mode {
             self.verify_and_restore_protected_post_actor(sh, &ready.objs)?
         } else {
-            let denied = clean_denied_paths_in_shadow(
-                &sh.dir,
-                &sh.base_tree,
-                Some(&ready.objs),
-                &self.canon_root,
-            )?;
-            let cfg2_bytes = sh
-                .dir
-                .read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)
-                .map_err(map_lenrek_error)?;
-            let cfg2_str = std::str::from_utf8(&cfg2_bytes).map_err(|_| {
-                WorkspaceError::InvalidLawConfig("non-UTF-8 lenrek.toml".to_string())
-            })?;
-            let spec2 = parse_law_toml(cfg2_str)
-                .map_err(|e| WorkspaceError::InvalidLawConfig(e.to_string()))?;
-            let u2 = sh.dir.scan_tree(&spec2.law).map_err(map_lenrek_error)?;
-            let (w1, _) = project(&sh.base_tree, &sh.base_law.law);
-            let (w2, _) = project(&u2, &sh.base_law.law);
-            if w1 != w2 {
-                // Restore modified World entries in /amend mode
-                let restore_delta = diff(&w2, &w1);
-                let stage_tmp = new_run_tmp(&self.canon_root).map_err(map_lenrek_error)?;
-                let stage_dir = SafeDir::open_root(&stage_tmp.path).map_err(map_lenrek_error)?;
-                let stage_loc = select_stage_location(&sh.dir, &stage_dir, ".len-restore")?;
-                apply_delta_safe(
-                    &sh.dir,
-                    &BlobSource::Cas(&ready.objs),
-                    stage_loc,
-                    &restore_delta,
-                    Some(&sh.base_law.law),
-                    Some(&sh.base_law.law),
-                    UnignoredPutMode::PreserveIfMatchingOrRestore,
-                )?;
-                return Err(WorkspaceError::LawOrthogonalityViolation(
-                    "actor modified unprotected World paths during /amend".to_string(),
-                ));
-            }
-            if !denied.is_empty() {
-                return Err(WorkspaceError::LawOrthogonalityViolation(format!(
-                    "actor created or modified universally denied path(s) during /amend and was cleaned: {}",
-                    denied.join(", ")
-                )));
-            }
-            reject_actor_newly_unignored(&u2, &sh.base_law.law).map_err(map_lenrek_error)?;
-            u2
+            self.verify_and_restore_amend_post_actor(sh, &ready.objs)?
         };
 
         let mutation_applied = after_tree != before_tree;
@@ -1023,6 +1065,14 @@ impl Workspace for GovernedWorkspace {
 
     fn set_execution_mode(&mut self, mode: ExecutionMode) {
         self.config.execution_mode = mode;
+    }
+
+    fn actor_sandbox_mode(&self) -> ActorSandboxMode {
+        self.config.actor_sandbox.mode
+    }
+
+    fn set_actor_sandbox_mode(&mut self, mode: ActorSandboxMode) {
+        self.config.actor_sandbox.mode = mode;
     }
 
     fn active_shadow_id(&self) -> Option<ShadowId> {
@@ -1692,9 +1742,6 @@ impl Workspace for GovernedWorkspace {
 
         let cleanup_newly_unignored =
             |sh_dir: &SafeDir, newly: &Tree, spec2: &LawSpec| -> Result<(), WorkspaceError> {
-                if newly.is_empty() {
-                    return Ok(());
-                }
                 let remove_delta: Delta = newly
                     .iter()
                     .map(|(k, v)| DeltaEntry {
@@ -1703,17 +1750,12 @@ impl Workspace for GovernedWorkspace {
                         new: None,
                     })
                     .collect();
-                let stage_tmp = new_run_tmp(&self.canon_root).map_err(map_lenrek_error)?;
-                let stage_dir = SafeDir::open_root(&stage_tmp.path).map_err(map_lenrek_error)?;
-                let stage_loc = select_stage_location(sh_dir, &stage_dir, ".len-restore")?;
-                apply_delta_safe(
+                self.restore_shadow_delta_from_cas(
                     sh_dir,
-                    &BlobSource::Cas(&ready.objs),
-                    stage_loc,
+                    &ready.objs,
                     &remove_delta,
                     Some(&spec2.law),
                     Some(&spec2.law),
-                    UnignoredPutMode::PreserveIfMatchingOrRestore,
                 )
             };
 
@@ -3222,6 +3264,379 @@ mod tests {
             t3.ok,
             "Turn 3 edit after rollback_turn(2) failed: {}",
             t3.output_for_api
+        );
+    }
+
+    #[test]
+    fn governed_shadow_mode_run_command_succeeds_and_runner_seam_enforces_mode_cwd_and_timeout() {
+        use super::super::actor::{ActorSandboxPolicy, MockActorRunner};
+        use lenrek::sandbox::CapturedStream;
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws_path = root.join("repo");
+        fs::create_dir_all(&ws_path).unwrap();
+        init_repo(&ws_path, &sample_law_toml_with_tests("[\"true\"]"), true);
+
+        let runner = Arc::new(MockActorRunner::with_handler(|req| {
+            fs::write(
+                req.w_prime.join("src/shadow_cmd.rs"),
+                "pub fn from_shadow() -> i32 { 7 }\n",
+            )
+            .unwrap();
+            Ok(lenrek::sandbox::ConfinedOutput {
+                exit_code: 0,
+                timed_out: false,
+                cancelled: false,
+                stdout: CapturedStream {
+                    head: b"ran in shadow\n".to_vec(),
+                    ..Default::default()
+                },
+                stderr: CapturedStream::default(),
+            })
+        }));
+
+        let mut cfg = test_cfg(ExecutionMode::Shadow);
+        cfg.trust_law = true;
+        cfg.actor_sandbox = ActorSandboxPolicy {
+            mode: ActorSandboxMode::Confined,
+            max_command_timeout_secs: 900,
+            ..Default::default()
+        };
+
+        let mut ws = GovernedWorkspace::open_with_runner(&ws_path, cfg, runner.clone()).unwrap();
+        assert_eq!(ws.actor_sandbox_mode(), ActorSandboxMode::Confined);
+
+        // 1. Regression test for fixed shadow-mode bug: run_command succeeds in ExecutionMode::Shadow
+        //    and leaves live workspace untouched while staging dry_run_only proposal.
+        let shadow_cmd = ws.execute_tool(
+            "run_command",
+            r#"{"command":"echo hi","cwd":"src","timeout_secs":5000}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: false,
+                cancel_fd: None,
+            },
+        );
+        assert!(
+            shadow_cmd.ok,
+            "run_command in ExecutionMode::Shadow must succeed: {}",
+            shadow_cmd.output_for_api
+        );
+        assert!(!ws_path.join("src/shadow_cmd.rs").exists());
+
+        let recs = runner.recorded();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].mode, ActorSandboxMode::Confined);
+        assert_eq!(recs[0].cwd.as_deref(), Some("src"));
+        assert_eq!(recs[0].timeout_secs, 900);
+
+        let StageGovernanceOutcome::ProposalStaged(prop) =
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!("expected ProposalStaged");
+        };
+        assert!(prop.dry_run_only);
+        assert!(
+            prop.diff_entries
+                .iter()
+                .any(|d| d.path == "src/shadow_cmd.rs")
+        );
+
+        // 2. set_actor_sandbox_mode propagates across Networked and Host tiers
+        ws.set_actor_sandbox_mode(ActorSandboxMode::Networked);
+        assert_eq!(ws.actor_sandbox_mode(), ActorSandboxMode::Networked);
+        assert!(
+            ws.execute_tool(
+                "run_command",
+                r#"{"command":"true"}"#,
+                &ToolContext {
+                    turn_id: TurnId::new(2),
+                    command_approved: false,
+                    cancel_fd: None,
+                },
+            )
+            .ok
+        );
+        ws.set_actor_sandbox_mode(ActorSandboxMode::Host);
+        assert_eq!(ws.actor_sandbox_mode(), ActorSandboxMode::Host);
+        assert!(
+            ws.execute_tool(
+                "run_command",
+                r#"{"command":"true"}"#,
+                &ToolContext {
+                    turn_id: TurnId::new(3),
+                    command_approved: false,
+                    cancel_fd: None,
+                },
+            )
+            .ok
+        );
+        let all_recs = runner.recorded();
+        assert_eq!(all_recs[1].mode, ActorSandboxMode::Networked);
+        assert_eq!(all_recs[2].mode, ActorSandboxMode::Host);
+
+        // 3. Invalid cwd is rejected cleanly before mutating shadow
+        let bad_cwd = ws.execute_tool(
+            "run_command",
+            r#"{"command":"true","cwd":"../escape"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(4),
+                command_approved: false,
+                cancel_fd: None,
+            },
+        );
+        assert!(!bad_cwd.ok);
+        assert_eq!(bad_cwd.error_code.as_deref(), Some("invalid_arguments"));
+
+        // 4. Real-kernel GovernedWorkspace::open in ExecutionMode::Shadow runs inside W' without mutating live W,
+        //    and check_invariants succeeds in ExecutionMode::Shadow without mutating live .lenrek/.
+        let shadow_inv_ws_path = root.join("shadow_inv_repo");
+        fs::create_dir_all(&shadow_inv_ws_path).unwrap();
+        init_repo(
+            &shadow_inv_ws_path,
+            &sample_law_toml_with_tests(
+                "[\"sh\", \"-c\", \"grep -q 'val() -> i32 { 42 }' src/lib.rs\"]",
+            ),
+            false,
+        );
+        let store_head_before =
+            fs::read_to_string(shadow_inv_ws_path.join(".lenrek/HEAD")).unwrap();
+
+        let mut real_shadow_cfg = test_cfg(ExecutionMode::Shadow);
+        real_shadow_cfg.trust_law = false;
+        let mut real_ws = GovernedWorkspace::open(&shadow_inv_ws_path, real_shadow_cfg).unwrap();
+
+        // Unauthorized check_invariants in Shadow mode still enforces Law Authorization first
+        let unauth_shadow_ci =
+            real_ws.execute_tool("check_invariants", "{}", &ToolContext::default());
+        assert!(!unauth_shadow_ci.ok);
+        assert_eq!(
+            unauth_shadow_ci.error_code.as_deref(),
+            Some("law_authorization_required")
+        );
+
+        real_ws.config.trust_law = true;
+        // check_invariants on live baseline (no active shadow yet) succeeds in Shadow mode
+        let live_shadow_ci =
+            real_ws.execute_tool("check_invariants", "{}", &ToolContext::default());
+        assert!(
+            live_shadow_ci.ok,
+            "check_invariants (baseline) in Shadow mode failed: {}",
+            live_shadow_ci.output_for_api
+        );
+        let live_ci_v: Value = serde_json::from_str(&live_shadow_ci.output_for_api).unwrap();
+        assert_eq!(live_ci_v["energy_before"], 10);
+        assert_eq!(live_ci_v["energy_after"], 10);
+        assert_eq!(live_ci_v["passed"], json!([]));
+        assert!(real_ws.active_shadow_id().is_none());
+
+        let real_shadow_cmd = real_ws.execute_tool(
+            "run_command",
+            r#"{"command":"echo 'pub fn val() -> i32 { 42 }' > lib.rs && echo kernel_shadow > real_shadow.rs","cwd":"src"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: false,
+                cancel_fd: None,
+            },
+        );
+        assert!(
+            real_shadow_cmd.ok,
+            "real-kernel shadow run_command failed: {}",
+            real_shadow_cmd.output_for_api
+        );
+        assert!(!shadow_inv_ws_path.join("src/real_shadow.rs").exists());
+        assert!(
+            real_ws
+                .active_shadow
+                .as_ref()
+                .unwrap()
+                .path
+                .join("src/real_shadow.rs")
+                .exists()
+        );
+
+        // check_invariants over active shadow in Shadow mode reflects W' (E: 10 -> 0) and leaves .lenrek/ untouched
+        let active_shadow_ci =
+            real_ws.execute_tool("check_invariants", "{}", &ToolContext::default());
+        assert!(
+            active_shadow_ci.ok,
+            "check_invariants (active shadow) in Shadow mode failed: {}",
+            active_shadow_ci.output_for_api
+        );
+        let active_ci_v: Value = serde_json::from_str(&active_shadow_ci.output_for_api).unwrap();
+        assert_eq!(active_ci_v["energy_before"], 10);
+        assert_eq!(active_ci_v["energy_after"], 0);
+        assert_eq!(active_ci_v["passed"], json!(["check"]));
+        assert_eq!(
+            fs::read_to_string(shadow_inv_ws_path.join(".lenrek/HEAD")).unwrap(),
+            store_head_before
+        );
+        assert!(!shadow_inv_ws_path.join(".lenrek/work").exists());
+        let snap = load_verified_snapshot(&shadow_inv_ws_path).unwrap();
+        assert_eq!(snap.4.baseline().head().after.energy, 10);
+    }
+
+    #[test]
+    fn governed_amend_post_actor_restores_world_files_even_when_lenrek_toml_corrupted_or_deleted() {
+        use super::super::actor::MockActorRunner;
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws_path = root.join("repo");
+        fs::create_dir_all(&ws_path).unwrap();
+        init_repo(&ws_path, &sample_law_toml_with_tests("[\"true\"]"), true);
+
+        let runner = Arc::new(MockActorRunner::with_handler(|req| {
+            match req.command {
+                "corrupt_and_mutate_world" => {
+                    fs::write(req.w_prime.join("lenrek.toml"), "not = [valid toml\n").unwrap();
+                    fs::write(
+                        req.w_prime.join("src/lib.rs"),
+                        "pub fn val() -> i32 { 999 }\n",
+                    )
+                    .unwrap();
+                    fs::write(req.w_prime.join("src/rogue.rs"), "pub fn r() {}\n").unwrap();
+                }
+                "delete_and_delete_world" => {
+                    fs::remove_file(req.w_prime.join("lenrek.toml")).unwrap();
+                    fs::remove_file(req.w_prime.join("src/lib.rs")).unwrap();
+                    fs::write(req.w_prime.join("src/extra.rs"), "pub fn e() {}\n").unwrap();
+                }
+                "delete_toml_only" => {
+                    fs::remove_file(req.w_prime.join("lenrek.toml")).unwrap();
+                }
+                _ => {}
+            }
+            Ok(lenrek::sandbox::ConfinedOutput {
+                exit_code: 0,
+                timed_out: false,
+                cancelled: false,
+                stdout: Default::default(),
+                stderr: Default::default(),
+            })
+        }));
+
+        let mut ws =
+            GovernedWorkspace::open_with_runner(&ws_path, test_cfg(ExecutionMode::Auto), runner)
+                .unwrap();
+        ws.enter_amend_mode().unwrap();
+
+        // 1. Corrupt lenrek.toml + modify/add World files -> World MUST be CAS-restored before error
+        let r1 = ws.execute_tool(
+            "run_command",
+            r#"{"command":"corrupt_and_mutate_world"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(1),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!r1.ok);
+        assert_eq!(
+            r1.error_code.as_deref(),
+            Some("law_orthogonality_violation")
+        );
+        let sh_path = ws.active_shadow.as_ref().unwrap().path.clone();
+        assert_eq!(
+            fs::read_to_string(sh_path.join("src/lib.rs")).unwrap(),
+            "pub fn val() -> i32 { 1 }\n"
+        );
+        assert!(!sh_path.join("src/rogue.rs").exists());
+
+        // 2. Delete lenrek.toml + delete/add World files -> World MUST be CAS-restored before error
+        let r2 = ws.execute_tool(
+            "run_command",
+            r#"{"command":"delete_and_delete_world"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(2),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!r2.ok);
+        assert_eq!(
+            r2.error_code.as_deref(),
+            Some("law_orthogonality_violation")
+        );
+        assert_eq!(
+            fs::read_to_string(sh_path.join("src/lib.rs")).unwrap(),
+            "pub fn val() -> i32 { 1 }\n"
+        );
+        assert!(!sh_path.join("src/extra.rs").exists());
+
+        // 3. Delete lenrek.toml without touching World -> still fails cleanly on missing lenrek.toml
+        ws.discard_shadow(ws.active_shadow_id().unwrap()).unwrap();
+        ws.enter_amend_mode().unwrap();
+        let r3 = ws.execute_tool(
+            "run_command",
+            r#"{"command":"delete_toml_only"}"#,
+            &ToolContext {
+                turn_id: TurnId::new(3),
+                command_approved: true,
+                cancel_fd: None,
+            },
+        );
+        assert!(!r3.ok);
+    }
+
+    #[test]
+    fn governed_check_invariants_rejects_external_head_drift_when_shadow_active() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws_path = root.join("repo");
+        fs::create_dir_all(&ws_path).unwrap();
+        init_repo(&ws_path, &sample_law_toml_with_tests("[\"true\"]"), true);
+
+        let mut cfg1 = test_cfg(ExecutionMode::Ask);
+        cfg1.trust_law = true;
+        let mut ws1 = GovernedWorkspace::open(&ws_path, cfg1).unwrap();
+        assert!(
+            ws1.execute_tool(
+                "write_file",
+                r#"{"path":"src/new.rs","content":"pub fn n() {}\n"}"#,
+                &ToolContext {
+                    turn_id: TurnId::new(1),
+                    ..Default::default()
+                },
+            )
+            .ok
+        );
+        let sid = ws1.active_shadow_id().expect("active shadow");
+
+        // Second workspace advances HEAD externally
+        let mut cfg2 = test_cfg(ExecutionMode::Ask);
+        cfg2.trust_law = true;
+        let mut ws2 = GovernedWorkspace::open(&ws_path, cfg2).unwrap();
+        assert!(
+            ws2.execute_tool(
+                "write_file",
+                r#"{"path":"src/lib.rs","content":"pub fn val() -> i32 { 77 }\n"}"#,
+                &ToolContext {
+                    turn_id: TurnId::new(1),
+                    ..Default::default()
+                },
+            )
+            .ok
+        );
+        let StageGovernanceOutcome::ProposalStaged(prop) =
+            ws2.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!("expected ProposalStaged");
+        };
+        ws2.commit_proposal(prop.proposal_id, "external head advance")
+            .unwrap();
+
+        // ws1 check_invariants must reject with cas_conflict while preserving shadow
+        let ci = ws1.execute_tool("check_invariants", "{}", &ToolContext::default());
+        assert!(!ci.ok);
+        assert_eq!(ci.error_code.as_deref(), Some("cas_conflict"));
+        assert_eq!(ws1.active_shadow_id(), Some(sid));
+
+        // ws2 without an active shadow succeeds against the new HEAD
+        assert!(
+            ws2.execute_tool("check_invariants", "{}", &ToolContext::default())
+                .ok
         );
     }
 }

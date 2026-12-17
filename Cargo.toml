@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/null0xxx/len"
 
 [workspace.dependencies]
-lenrek = { git = "https://github.com/null0xxx/lenrek.git", rev = "df9fd82076e799075da532c61ad7f6e59f3a74a2" }
+lenrek = { git = "https://github.com/null0xxx/lenrek.git", rev = "0ed45100cb174ddd00e2ac35656c5cbd41583f36" }
 toml = "0.8"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

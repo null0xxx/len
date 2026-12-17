@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 use len_core::{
-    CorePolicy, DEFAULT_SYSTEM_PROMPT, ExecutionMode, MAX_CONFIG_FILE_BYTES,
+    ActorSandboxMode, CorePolicy, DEFAULT_SYSTEM_PROMPT, ExecutionMode, MAX_CONFIG_FILE_BYTES,
     MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_CALLS_PER_TURN, NetworkPolicy, ReasoningHistoryPolicy,
     ThinkMode, WorkspaceState,
 };
@@ -466,6 +466,7 @@ impl AppConfig {
             system_prompt: system_prompt.to_string(),
             model: self.model.clone().unwrap_or_default(),
             execution_mode: self.execution_mode,
+            actor_sandbox_mode: ActorSandboxMode::default(),
             network_policy: self.network_policy,
             reasoning_history: self.generation.reasoning_history,
             think_mode: self.generation.think_mode,
