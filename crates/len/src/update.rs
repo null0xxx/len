@@ -2809,11 +2809,31 @@ mod tests {
     }
 
     fn write_test_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+        // Write and chmod the mock executable inside a single-threaded child process so
+        // the multithreaded `cargo test` process never holds an O_WRONLY fd to this inode
+        // across concurrent forks in sibling tests (which otherwise triggers Linux ETXTBSY).
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write test script");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(body.as_bytes())
+            .expect("write test script stdin");
+        let output = child.wait_with_output().expect("wait sh write test script");
+        assert!(
+            output.status.success(),
+            "write_test_script failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         path
     }
 

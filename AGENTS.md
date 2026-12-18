@@ -12,7 +12,7 @@
 ## Architecture & unwritten gotchas
 
 - **`#![no_std]` core & workspace `#![forbid(unsafe_code)]`:** Keep `crates/len-core` strictly `std`-free and `unsafe`-free using only the four permitted crates in `LAW.md` (Law II.1) and `docs/adr/0001-two-crate-sans-io-lenrek.md`; both crates forbid `unsafe` and use `rustix` / `lenrek` safe wrappers.
-- **`toml = "0.8"` & upstream `lenrek` pin:** Never use `toml = "1.x"` or a local path/fork for `lenrek`; `crates/len` pins upstream `lenrek` v0.4.0 and `toml = "0.8"` for TOML 1.0.0 and proof-chain parity (see `docs/adr/0001-two-crate-sans-io-lenrek.md`).
+- **`toml = "0.8"` & upstream `lenrek` pin:** Never use `toml = "1.x"` or a local path/fork for `lenrek`; `crates/len` pins upstream `lenrek` v0.5.0 and `toml = "0.8"` for TOML 1.0.0 and proof-chain parity (see `docs/adr/0001-two-crate-sans-io-lenrek.md`).
 - **Sync trampoline before Tokio init:** The `len` crate entrypoint (`fn main() -> ExitCode`, no `#[tokio::main]`) must dispatch `--internal-lenrek-exec` / `--internal-lenrek-init` before creating a Tokio runtime or parsing CLI flags so `PR_SET_PDEATHSIG` and sandbox re-exec stay single-threaded (see `LAW.md` Law IV.1).
 - **Zero default TLS, zero dotfiles, zero branding:** Keep `tls` off by default (`Cargo.lock` links zero TLS crates), never create `.len/` in any workspace (`.lenrek/` belongs solely to `lenrek`), and never hardcode backend vendors, model IDs, or host paths (see `LAW.md` Law I.1).
 
