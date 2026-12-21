@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "lenrek"
 version = "0.5.0"
-source = "git+https://github.com/null0xxx/lenrek.git?rev=0ed45100cb174ddd00e2ac35656c5cbd41583f36#0ed45100cb174ddd00e2ac35656c5cbd41583f36"
+source = "git+https://github.com/null0xxx/lenrek.git?rev=0c8f2ba06fb7233a00de3c6608a189fd378bb689#0c8f2ba06fb7233a00de3c6608a189fd378bb689"
 dependencies = [
  "landlock",
  "rustix",

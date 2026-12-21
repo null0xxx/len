@@ -1,5 +1,7 @@
 # Len and Lenrek integration, phase one
 
+The [approved specification](https://github.com/null0xxx/len/issues/5) extends the forked history below with a stacked history. Both are mandatory. The stacked case amends the WorldStep, then verifies the intermediate parent and Genesis after successive Len reversions.
+
 ## Intent
 
 Make the two repositories reproduce the same verified workspace result on Linux. A successful integration run must mean that the Rust library verified the expected complete workspace state and both the pinned CLI and independent Python verifier returned the exact expected public summary. The CLI shares Rust code with the library. Its 12-character fields are display prefixes, not full-state comparisons. Keep existing user commands, proof formats, permissions and default network behavior unchanged.

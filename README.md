@@ -21,7 +21,7 @@ The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest 
 | Crate | Purpose | Purity & Dependencies |
 |---|---|---|
 | [`crates/len-core`](crates/len-core) | `#![no_std]` + `alloc` Sans-I/O state machine, transcript/KV-cache manager, SSE codec, edit matcher, and grapheme composer | Depends **only** on `serde`, `serde_json`, `unicode-segmentation`, and `unicode-width`; zero `std::fs`/`net`/`process`/`env`/`HashMap`/`Instant` |
-| [`crates/len`](crates/len) | Native binary shell (`fn main() -> ExitCode` synchronous trampoline), `EngineDriver`, HTTP/SSE adapter, `Workspace` adapters, XDG JSONL store, CLI, and Ratatui TUI | Pins upstream `lenrek` `v0.5.0` and `toml = "0.8"` for TOML 1.0.0 and offline proof-chain parity |
+| [`crates/len`](crates/len) | Native binary shell (`fn main() -> ExitCode` synchronous trampoline), `EngineDriver`, HTTP/SSE adapter, `Workspace` adapters, XDG JSONL store, CLI, and Ratatui TUI | Pins upstream [Lenrek commit 0c8f2ba](https://github.com/null0xxx/lenrek/commit/0c8f2ba06fb7233a00de3c6608a189fd378bb689) (package 0.5.0) and `toml = "0.8"` for TOML 1.0.0 and offline proof-chain parity |
 
 Key structural guarantees:
 
@@ -321,11 +321,14 @@ Every change must pass all 4 gates in [`LAW.md`](LAW.md) (Law IV.4) and [`.githu
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo check --locked -p len-core --lib --target riscv64gc-unknown-none-elf
-cargo test --locked --workspace
-cargo test --locked --workspace
-lenrek status --trust-law   # -> EQUILIBRIUM (E=0) without creating .lenrek/
-cargo run --locked -p len -- doctor
+python3 .github/check_suite.py --local
 ```
+
+Use a clean Linux checkout and an unprivileged account with Python 3.11+, Git, user namespaces, Landlock, PTYs, and a second writable mount such as /dev/shm. The runner fetches the immutable upstream revision over HTTPS, verifies it against Cargo.lock and stages the CLI and Python verifier privately. It runs the whole suite twice per mask (0002 and 0022), checks equilibrium using that CLI, and runs doctor. CI uses one pass per mask. Review warnings separately. The model tests use a loopback mock.
+
+A mandatory pass compares the discovered names with the final libtest summary and requires every named scenario. Missing tools, skipped checks, unexpected output and missing or repeated checkpoints fail verification. `--self-test` checks only the runner. Ordinary Cargo runs may omit external checks when tools are unavailable. Equilibrium covers the configured invariants only.
+
+See [ADR-0004](docs/adr/0004-verified-lenrek-revision.md) for the dependency decision.
 
 ---
 
