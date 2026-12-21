@@ -4514,7 +4514,7 @@ mod tests {
 
     #[tokio::test]
     async fn subcommands_health_status_config_init_gc_and_offline_revert_work() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::private_tempdir();
         let xdg = XdgDirs {
             config_dir: tmp.path().join("cfg"),
             data_dir: tmp.path().join("data"),

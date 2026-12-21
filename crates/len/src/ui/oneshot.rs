@@ -3945,13 +3945,20 @@ mod tests {
     async fn shadow_mode_prints_unified_diff_to_stdout_probe_to_stderr_and_exits_3_on_nonzero_energy()
      {
         // 1. Real UnmanagedWorkspace shadow prints full unified diff without touching live disk
-        let tmp = TempDir::new().unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        let tmp = crate::private_tempdir();
         let ws_root = tmp.path().join("ws");
         let cache_home = tmp.path().join("cache");
         let data_home = tmp.path().join("data");
         std::fs::create_dir_all(&ws_root).unwrap();
-        std::fs::create_dir_all(&cache_home).unwrap();
-        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cache_home)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_home)
+            .unwrap();
         std::fs::write(ws_root.join("hello.txt"), "before\n").unwrap();
 
         let ws_cfg = WorkspaceConfig {

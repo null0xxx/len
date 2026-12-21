@@ -2107,7 +2107,8 @@ mod tests {
 
     #[test]
     fn unmanaged_xdg_fallbacks_and_var_tmp_verification_fail_closed() {
-        let tmp = TempDir::new().unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        let tmp = crate::private_tempdir();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws_id = "ws_test_01";
 
@@ -2132,7 +2133,7 @@ mod tests {
 
         // 2. Empty or relative XDG_CACHE_HOME falls back to $HOME/.cache (never relative path!)
         let home = root.join("home2");
-        fs::create_dir_all(&home).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
         let (_d2, p2) = resolve_unmanaged_shadow_ws_dir(
             ws_id,
             Some(&UnmanagedStorageRoots {
