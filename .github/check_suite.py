@@ -21,14 +21,24 @@ def inventory(log, discovery):
     targets = {}
     current = None
     finished = set()
+    summary = False
     for line in log.splitlines():
         heading = re.fullmatch(r"\s+(Running .+ \(.+\)|Doc-tests .+)", line)
         if heading:
+            summary = False
             current = heading[1]
             require(current not in targets, f"duplicate target {current}")
             targets[current] = set()
             continue
-        case = re.fullmatch(r"(.+): test" if discovery else r"test (.+) \.\.\. ok", line)
+        # Concurrent writes to stdout can split progress lines. libtest emits
+        # the complete list after every worker has finished with --show-output.
+        if not discovery and line == "successes:":
+            summary = True
+            targets[current].clear()
+            continue
+        if not discovery and not summary:
+            continue
+        case = re.fullmatch(r"(.+): test" if discovery else r"    (.+)", line)
         if case:
             require(current is not None, f"unattributed test {line}")
             require(case[1] not in targets[current], f"duplicate {line}")
@@ -84,7 +94,7 @@ def expect_rejection(fn, *args):
 def self_test():
     header = "    Running tests/example.rs (target/example)\n"
     expected = inventory(header + "case: test\n", True)
-    output = (header + "test case ... ok\n"
+    output = (header + "test case ... interleaved output\nok\nsuccesses:\n    case\n"
               "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
     marks = [f"LEN_EVIDENCE {name}\n" for name in sorted(REQUIRED)]
     complete = output + "".join(marks)
@@ -94,7 +104,7 @@ def self_test():
     expect_rejection(reconcile, expected, complete + "SKIPPING unavailable operation\n")
     expect_rejection(reconcile, expected, complete.replace("1 passed", "0 passed"))
     expect_rejection(reconcile, expected, complete.replace("0 ignored", "1 ignored"))
-    expect_rejection(reconcile, expected, complete.replace("case ... ok", "other ... ok"))
+    expect_rejection(reconcile, expected, complete.replace("    case", "    other"))
 
 
 def clean_revision():
