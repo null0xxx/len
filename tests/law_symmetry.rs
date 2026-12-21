@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -112,47 +112,7 @@ fn resolve_external_verify_py_from(
     None
 }
 
-fn resolve_external_verify_py() -> Option<PathBuf> {
-    resolve_external_verify_py_from(
-        &repo_root(),
-        std::env::var_os("LENREK_VERIFY_PY").as_deref(),
-        getuid().as_raw(),
-    )
-}
-
-fn assert_external_verify_py_if_present(ws_path: &Path) {
-    let (_ws, _objs, _nodes, chain, verified) =
-        load_verified_snapshot(ws_path).expect("load_verified_snapshot");
-    let Some(script) = resolve_external_verify_py() else {
-        return;
-    };
-    let mut py_cmd = Command::new("python3");
-    let path_env =
-        std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    let py_out = py_cmd
-        .env_clear()
-        .env("PATH", path_env)
-        .arg("-I")
-        .arg(&script)
-        .arg(ws_path)
-        .output()
-        .expect("run external verify.py");
-    assert!(
-        py_out.status.success(),
-        "verify.py ({}) failed: stdout={} stderr={}",
-        script.display(),
-        String::from_utf8_lossy(&py_out.stdout),
-        String::from_utf8_lossy(&py_out.stderr)
-    );
-    let py_stdout = String::from_utf8_lossy(&py_out.stdout);
-    eprintln!("verify.py output: {}", py_stdout.trim());
-    let head_prefix = &verified.baseline().head().node_hash[..12];
-    let expected_nodes = format!("VERIFIED {} nodes", chain.len());
-    assert!(
-        py_stdout.contains(&expected_nodes) && py_stdout.contains(head_prefix),
-        "unexpected verify.py output (expected `{expected_nodes}` and `{head_prefix}`): {py_stdout:?}"
-    );
-}
+mod governed_checks;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -167,6 +127,27 @@ fn len_bin() -> &'static str {
     env!("CARGO_BIN_EXE_len")
 }
 
+fn private_builder() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    builder
+}
+
+fn private_tempdir() -> io::Result<TempDir> {
+    private_builder().tempdir()
+}
+
+fn mount_identity(path: &Path) -> (u64, u64) {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let stat =
+        statx(CWD, path, AtFlags::empty(), StatxFlags::MNT_ID).expect("statx mount identity");
+    assert!(
+        StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID),
+        "cross_mount needs Linux STATX_MNT_ID"
+    );
+    (fs::metadata(path).unwrap().dev(), stat.stx_mnt_id)
+}
+
 struct IsolatedXdg {
     _tmp: TempDir,
     home: PathBuf,
@@ -178,17 +159,25 @@ struct IsolatedXdg {
 
 impl IsolatedXdg {
     fn new() -> Self {
-        let tmp = TempDir::new().expect("tempdir for isolated XDG");
-        Self::from_tempdir(tmp)
+        Self::from_tempdir(private_tempdir().expect("tempdir for isolated XDG"))
     }
 
-    fn new_cross_mount() -> Self {
-        let tmp = if Path::new("/var/tmp").is_dir() {
-            TempDir::new_in("/var/tmp").unwrap_or_else(|_| TempDir::new().expect("tempdir"))
-        } else {
-            TempDir::new().expect("tempdir")
-        };
-        Self::from_tempdir(tmp)
+    fn new_cross_mount(workspace: &Path) -> Option<Self> {
+        let source = mount_identity(workspace);
+        for base in ["/dev/shm", "/var/tmp", "/tmp"] {
+            if let Ok(tmp) = private_builder().tempdir_in(base) {
+                let target = mount_identity(tmp.path());
+                if source.0 != target.0 && source.1 != target.1 {
+                    return Some(Self::from_tempdir(tmp));
+                }
+            }
+        }
+        assert!(
+            !sandbox_required(),
+            "cross_mount requires a writable second device and mount for XDG staging, workspace={source:?}"
+        );
+        eprintln!("SKIPPING cross_mount: missing writable second device and mount");
+        None
     }
 
     fn from_tempdir(tmp: TempDir) -> Self {
@@ -199,7 +188,10 @@ impl IsolatedXdg {
         let cache = root.join("xdg_cache");
         let state = root.join("xdg_state");
         for dir in [&home, &config, &data, &cache, &state] {
-            fs::create_dir_all(dir).expect("create XDG dir");
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("create XDG dir");
         }
         Self {
             _tmp: tmp,
@@ -272,7 +264,28 @@ fn init_governed_repo(ws: &Path, law_toml: &str, energy: u64, passed: Vec<&str>)
     commit_admitted(ws, &ws_dir, &genesis, None).expect("commit genesis");
 }
 
+fn sandbox_required() -> bool {
+    std::env::var_os("LENREK_REQUIRED").as_deref() == Some(OsStr::new("1"))
+}
+
+#[track_caller]
 fn sandbox_ready() -> bool {
+    let ready = doctor_sandbox_ready();
+    if !ready {
+        eprintln!(
+            "{} sandbox scenario at {}: doctor did not report all prerequisites ok",
+            if sandbox_required() {
+                "RUNNING"
+            } else {
+                "SKIPPING"
+            },
+            std::panic::Location::caller()
+        );
+    }
+    ready || sandbox_required()
+}
+
+fn doctor_sandbox_ready() -> bool {
     let xdg = IsolatedXdg::new();
     let out = xdg
         .command()
@@ -288,6 +301,7 @@ fn sandbox_ready() -> bool {
     let Some(checks) = v.get("sandbox").and_then(Value::as_array) else {
         return false;
     };
+    eprintln!("sandbox doctor {}: {checks:?}", out.status);
     ["userns", "openat2", "landlock_v3"].iter().all(|req| {
         checks.iter().any(|c| {
             c.get("name").and_then(Value::as_str) == Some(*req)
@@ -4700,7 +4714,7 @@ async fn law_iii_governed_plain_chat_and_readonly_tools_zero_probes_zero_shadow(
     let (_ws_dir, _objs, _nodes, chain, _) =
         load_verified_snapshot(&ws_path).expect("snapshot still verifies");
     assert_eq!(chain.len(), 1);
-    assert_external_verify_py_if_present(&ws_path);
+    governed_checks::existing(&ws_path, &law_toml, governed_checks::Case::Readonly);
 }
 
 #[tokio::test]
@@ -4863,7 +4877,7 @@ async fn law_iii_run_command_actor_confinement_and_p_w_prime_restore() {
     }
     eprintln!("sandbox_ready=true: running confined Profile::Actor P(W') restore test");
 
-    let tmp = TempDir::new().expect("tmp");
+    let tmp = private_tempdir().expect("tmp");
     let root = fs::canonicalize(tmp.path()).expect("canon");
     let ws_path = root.join("repo");
     let outside_rw = root.join("outside_rw");
@@ -5015,13 +5029,16 @@ async fn law_iii_run_command_actor_confinement_and_p_w_prime_restore() {
     assert!(!ws_path.join(".git").exists());
     assert!(!ws_path.join(".len").exists());
     assert!(load_verified_snapshot(&ws_path).is_ok());
+    eprintln!("LEN_EVIDENCE confined_command");
 }
 
 #[test]
 fn law_iii_unmanaged_exdev_free_apply_and_cas_revert() {
-    let xdg = IsolatedXdg::new_cross_mount();
-    let ws_tmp = TempDir::new().expect("ws tmp");
+    let ws_tmp = private_tempdir().expect("ws tmp");
     let ws_root = fs::canonicalize(ws_tmp.path()).expect("canon ws");
+    let Some(xdg) = IsolatedXdg::new_cross_mount(&ws_root) else {
+        return;
+    };
     fs::write(ws_root.join("existing.txt"), "before\n").unwrap();
     fs::write(ws_root.join("old.txt"), "remove-me\n").unwrap();
 
@@ -5089,6 +5106,19 @@ fn law_iii_unmanaged_exdev_free_apply_and_cas_revert() {
             .unwrap()
             .starts_with("Signature: 8a477f597d28d172789f06886806bc55\n")
     );
+    let stage = xdg
+        .data
+        .join("len/undo")
+        .join(ws.workspace_id())
+        .join("tmp");
+    let source = mount_identity(&ws_root);
+    let target = mount_identity(&xdg.data);
+    assert_ne!(
+        source.0, target.0,
+        "a bind mount alone cannot demonstrate distinct devices"
+    );
+    assert_ne!(source.1, target.1);
+    eprintln!("cross_mount workspace (device, mount)={source:?} stage={target:?}");
     let committed = ws.commit_proposal(prop.proposal_id, "apply").unwrap();
     assert_eq!(committed.changed_files, 3);
     assert!(!ws_root.join(".lenrek").exists());
@@ -5103,6 +5133,7 @@ fn law_iii_unmanaged_exdev_free_apply_and_cas_revert() {
     );
     assert!(!ws_root.join("old.txt").exists());
 
+    assert_eq!(mount_identity(&stage), target);
     // Clean CAS revert restores original files and removes created.txt
     let rev1 = ws.stage_revert().unwrap();
     assert!(rev1.cas_drifted_paths.is_empty());
@@ -5176,12 +5207,16 @@ fn law_iii_unmanaged_exdev_free_apply_and_cas_revert() {
         fs::read_to_string(ws_root.join("existing.txt")).unwrap(),
         "before\n"
     );
+    assert_eq!(mount_identity(&stage), target);
+    assert!(!ws_root.join(".len").exists());
+    assert!(!ws_root.join(".lenrek").exists());
+    eprintln!("LEN_EVIDENCE cross_mount");
 }
 
 #[tokio::test]
 async fn law_iii_read_set_stale_file_read_drift_detection() {
     let xdg = IsolatedXdg::new();
-    let ws_tmp = TempDir::new().unwrap();
+    let ws_tmp = private_tempdir().unwrap();
     let ws_root = fs::canonicalize(ws_tmp.path()).unwrap();
     fs::write(ws_root.join("a.txt"), "original\n").unwrap();
 
@@ -5250,7 +5285,7 @@ async fn law_iii_read_set_stale_file_read_drift_detection() {
 
     // 4. Governed HEAD drift check (when sandbox is ready): advance HEAD via `len` binary WorldStep
     if sandbox_ready() {
-        let g_tmp = TempDir::new().unwrap();
+        let g_tmp = private_tempdir().unwrap();
         let g_root = fs::canonicalize(g_tmp.path()).unwrap();
         fs::create_dir_all(g_root.join("src")).unwrap();
         fs::write(g_root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
@@ -5316,6 +5351,7 @@ async fn law_iii_read_set_stale_file_read_drift_detection() {
         );
         assert!(!stale_head.ok);
         assert_eq!(stale_head.error_code.as_deref(), Some("stale_file_read"));
+        eprintln!("LEN_EVIDENCE head_drift");
     }
 }
 
@@ -5324,7 +5360,7 @@ async fn law_iii_headless_modes_shadow_ask_and_governed_auto_zero_to_zero() {
     let xdg = IsolatedXdg::new();
 
     // 1. Unmanaged --mode shadow (CollapseMode::Never): diff on stdout, shadow summary on stderr, live untouched
-    let u_tmp = TempDir::new().unwrap();
+    let u_tmp = private_tempdir().unwrap();
     let u_ws = fs::canonicalize(u_tmp.path()).unwrap();
     let u_shadow_srv = spawn_mock_server(|method, path, turn_idx| {
         chat_mock_reply(method, path, turn_idx, "m", |t| {
@@ -5403,7 +5439,7 @@ async fn law_iii_headless_modes_shadow_ask_and_governed_auto_zero_to_zero() {
 
     // 3. Governed --mode shadow (probe failure -> exit 3 with diff + probe summary) and --mode auto 0 -> 0 (exit 3)
     if sandbox_ready() {
-        let g_tmp = TempDir::new().unwrap();
+        let g_tmp = private_tempdir().unwrap();
         let g_root = fs::canonicalize(g_tmp.path()).unwrap();
 
         // 3a. Governed --mode shadow with failing probe -> diff on stdout, probe summary on stderr, EXIT_GATE (3)
@@ -5516,6 +5552,7 @@ async fn law_iii_headless_modes_shadow_ask_and_governed_auto_zero_to_zero() {
         assert_eq!(zz_v["exit_code"], i32::from(EXIT_GATE));
         assert_eq!(zz_v["error"]["code"], "zero_to_zero_confirmation_required");
         assert_eq!(zz_v["error"]["is_gate_error"], true);
+        eprintln!("LEN_EVIDENCE governed_headless");
     }
 }
 
@@ -5526,7 +5563,7 @@ async fn law_iii_positive_amend_law_step_proof_node_and_verify_py() {
         return;
     }
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let ws_path = root.join("amend_repo");
     fs::create_dir_all(ws_path.join("src")).unwrap();
@@ -5544,7 +5581,7 @@ async fn law_iii_positive_amend_law_step_proof_node_and_verify_py() {
         .unwrap()
         .trim()
         .to_string();
-    assert_external_verify_py_if_present(&ws_path);
+    governed_checks::existing(&ws_path, law_v1, governed_checks::Case::PtyGenesis);
 
     // 1. In-process /amend inverted write mask, stage_amend, and pre-probe decline gate
     let mut ws = GovernedWorkspace::open(
@@ -5760,7 +5797,8 @@ finally:
     assert_eq!(chain[1].after.energy, 0);
     assert_eq!(verified.baseline().head().node_hash, new_head);
 
-    assert_external_verify_py_if_present(&ws_path);
+    governed_checks::existing(&ws_path, law_v1, governed_checks::Case::PtyLaw);
+    eprintln!("LEN_EVIDENCE pty_amend");
 }
 
 // ============================================================================
@@ -6004,7 +6042,7 @@ async fn law_iv_governed_world_step_commit_and_external_verify_py() {
         return;
     }
 
-    let tmp = TempDir::new().expect("tmp");
+    let tmp = private_tempdir().expect("tmp");
     let root = fs::canonicalize(tmp.path()).expect("canon");
     let ws_path = root.join("governed_ws");
     fs::create_dir_all(ws_path.join("src")).unwrap();
@@ -6019,7 +6057,7 @@ async fn law_iv_governed_world_step_commit_and_external_verify_py() {
         .trim()
         .to_string();
 
-    assert_external_verify_py_if_present(&ws_path);
+    governed_checks::existing(&ws_path, law_toml, governed_checks::Case::WorldGenesis);
 
     let srv = spawn_mock_server(|method, path, turn_idx| {
         chat_mock_reply(method, path, turn_idx, "m", |t| {
@@ -6109,7 +6147,8 @@ async fn law_iv_governed_world_step_commit_and_external_verify_py() {
     assert_eq!(base.world_hash(), chain[1].w2);
     assert_eq!(base.law_hash(), chain[1].l2);
 
-    assert_external_verify_py_if_present(&ws_path);
+    governed_checks::existing(&ws_path, law_toml, governed_checks::Case::World);
+    eprintln!("LEN_EVIDENCE world_step");
 }
 
 #[tokio::test]
@@ -8362,7 +8401,7 @@ async fn law_iii_three_tier_actor_sandbox_mode_e2e() {
         return;
     }
 
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = private_tempdir().expect("tempdir");
     let root = fs::canonicalize(tmp.path()).expect("canonical root");
     let ws_path = root.join("ws");
     let allowed_rw = root.join("allowed_rw");
@@ -8622,6 +8661,7 @@ async fn law_iii_three_tier_actor_sandbox_mode_e2e() {
     }
 
     tcp_probe_task.abort();
+    eprintln!("LEN_EVIDENCE actor_modes");
 }
 
 #[tokio::test]
@@ -8631,7 +8671,7 @@ async fn law_iii_ro_git_mount_from_live_and_clean_shadow_e2e() {
         return;
     }
 
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = private_tempdir().expect("tempdir");
     let root = fs::canonicalize(tmp.path()).expect("canon root");
     let xdg = IsolatedXdg::new();
 
@@ -8776,11 +8816,12 @@ async fn law_iii_ro_git_mount_from_live_and_clean_shadow_e2e() {
         fs::read_to_string(direct_shadow.join("world.txt")).unwrap(),
         "keep\n"
     );
+    eprintln!("LEN_EVIDENCE ro_git");
 }
 
 #[tokio::test]
 async fn law_iii_untrusted_repo_lenrek_toml_never_escalates_actor_sandbox() {
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = private_tempdir().expect("tempdir");
     let root = fs::canonicalize(tmp.path()).expect("canon root");
     let host_ro = root.join("host_ro");
     let host_rw = root.join("host_rw");
@@ -8916,6 +8957,7 @@ async fn law_iii_untrusted_repo_lenrek_toml_never_escalates_actor_sandbox() {
             tools[2]
         );
         assert!(!host_rw.join("pwn.txt").exists());
+        eprintln!("LEN_EVIDENCE untrusted_policy");
     }
 
     // 2. Untrusted repo `lenrek.toml` with unknown `[sandbox]` / `actor_sandbox_mode` fields
