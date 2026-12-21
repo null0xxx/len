@@ -46,6 +46,7 @@ def inventory(log, discovery):
         if not discovery and line.startswith("test result:"):
             require(current is not None and current not in finished, f"unexpected result {line}")
             finished.add(current)
+            summary = False
             require(line.startswith(f"test result: ok. {len(targets[current])} passed;"),
                     f"count mismatch for {current}")
             require(re.fullmatch(
