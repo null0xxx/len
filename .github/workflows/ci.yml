@@ -44,18 +44,5 @@ jobs:
           fi
       - name: Enable unprivileged user namespaces on Ubuntu runner
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Install pinned lenrek CLI
-        run: cargo install --git https://github.com/null0xxx/lenrek.git --rev 0ed45100cb174ddd00e2ac35656c5cbd41583f36 --locked
-      - name: Run workspace test suite (pass 1)
-        run: cargo test --locked --workspace
-      - name: Run workspace test suite (pass 2)
-        run: cargo test --locked --workspace
-      - name: Verify self-equilibrium and len doctor without creating .lenrek/
-        run: |
-          out=$(lenrek status --trust-law)
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -qx 'EQUILIBRIUM (E=0)'
-          test ! -e .lenrek
-          cargo run --locked -p len -- doctor
-          test ! -e .lenrek
-          test ! -e .len
+      - name: Verify pinned tools, both test masks, equilibrium and doctor
+        run: python3 .github/check_suite.py
