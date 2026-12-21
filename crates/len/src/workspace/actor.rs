@@ -1249,8 +1249,51 @@ mod tests {
 
     use super::super::tools::clean_denied_paths_in_shadow;
 
+    const KERNEL_DONE: &str = "LEN_KERNEL_CHILD_COMPLETE";
+    const KERNEL_SKIP: &str = "SKIPPING kernel actor: helper or sandbox unavailable";
+
+    fn kernel_required() -> bool {
+        std::env::var_os("LENREK_REQUIRED").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
+    fn kernel_helper() -> PathBuf {
+        let path = std::env::var_os("LENREK_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "lenrek".into());
+        if kernel_required() {
+            use std::os::unix::fs::MetadataExt;
+            let uid = rustix::process::getuid().as_raw();
+            assert!(
+                path.is_absolute()
+                    && path.canonicalize().is_ok_and(|p| p == path)
+                    && path.symlink_metadata().is_ok_and(|m| {
+                        m.is_file() && m.uid() == uid && m.mode() & 0o6522 == 0o500
+                    })
+                    && path
+                        .parent()
+                        .and_then(|p| p.metadata().ok())
+                        .is_some_and(|m| m.uid() == uid && m.mode() & 0o777 == 0o700),
+                "kernel actor requires a trusted LENREK_BIN in a private directory"
+            );
+        }
+        path
+    }
+
+    fn kernel_completed(success: bool, stderr: &str) -> bool {
+        success && stderr.lines().filter(|line| *line == KERNEL_DONE).count() == 1
+    }
+
+    #[test]
+    fn kernel_child_requires_success_and_exact_completion() {
+        assert!(!kernel_completed(true, "running 0 tests"));
+        assert!(!kernel_completed(false, KERNEL_DONE));
+        assert!(!kernel_completed(true, KERNEL_SKIP));
+        assert!(!kernel_completed(true, "missing LEN_KERNEL_CHILD_COMPLETE"));
+        assert!(kernel_completed(true, KERNEL_DONE));
+    }
+
     fn kernel_sandbox_ready() -> bool {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::private_tempdir();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("ws");
         let wp = root.join("wp");
@@ -1258,7 +1301,7 @@ mod tests {
         fs::create_dir_all(&wp).unwrap();
         let policy = ActorSandboxPolicy::default();
         let exec_paths = SandboxExecPaths {
-            helper_exe: Some(PathBuf::from("lenrek")),
+            helper_exe: Some(kernel_helper()),
             exec_arg: "__exec".to_string(),
             init_arg: "__exec-init".to_string(),
         };
@@ -2356,21 +2399,30 @@ mod tests {
                 .env("RUSTFLAGS", "-C debuginfo=0")
                 .output()
                 .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !kernel_required()
+                && out.status.success()
+                && stderr.lines().any(|line| line == KERNEL_SKIP)
+            {
+                eprintln!("{KERNEL_SKIP}");
+                return;
+            }
             assert!(
-                out.status.success(),
-                "subprocess kernel test failed:\nstdout={}\nstderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                kernel_completed(out.status.success(), &stderr),
+                "kernel actor failed or did not complete: {}\nstdout={}\nstderr={stderr}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout)
             );
+            eprintln!("LEN_EVIDENCE kernel_actor");
             return;
         }
 
-        if !kernel_sandbox_ready() {
-            eprintln!("SKIPPING actor.rs kernel test: userns/openat2/landlock unavailable");
+        if !kernel_required() && !kernel_sandbox_ready() {
+            eprintln!("{KERNEL_SKIP}");
             return;
         }
 
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::private_tempdir();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("ws");
         let wp = root.join("wp");
@@ -2399,7 +2451,7 @@ mod tests {
             ..Default::default()
         };
         let exec_paths = SandboxExecPaths {
-            helper_exe: Some(PathBuf::from("lenrek")),
+            helper_exe: Some(kernel_helper()),
             exec_arg: "__exec".to_string(),
             init_arg: "__exec-init".to_string(),
         };
@@ -2592,6 +2644,7 @@ mod tests {
             fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
             "ref: refs/heads/main\n"
         );
+        eprintln!("{KERNEL_DONE}");
     }
 
     #[test]
