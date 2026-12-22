@@ -2157,7 +2157,10 @@ impl ActiveModal {
                 m.allowed &= status.execution_mode == ExecutionMode::Ask
                     && status.actor_sandbox_mode == m.req.actor_sandbox_mode
                     && !m.req.call_id.is_empty()
-                    && !m.req.command.trim().is_empty()
+                    && match &m.req.change {
+                        Some(change) => !change.path.is_empty() && !change.diff.is_empty(),
+                        None => !m.req.command.trim().is_empty(),
+                    }
             }
             Self::LawAuth(m) => {
                 m.allowed &= status.workspace_state == WorkspaceState::Governed

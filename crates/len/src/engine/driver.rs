@@ -3349,6 +3349,9 @@ impl EngineDriver {
         if new_mode.is_more_permissive_than(old_mode) {
             self.revoke_session_grants();
         }
+        if new_mode != ActorSandboxMode::System {
+            self.session_edits_approved = false;
+        }
 
         let status = self.status_snapshot();
         self.emit_event(event_tx, UiEvent::StatusUpdated(status))

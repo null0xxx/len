@@ -959,10 +959,15 @@ impl TuiApp {
                 }
                 KeyCode::Enter => {
                     if let Some(p) = &self.completion {
-                        let is_exact_slash = matches!(p.kind, CompletionKind::Slash)
-                            && SLASH_COMMANDS
-                                .iter()
-                                .any(|c| c.name == self.composer.text().trim());
+                        // Nothing is left to complete, so Enter runs the command.
+                        let is_exact_slash = matches!(p.kind, CompletionKind::Slash) && {
+                            let text = self.composer.text();
+                            let typed = text.trim();
+                            SLASH_COMMANDS.iter().any(|c| c.name == typed)
+                                || p.items
+                                    .get(p.selected)
+                                    .is_some_and(|item| item.insert_text.trim() == typed)
+                        };
                         if !is_exact_slash {
                             self.accept_completion();
                             return Vec::new();

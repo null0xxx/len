@@ -212,11 +212,14 @@ fn a_background_process_neither_blocks_the_command_nor_dies_with_it() {
     let machine = Machine::new();
     let mut ws = machine.open(ExecutionMode::Auto);
     let started = Instant::now();
-    let out = run(&mut ws, "(sleep 1; echo done > service) & echo ready");
+    let out = run(&mut ws, "(sleep 3; echo done > service) & echo ready");
     assert_eq!(out["stdout"], "ready\n");
-    assert!(started.elapsed() < Duration::from_millis(900));
-    std::thread::sleep(Duration::from_millis(1300));
-    assert!(machine.home.join("service").exists());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let service = machine.home.join("service");
+    while !service.exists() && started.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(service.exists());
 }
 
 #[test]
@@ -474,4 +477,289 @@ fn modes_without_live_changes_stay_that_way() {
         }
     }
     assert!(!machine.home.join("ran").exists() && !machine.home.join("wrote").exists());
+}
+
+const TERMINAL: &str = r#"
+import fcntl, pty, select, struct, subprocess, sys, termios
+from pathlib import Path
+binary, home, url = sys.argv[1:]
+home = Path(home)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+# The user's own situation: Len started in the home directory without a folder.
+proc = subprocess.Popen([binary, "--base-url", url, "--actor-sandbox", "system"],
+                        cwd=home, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+init_screen(35, 120)
+raw = b""
+def wait(label, done, seconds=15):
+    global raw
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if done():
+            return
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                data = os.read(master, 16384)
+            except OSError:
+                break
+            raw += data
+            draw(data)
+    raise AssertionError((label, screen()[-3500:]))
+def shows(*parts):
+    return lambda: all(part in screen() for part in parts)
+command, change = "Confirm SYSTEM Command", "Confirm File Change"
+try:
+    wait("guard", lambda: b"your home directory" in raw and b"Choose 1, 2 or 3" in raw)
+    os.write(master, b"2\n")
+    wait("ready", shows("Connected to local inference server", "SYSTEM"))
+    os.write(master, b"set it up\r")
+
+    wait("command", shows(command, "echo installed", "cannot undo"))
+    assert not (home / "installed").exists()
+    consent(master)
+    wait("change", shows(change, "a.txt", "+first", "/revert undoes it"))
+    assert (home / "installed").read_text() == "installed\n"
+    assert not (home / "a.txt").exists()
+    consent(master, b"a")
+    # The edit grant covers the second file but no command.
+    wait("second command", shows(command, "touch unwanted"))
+    assert (home / "a.txt").read_text() == "first\n"
+    assert (home / "b.txt").read_text() == "second\n"
+    assert b"Edit:session" in raw or "Edit:S" in screen(), screen()
+    os.write(master, b"n")
+    wait("finished", shows("all done"))
+    assert not (home / "unwanted").exists()
+
+    os.write(master, b"/revert\r")
+    wait("revert", shows("Revert"))
+    consent(master)
+    wait("reverted", lambda: not (home / "b.txt").exists())
+    assert (home / "a.txt").exists()
+    os.write(master, b"/sandbox confined\r")
+    wait("switched", lambda: "SYSTEM" not in screen().splitlines()[0])
+    os.write(master, b"/quit\r")
+    assert proc.wait(timeout=10) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_session_in_a_home_directory_asks_first_and_then_really_acts() {
+    let srv = spawn_mock_server(|method, path, turn_idx| {
+        chat_mock_reply(method, path, turn_idx, "m", |turn| {
+            if turn == 0 {
+                MockHttpReply::sse(&[
+                    &sse_tool_call_chunk(&[
+                        (
+                            "c1",
+                            "run_command",
+                            r#"{"command":"echo installed > installed"}"#,
+                        ),
+                        (
+                            "c2",
+                            "write_file",
+                            r#"{"path":"a.txt","content":"first\n"}"#,
+                        ),
+                        (
+                            "c3",
+                            "write_file",
+                            r#"{"path":"b.txt","content":"second\n"}"#,
+                        ),
+                        ("c4", "run_command", r#"{"command":"touch unwanted"}"#),
+                    ]),
+                    "data: [DONE]",
+                ])
+            } else {
+                MockHttpReply::sse(&[&sse_text_chunk("all done"), "data: [DONE]"])
+            }
+        })
+    })
+    .await;
+    let xdg = IsolatedXdg::new();
+    let mut cmd = xdg.command_for("python3");
+    cmd.arg("-c")
+        .arg(format!("{}\n{TERMINAL}", include_str!("pty_screen.py")))
+        .arg(len_bin())
+        .arg(&xdg.home)
+        .arg(&srv.base_url);
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn calls(calls: &[(&str, &str, Value)]) -> ReplayTurn {
+    ReplayTurn::DeltasAndOutcome {
+        deltas: vec![],
+        outcome: CompletionOutcome {
+            content: String::new(),
+            reasoning_content: String::new(),
+            tool_calls: calls
+                .iter()
+                .map(|(id, name, args)| ApiToolCall {
+                    id: (*id).to_string(),
+                    kind: "function".to_string(),
+                    function: ApiFunctionCall {
+                        name: (*name).to_string(),
+                        arguments: args.to_string(),
+                    },
+                })
+                .collect(),
+            finish_reason: "tool_calls".to_string(),
+            usage: None,
+            timings: None,
+            wall_ms: 0,
+        },
+    }
+}
+
+async fn next(session: &mut SessionDriver, wanted: fn(&UiEvent) -> bool) -> UiEvent {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = session.recv().await.expect("engine stopped");
+            if wanted(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("event did not arrive")
+}
+
+async fn question(session: &mut SessionDriver) -> CommandApprovalRequest {
+    match next(session, |e| {
+        matches!(e, UiEvent::CommandApprovalRequested(_))
+    })
+    .await
+    {
+        UiEvent::CommandApprovalRequested(request) => request,
+        _ => unreachable!(),
+    }
+}
+
+async fn answer(session: &SessionDriver, to: &CommandApprovalRequest, for_session: bool) {
+    session
+        .send(UiCommand::CommandApprovalDecision {
+            op_id: to.op_id,
+            approved: true,
+            approve_for_session: for_session,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_file_is_asked_about_again_and_grants_end_with_the_tier() {
+    let machine = Machine::new();
+    let file = machine.home.join("a.txt");
+    fs::write(&file, "one\n").unwrap();
+    let write = |id, path: &str| {
+        (
+            id,
+            "write_file",
+            json!({ "path": path, "content": "len\n" }),
+        )
+    };
+    let provider = ReplayMockProvider::new("system")
+        .push_turn(calls(&[write("w1", "a.txt"), write("w2", "b.txt")]))
+        .push_turn(calls(&[(
+            "r1",
+            "run_command",
+            json!({ "command": "echo ran > ran" }),
+        )]));
+    let driver = EngineDriver::with_adapters(
+        CorePolicy {
+            execution_mode: ExecutionMode::Ask,
+            actor_sandbox_mode: ActorSandboxMode::System,
+            ..CorePolicy::default()
+        },
+        Arc::new(provider),
+        Box::new(machine.open(ExecutionMode::Ask)),
+        Arc::new(EphemeralStore::new()),
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = driver.spawn();
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "go".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let first = question(&mut session).await;
+    fs::write(&file, "someone else\n").unwrap();
+    answer(&session, &first, false).await;
+    let again = question(&mut session).await;
+    assert!(
+        again
+            .change
+            .as_ref()
+            .unwrap()
+            .diff
+            .contains("-someone else")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "someone else\n");
+    answer(&session, &again, true).await;
+
+    // The session grant covers `b.txt`. The next question is about the command.
+    let command = question(&mut session).await;
+    assert_eq!(command.change, None);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "len\n");
+    assert!(machine.home.join("b.txt").exists() && !machine.home.join("ran").exists());
+    session.cancel();
+    next(&mut session, |e| matches!(e, UiEvent::TurnFinished { .. })).await;
+
+    for tier in [
+        ActorSandboxMode::Confined,
+        ActorSandboxMode::System,
+        ActorSandboxMode::Confined,
+    ] {
+        session
+            .send(UiCommand::SetActorSandboxMode(tier))
+            .await
+            .unwrap();
+        // Status events of the cancelled turn may still be queued.
+        loop {
+            let UiEvent::StatusUpdated(status) =
+                next(&mut session, |e| matches!(e, UiEvent::StatusUpdated(_))).await
+            else {
+                unreachable!()
+            };
+            if status.actor_sandbox_mode == tier {
+                assert!(!status.session_edits_approved && !status.session_commands_approved);
+                break;
+            }
+        }
+    }
+
+    // Governed in the meantime: the request is refused and the tier in effect stays.
+    fs::write(machine.home.join("lenrek.toml"), "[law]\n").unwrap();
+    session
+        .send(UiCommand::SetActorSandboxMode(ActorSandboxMode::System))
+        .await
+        .unwrap();
+    next(
+        &mut session,
+        |e| matches!(e, UiEvent::Error { message, .. } if message.contains("governed")),
+    )
+    .await;
+    session.send(UiCommand::RefreshStatus).await.unwrap();
+    let UiEvent::StatusUpdated(status) =
+        next(&mut session, |e| matches!(e, UiEvent::StatusUpdated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(status.actor_sandbox_mode, ActorSandboxMode::Confined);
+    session.shutdown().await.unwrap();
 }
