@@ -2079,6 +2079,14 @@ enum DecisionState {
 }
 
 impl ActiveModal {
+    pub(super) fn is_editing_text(&self) -> bool {
+        match self {
+            Self::Approval(m) => m.rejection_input.is_some(),
+            Self::AmendConfirm(m) => m.editing_message,
+            Self::CommandApproval(_) | Self::LawAuth(_) | Self::RevertConfirm(_) => false,
+        }
+    }
+
     pub(super) fn receipt(&self, size: (u16, u16), status: &StatusSnapshot) -> Receipt {
         let state = match self {
             Self::CommandApproval(m) => DecisionState::Command(m.req.op_id),

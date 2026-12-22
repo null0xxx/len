@@ -5726,7 +5726,7 @@ try:
         assert f.read().strip() == gen_head
     os.write(master, b"/amend stage\r")
     wait_for("Pre-Probe Confirmation")
-    os.write(master, b"y")
+    consent(master)
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         pump(0.05)
