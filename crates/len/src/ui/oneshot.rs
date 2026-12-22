@@ -1614,10 +1614,19 @@ async fn run_oneshot_with_signals<WOut: Write, WErr: Write>(
                         }
                     }
                     UiEvent::CommandApprovalRequested(req) => {
-                        let clean_cmd = sanitize_visible_single_line(&req.command);
+                        let subject = match &req.change {
+                            Some(change) => format!(
+                                "changing `{}`",
+                                sanitize_visible_single_line(&change.path)
+                            ),
+                            None => format!(
+                                "run_command `{}`",
+                                sanitize_visible_single_line(&req.command)
+                            ),
+                        };
                         state.error = Some(OneshotError::gate(
                             "approval_required",
-                            format!("run_command `{clean_cmd}` requires interactive approval in ask mode"),
+                            format!("{subject} requires interactive approval in ask mode"),
                         ));
                         session.cancel();
                     }
@@ -2657,6 +2666,11 @@ fn probe_sandbox_mode(mode: ActorSandboxMode) -> AuditCheck {
             name: "sandbox_mode".to_string(),
             status: AuditLevel::Warn,
             detail: "host (advisory: Landlock & CLONE_NEWPID are disabled)".to_string(),
+        },
+        ActorSandboxMode::System => AuditCheck {
+            name: "sandbox_mode".to_string(),
+            status: AuditLevel::Warn,
+            detail: "system (advisory: commands and edits act on the live system)".to_string(),
         },
     }
 }

@@ -1179,7 +1179,8 @@ impl ReviewScroll {
         }
         true
     }
-    fn draw(&self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
+    /// Returns how many wrapped rows remain below the visible part.
+    fn draw(&self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) -> usize {
         let width = usize::from(area.width);
         let mut starts = vec![0];
         let mut pos = 0;
@@ -1236,7 +1237,9 @@ impl ReviewScroll {
                 break;
             }
         }
+        let visible = rows.len();
         frame.render_widget(Paragraph::new(rows), area);
+        (starts.len() - 1).saturating_sub(top + visible)
     }
 }
 
@@ -1489,6 +1492,8 @@ impl CommandApprovalModal {
             ActorSandboxMode::Confined => " Confirm Confined Command ",
             ActorSandboxMode::Networked => " Confirm Networked Command ",
             ActorSandboxMode::Host => " Confirm HOST Command ",
+            ActorSandboxMode::System if self.req.change.is_some() => " Confirm File Change ",
+            ActorSandboxMode::System => " Confirm SYSTEM Command ",
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1512,6 +1517,7 @@ impl CommandApprovalModal {
                 theme.notice,
             ),
             ActorSandboxMode::Host => Span::styled(" HOST (no Landlock) ", theme.danger_badge),
+            ActorSandboxMode::System => Span::styled(" SYSTEM (no sandbox) ", theme.danger_badge),
         };
         let mut lines = vec![
             Line::from(vec![
@@ -1530,38 +1536,65 @@ impl CommandApprovalModal {
                 Span::styled(sanitize_visible_single_line(cwd), theme.assistant_body),
             ]));
         }
-        lines.insert(
-            0,
-            Line::styled(
-                if self.req.actor_sandbox_mode == ActorSandboxMode::Host {
-                    "HOST access · /permissions revoke"
-                } else {
-                    "Command in W′ · /permissions revoke"
-                },
-                theme.tool_header,
+        let mut subject = vec![Line::styled(
+            match (&self.req.change, self.req.actor_sandbox_mode) {
+                (Some(_), _) => "Changes this live file · /revert undoes it",
+                (None, ActorSandboxMode::System) => {
+                    "Runs on your live system · /revert cannot undo it"
+                }
+                (None, ActorSandboxMode::Host) => "HOST access · /permissions revoke",
+                (None, _) => "Command in W′ · /permissions revoke",
+            },
+            theme.tool_header,
+        )];
+        match &self.req.change {
+            Some(change) => {
+                subject.push(Line::styled(
+                    sanitize_visible_single_line(&change.path),
+                    theme.notice,
+                ));
+                subject.extend(
+                    sanitize_visible(&change.diff)
+                        .lines()
+                        .map(|line| Line::styled(line.to_owned(), diff_line_style(line, theme))),
+                );
+            }
+            None => subject.extend(
+                sanitize_visible(&self.req.command)
+                    .split('\n')
+                    .map(|line| Line::styled(line.to_owned(), theme.notice)),
             ),
-        );
-        for (idx, line) in sanitize_visible(&self.req.command).split('\n').enumerate() {
-            lines.insert(1 + idx, Line::styled(line.to_owned(), theme.notice));
         }
+        subject.append(&mut lines);
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
-        self.scroll.draw(frame, rows[0], lines);
+        let below = self.scroll.draw(frame, rows[0], subject);
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(
                     if self.allowed {
-                        "[y/Enter] Run once  [n/Esc] Deny"
+                        match self.req.change {
+                            Some(_) => "[y/Enter] Apply this change  [n/Esc] Deny",
+                            None => "[y/Enter] Run once  [n/Esc] Deny",
+                        }
                     } else {
                         "Scope changed · [n/Esc] Deny"
                     },
                     theme.footer_hint,
                 ),
                 Line::styled(
-                    if self.allowed {
-                        "[a] Approve for session  j/k read"
-                    } else {
-                        "j/k read"
-                    },
+                    format!(
+                        "{}{}",
+                        match (self.allowed, &self.req.change) {
+                            (true, Some(_)) => "[a] Allow edits this session  j/k read",
+                            (true, None) => "[a] Approve for session  j/k read",
+                            (false, _) => "j/k read",
+                        },
+                        if below > 0 {
+                            format!("  ▼ {below} more")
+                        } else {
+                            String::new()
+                        }
+                    ),
                     theme.notice,
                 ),
             ]),
@@ -1776,7 +1809,7 @@ impl AmendConfirmModal {
             match &self.range {
                 Ok(text) => {
                     self.scroll
-                        .draw(frame, rows[0], text.lines().map(Line::from).collect())
+                        .draw(frame, rows[0], text.lines().map(Line::from).collect());
                 }
                 Err(e) => frame.render_widget(
                     Paragraph::new(sanitize_visible(e))
@@ -2912,6 +2945,7 @@ mod tests {
             timeout_secs: None,
             actor_sandbox_mode: ActorSandboxMode::Host,
             raw_arguments: String::new(),
+            change: None,
         };
         app.handle_ui_event(UiEvent::CommandApprovalRequested(req.clone()));
         assert!(!render_app_to_string(&mut app, 40, 10).contains("Run once"));

@@ -123,6 +123,7 @@ fn hidden_or_repeated_command_consent_requires_a_fresh_press_on_a_visible_decisi
         timeout_secs: Some(20),
         actor_sandbox_mode: ActorSandboxMode::Host,
         raw_arguments: "{}".into(),
+        change: None,
     };
     let yes = KeyEvent::from(KeyCode::Char('a'));
     app.handle_ui_event(UiEvent::CommandApprovalRequested(req.clone()));

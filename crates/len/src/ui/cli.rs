@@ -74,6 +74,7 @@ pub enum ActorSandboxArg {
     Confined,
     Networked,
     Host,
+    System,
 }
 
 impl From<ActorSandboxArg> for ActorSandboxMode {
@@ -82,6 +83,7 @@ impl From<ActorSandboxArg> for ActorSandboxMode {
             ActorSandboxArg::Confined => Self::Confined,
             ActorSandboxArg::Networked => Self::Networked,
             ActorSandboxArg::Host => Self::Host,
+            ActorSandboxArg::System => Self::System,
         }
     }
 }
@@ -5481,6 +5483,7 @@ mod tests {
             ("confined", ActorSandboxMode::Confined),
             ("networked", ActorSandboxMode::Networked),
             ("host", ActorSandboxMode::Host),
+            ("system", ActorSandboxMode::System),
         ] {
             let cli = parse_cli_from([
                 "len",

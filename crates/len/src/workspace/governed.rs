@@ -1111,6 +1111,13 @@ impl Workspace for GovernedWorkspace {
         self.config.actor_sandbox.mode = mode;
     }
 
+    fn reopen_with_tier(
+        &self,
+        tier: ActorSandboxMode,
+    ) -> Result<Box<dyn Workspace>, WorkspaceError> {
+        super::open_tier(&self.canon_root, &self.config, tier)
+    }
+
     fn active_shadow_id(&self) -> Option<ShadowId> {
         self.active_shadow.as_ref().map(|s| s.id)
     }
@@ -2232,7 +2239,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!ro_attempt.ok);
@@ -2244,7 +2251,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!secret_attempt.ok);
@@ -2264,7 +2271,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!new_prot_attempt.ok);
@@ -2704,7 +2711,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(cmd_ok.ok);
@@ -2871,7 +2878,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -2907,7 +2914,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!world_denied.ok);
@@ -2929,7 +2936,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!amend_denied.ok);
@@ -2955,7 +2962,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!ro_git.ok);
@@ -3192,7 +3199,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 }
             )
             .ok
@@ -3282,7 +3289,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 },
             );
             assert!(!res.ok, "{tool} must fail in ReadOnly mode");
@@ -3298,7 +3305,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!bad_to.ok);
@@ -3446,7 +3453,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: false,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -3484,7 +3491,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(2),
                     command_approved: false,
-                    cancel_fd: None,
+                    ..Default::default()
                 },
             )
             .ok
@@ -3498,7 +3505,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(3),
                     command_approved: false,
-                    cancel_fd: None,
+                    ..Default::default()
                 },
             )
             .ok
@@ -3514,7 +3521,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(4),
                 command_approved: false,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!bad_cwd.ok);
@@ -3568,7 +3575,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: false,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -3660,7 +3667,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!r1.ok);
@@ -3682,7 +3689,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!r2.ok);
@@ -3705,7 +3712,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(3),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!r3.ok);

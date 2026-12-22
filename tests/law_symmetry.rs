@@ -8883,7 +8883,7 @@ async fn law_iii_untrusted_repo_lenrek_toml_never_escalates_actor_sandbox() {
         &ToolContext {
             turn_id: TurnId::new(1),
             command_approved: true,
-            cancel_fd: None,
+            ..Default::default()
         },
     );
     assert!(
@@ -10020,3 +10020,4 @@ fn law_iv_doctor_sandbox_dns_and_allowlist_audit_readonly() {
 }
 
 mod automatic_tools;
+mod system_access;

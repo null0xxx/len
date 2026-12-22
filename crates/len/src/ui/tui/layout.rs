@@ -77,6 +77,7 @@ impl TuiApp {
         };
         let (sandbox, style) = match s.actor_sandbox_mode {
             ActorSandboxMode::Host => ("HOST", t.danger_badge),
+            ActorSandboxMode::System => ("SYSTEM", t.danger_badge),
             ActorSandboxMode::Networked => (if short { "Net" } else { "networked" }, t.notice),
             ActorSandboxMode::Confined => {
                 (if short { "Box" } else { "confined" }, t.assistant_body)
@@ -140,6 +141,12 @@ impl TuiApp {
         if s.session_commands_approved {
             policy.push(Span::styled(
                 if short { " Cmd:S" } else { " Cmd:session" },
+                t.notice,
+            ));
+        }
+        if s.session_edits_approved {
+            policy.push(Span::styled(
+                if short { " Edit:S" } else { " Edit:session" },
                 t.notice,
             ));
         }
@@ -444,6 +451,7 @@ mod tests {
                 timeout_secs: None,
                 actor_sandbox_mode: ActorSandboxMode::Confined,
                 raw_arguments: "{}".into(),
+                change: None,
             },
         ));
         render_app_to_string(&mut app, 40, 12);

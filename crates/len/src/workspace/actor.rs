@@ -503,11 +503,15 @@ impl HostEnvSnapshot {
     }
 }
 
-const fn mode_to_profile(mode: ActorSandboxMode) -> (Profile, bool) {
+fn mode_to_profile(mode: ActorSandboxMode) -> Result<(Profile, bool), WorkspaceError> {
     match mode {
-        ActorSandboxMode::Confined => (Profile::Actor, false),
-        ActorSandboxMode::Networked => (Profile::Actor, true),
-        ActorSandboxMode::Host => (Profile::ActorHost, false),
+        ActorSandboxMode::Confined => Ok((Profile::Actor, false)),
+        ActorSandboxMode::Networked => Ok((Profile::Actor, true)),
+        ActorSandboxMode::Host => Ok((Profile::ActorHost, false)),
+        // Only `SystemWorkspace` serves this tier. A shadow adapter must never honour it.
+        ActorSandboxMode::System => Err(WorkspaceError::Sandbox(
+            "system access is not available in this workspace".to_string(),
+        )),
     }
 }
 
@@ -527,7 +531,7 @@ fn resolve_allow_entries(
             };
             Ok((read, rw))
         }
-        ActorSandboxMode::Host => Ok((Vec::new(), Vec::new())),
+        ActorSandboxMode::Host | ActorSandboxMode::System => Ok((Vec::new(), Vec::new())),
     }
 }
 
@@ -545,7 +549,7 @@ fn plan_actor_execution(
         .timeout_secs
         .clamp(1, req.policy.effective_max_command_timeout_secs());
     let norm_cwd = normalize_actor_cwd(req.cwd)?;
-    let (profile, actor_allow_network) = mode_to_profile(req.policy.mode);
+    let (profile, actor_allow_network) = mode_to_profile(req.policy.mode)?;
     let (validated_read_allow, validated_rw_allow) =
         resolve_allow_entries(req, env.home.as_deref())?;
 

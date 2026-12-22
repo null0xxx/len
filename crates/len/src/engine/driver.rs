@@ -23,9 +23,9 @@ use crate::store::index::SessionIndex;
 use crate::store::jsonl::{ForkTarget, RecordKind, SessionMeta};
 use crate::store::{EphemeralStore, SessionHandle, SessionStore, StorePaths, XdgJsonlStore};
 use crate::workspace::{
-    CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput, StageGovernanceOutcome,
-    StagedProposal, ToolContext, ToolResult, Workspace, WorkspaceError, WorkspaceInspection,
-    open_workspace,
+    ChangePreview, CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput,
+    StageGovernanceOutcome, StagedProposal, ToolContext, ToolResult, Workspace, WorkspaceError,
+    WorkspaceInspection, open_workspace,
 };
 
 use super::cancel::{ActiveCancelRegistry, CancelSignal, EngineHandle};
@@ -161,6 +161,7 @@ enum TaskEvent {
         turn_id: TurnId,
         already_approved: bool,
         law_preview: Option<Box<LawAuthPreview>>,
+        change: Option<ChangePreview>,
         ws: Box<dyn Workspace>,
         inspection: WorkspaceInspection,
         result: ToolResult,
@@ -235,6 +236,8 @@ struct InFlightOp {
 enum ToolGrant {
     Ordinary,
     Command,
+    /// The digest of one reviewed change to a live file.
+    Change(String),
     Probe(Box<LawAuthPreview>),
 }
 
@@ -244,6 +247,8 @@ struct PendingTool {
     name: String,
     raw_arguments: String,
     turn_id: TurnId,
+    /// Set if consent concerns a change to a live file instead of a command.
+    change: Option<ChangePreview>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -285,6 +290,7 @@ pub struct EngineDriver {
     current_execution_mode: ExecutionMode,
     current_actor_sandbox_mode: ActorSandboxMode,
     session_commands_approved: bool,
+    session_edits_approved: bool,
     last_turn_timings: Option<Timings>,
     last_turn_wall_ms: u64,
     engine: Engine,
@@ -567,6 +573,7 @@ impl EngineDriver {
             current_execution_mode,
             current_actor_sandbox_mode,
             session_commands_approved,
+            session_edits_approved: false,
             last_turn_timings: None,
             last_turn_wall_ms: 0,
             engine,
@@ -696,6 +703,7 @@ impl EngineDriver {
     pub fn status_snapshot(&self) -> StatusSnapshot {
         StatusSnapshot {
             session_commands_approved: self.session_commands_approved,
+            session_edits_approved: self.session_edits_approved,
             session_id: self.session_id.clone(),
             session_seq: self.engine.session_seq(),
             phase: self.engine.phase().clone(),
@@ -985,6 +993,11 @@ impl EngineDriver {
         true
     }
 
+    const fn revoke_session_grants(&mut self) {
+        self.session_commands_approved = false;
+        self.session_edits_approved = false;
+    }
+
     fn clear_pending_state(&mut self) {
         self.pending_command_approval = None;
         self.pending_check = None;
@@ -997,7 +1010,7 @@ impl EngineDriver {
         self.pending_revert_force = false;
         self.noop_governance = None;
         self.pending_new_session = false;
-        self.session_commands_approved = false;
+        self.revoke_session_grants();
         self.last_turn_timings = None;
         self.last_turn_wall_ms = 0;
     }
@@ -1074,7 +1087,7 @@ impl EngineDriver {
                     .await
                 {
                     if self.current_execution_mode == ExecutionMode::Ask {
-                        self.session_commands_approved = false;
+                        self.revoke_session_grants();
                         self.emit_event(event_tx, UiEvent::StatusUpdated(self.status_snapshot()))
                             .await;
                         self.emit_notice(
@@ -1526,6 +1539,7 @@ impl EngineDriver {
                 turn_id,
                 already_approved,
                 law_preview,
+                change,
                 ws,
                 inspection,
                 result,
@@ -1570,6 +1584,7 @@ impl EngineDriver {
                             name,
                             raw_arguments,
                             turn_id,
+                            change: None,
                         },
                         preview,
                     ));
@@ -1577,8 +1592,8 @@ impl EngineDriver {
                         .await;
                     return Ok(());
                 }
-                if !already_approved
-                    && name == "run_command"
+                // A reviewed change is asked about again if the file changed in the meantime.
+                if (change.is_some() || !already_approved && name == "run_command")
                     && !result.ok
                     && result.error_code.as_deref() == Some("approval_required")
                 {
@@ -1590,6 +1605,7 @@ impl EngineDriver {
                         name,
                         raw_arguments: raw_arguments.clone(),
                         turn_id,
+                        change: change.clone(),
                     });
                     self.emit_event(
                         event_tx,
@@ -1601,6 +1617,7 @@ impl EngineDriver {
                             timeout_secs,
                             actor_sandbox_mode: self.current_actor_sandbox_mode,
                             raw_arguments,
+                            change,
                         }),
                     )
                     .await;
@@ -2784,12 +2801,18 @@ impl EngineDriver {
         turn_id: TurnId,
         grant: ToolGrant,
     ) -> Result<(), EngineError> {
+        let edits_approved = self.session_edits_approved;
         self.spawn_workspace_op(op_id, move |mut ws, cancel| {
             let started = Instant::now();
             let command_approved = matches!(grant, ToolGrant::Command);
             let ctx = ToolContext {
                 turn_id,
                 command_approved,
+                edits_approved,
+                approved_change: match &grant {
+                    ToolGrant::Change(digest) => Some(digest),
+                    _ => None,
+                },
                 cancel_fd: Some(cancel.borrowed_fd()),
             };
             let mut law_preview = None;
@@ -2813,6 +2836,7 @@ impl EngineDriver {
             } else {
                 ws.execute_tool(&name, &raw_arguments, &ctx)
             };
+            let change = ws.take_change_preview();
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let inspection = ws.inspection();
             TaskEvent::ToolExecuted {
@@ -2823,6 +2847,7 @@ impl EngineDriver {
                 turn_id,
                 already_approved: command_approved,
                 law_preview,
+                change,
                 ws,
                 inspection,
                 result,
@@ -2860,7 +2885,10 @@ impl EngineDriver {
 
         if approved {
             if approve_for_session {
-                self.session_commands_approved = true;
+                match pending.change {
+                    Some(_) => self.session_edits_approved = true,
+                    None => self.session_commands_approved = true,
+                }
             }
             let effective_policy = self.effective_policy();
             if let Err(err_code) = is_tool_permitted(&effective_policy, &pending.name) {
@@ -2883,19 +2911,26 @@ impl EngineDriver {
                     pending.name,
                     pending.raw_arguments,
                     pending.turn_id,
-                    ToolGrant::Command,
+                    pending.change.map_or(ToolGrant::Command, |change| {
+                        ToolGrant::Change(change.digest)
+                    }),
                 )?;
             }
         } else {
+            let what = if pending.change.is_some() {
+                "change"
+            } else {
+                "command"
+            };
             let result = ToolResult {
                 ok: false,
                 output_for_api: serde_json::json!({
                     "ok": false,
                     "error": "approval_denied",
-                    "message": "user denied run_command execution",
+                    "message": format!("user denied {}", pending.name),
                 })
                 .to_string(),
-                preview: Some("command denied by user".to_string()),
+                preview: Some(format!("{what} denied by user")),
                 error_code: Some("approval_denied".to_string()),
                 shadow_id: self.inspection.active_shadow.as_ref().map(|s| s.shadow_id),
                 mutation_applied: false,
@@ -3247,7 +3282,7 @@ impl EngineDriver {
         self.base_policy.execution_mode = mode;
 
         if mode != ExecutionMode::Ask {
-            self.session_commands_approved = false;
+            self.revoke_session_grants();
         }
         // With deferred work, ReadOnly is enforced before dispatch by the host.
         // Retain the original tool records for the explicit rejection and rollback.
@@ -3286,7 +3321,18 @@ impl EngineDriver {
         }
         if let Err(err) = self
             .run_ws_blocking(move |ws| {
-                ws.set_actor_sandbox_mode(new_mode);
+                let current = ws.actor_sandbox_mode();
+                if (current == ActorSandboxMode::System) == (new_mode == ActorSandboxMode::System) {
+                    ws.set_actor_sandbox_mode(new_mode);
+                } else if ws.active_shadow_id().is_some() || ws.is_amend_mode() {
+                    return Err(WorkspaceError::Rejected(
+                        "changes are pending in W′. Commit or discard them before switching to or \
+                         from system access."
+                            .to_string(),
+                    ));
+                } else {
+                    *ws = ws.reopen_with_tier(new_mode)?;
+                }
                 Ok(())
             })
             .await
@@ -3301,7 +3347,7 @@ impl EngineDriver {
         self.engine.set_policy_while_idle(updated_policy);
 
         if new_mode.is_more_permissive_than(old_mode) {
-            self.session_commands_approved = false;
+            self.revoke_session_grants();
         }
 
         let status = self.status_snapshot();

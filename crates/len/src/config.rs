@@ -68,7 +68,7 @@ execution_mode = "ask"
 actor_read_allow = []
 
 # [sandbox]
-# mode = "confined" # "confined", "networked", or "host"
+# mode = "confined" # "confined", "networked", "host", or "system" (live system, no sandbox)
 # read_allow = []
 # rw_allow = []
 # env_allow = []
