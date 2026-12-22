@@ -21,7 +21,7 @@ The installer ([`scripts/install.sh`](scripts/install.sh)) downloads the latest 
 | Crate | Purpose | Purity & Dependencies |
 |---|---|---|
 | [`crates/len-core`](crates/len-core) | `#![no_std]` + `alloc` Sans-I/O state machine, transcript/KV-cache manager, SSE codec, edit matcher, and grapheme composer | Depends **only** on `serde`, `serde_json`, `unicode-segmentation`, and `unicode-width`; zero `std::fs`/`net`/`process`/`env`/`HashMap`/`Instant` |
-| [`crates/len`](crates/len) | Native binary shell (`fn main() -> ExitCode` synchronous trampoline), `EngineDriver`, HTTP/SSE adapter, `Workspace` adapters, XDG JSONL store, CLI, and Ratatui TUI | Pins upstream [Lenrek commit 0c8f2ba](https://github.com/null0xxx/lenrek/commit/0c8f2ba06fb7233a00de3c6608a189fd378bb689) (package 0.5.0) and `toml = "0.8"` for TOML 1.0.0 and offline proof-chain parity |
+| [`crates/len`](crates/len) | Native binary shell (`fn main() -> ExitCode` synchronous trampoline), `EngineDriver`, HTTP/SSE adapter, `Workspace` adapters, XDG JSONL store, CLI, and Ratatui TUI | Pins upstream [Lenrek commit b09a084](https://github.com/null0xxx/lenrek/commit/b09a084437c06804632e33b99e449b101a9c3377) (package 0.5.0) and `toml = "0.8"` for TOML 1.0.0 and offline proof-chain parity |
 
 Key structural guarantees:
 
@@ -328,7 +328,7 @@ Use a clean Linux checkout and an unprivileged account with Python 3.11+, Git, u
 
 A mandatory pass compares the discovered names with the final libtest summary and requires every named scenario. Missing tools, skipped checks, unexpected output and missing or repeated checkpoints fail verification. `--self-test` checks only the runner. Ordinary Cargo runs may omit external checks when tools are unavailable. Equilibrium covers the configured invariants only.
 
-See [ADR-0004](docs/adr/0004-verified-lenrek-revision.md) for the dependency decision.
+See [ADR-0004](docs/adr/0005-automatic-tools.md) for the dependency decision.
 
 ---
 
