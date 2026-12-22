@@ -2783,6 +2783,63 @@ async fn compaction_pre_prune_persists_when_summary_fails_and_cancel_registry_sl
     assert_eq!(hydrated.engine.window().first_active_turn, expected_first);
 }
 
+#[tokio::test]
+async fn compaction_without_a_complete_summary_keeps_the_whole_context() {
+    let mut cut_off = stop_outcome("The user wanted to");
+    cut_off.finish_reason = "length".to_string();
+    let mut provider = ReplayMockProvider::new("sess-compact-cut");
+    let mut only_reasoning = stop_outcome("");
+    only_reasoning.reasoning_content = "Let me think".to_string();
+    for outcome in [
+        stop_outcome("one"),
+        stop_outcome("two"),
+        cut_off,
+        only_reasoning,
+    ] {
+        provider = provider.push_turn(ReplayTurn::DeltasAndOutcome {
+            deltas: vec![],
+            outcome,
+        });
+    }
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Ask, WorkspaceState::Unmanaged),
+        Arc::new(provider),
+        Box::new(InMemoryWorkspace::new(
+            WorkspaceState::Unmanaged,
+            ExecutionMode::Ask,
+        )),
+        Arc::new(EphemeralStore::new()),
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+    for prompt in ["first", "second"] {
+        session
+            .send(UiCommand::SubmitPrompt {
+                prompt: prompt.to_string(),
+            })
+            .await
+            .unwrap();
+        recv_until(&mut session, |ev| {
+            matches!(ev, UiEvent::TurnFinished { .. })
+        })
+        .await;
+    }
+    for expected in ["cut off", "empty summary"] {
+        session.send(UiCommand::Compact).await.unwrap();
+        recv_until_labeled(
+            &mut session,
+            expected,
+            |ev| matches!(ev, UiEvent::Notice { message } if message.contains(expected)),
+        )
+        .await;
+        let status = fetch_status(&mut session).await;
+        assert_eq!((status.first_active_turn, status.active_turn_count), (0, 2));
+    }
+}
+
 struct BlockingCommitProposalWorkspace {
     inner: InMemoryWorkspace,
     entered: Arc<tokio::sync::Notify>,

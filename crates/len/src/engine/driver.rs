@@ -212,6 +212,21 @@ enum TaskEvent {
     },
 }
 
+const MAX_COMPACT_SUMMARY_TOKENS: u32 = 4096;
+
+/// Compaction replaces history, so accept only a complete summary. The core still treats
+/// an empty one as a bare boundary, which hydration needs for stored sessions.
+fn usable_summary(outcome: len_core::CompletionOutcome) -> Result<String, ProviderTransportError> {
+    let reason = if outcome.finish_reason == "length" {
+        "the summary was cut off at its token limit"
+    } else if outcome.content.trim().is_empty() {
+        "the model returned an empty summary"
+    } else {
+        return Ok(outcome.content);
+    };
+    Err(ProviderTransportError::Transport(reason.to_string()))
+}
+
 struct InFlightOp {
     cancel: CancelSignal,
     join: JoinHandle<()>,
@@ -2420,7 +2435,13 @@ impl EngineDriver {
                 }
             }
             CoreEffect::RunCompactSummary { op_id, messages } => {
-                self.spawn_completion(op_id, messages, Vec::new(), Some(1024), true);
+                // Leave room for models that reason before they summarize.
+                let limit = self
+                    .engine
+                    .policy()
+                    .reserve_tokens
+                    .clamp(1024, MAX_COMPACT_SUMMARY_TOKENS);
+                self.spawn_completion(op_id, messages, Vec::new(), Some(limit), true);
             }
             CoreEffect::CancelOp { op_id } => {
                 if self
@@ -2735,9 +2756,9 @@ impl EngineDriver {
             let event = match (is_compact, res) {
                 (false, Ok(outcome)) => TaskEvent::CompletionFinished { op_id, outcome },
                 (false, Err(err)) => TaskEvent::CompletionFailed { op_id, err },
-                (true, Ok(outcome)) => TaskEvent::CompactSummaryFinished {
-                    op_id,
-                    summary: outcome.content,
+                (true, Ok(outcome)) => match usable_summary(outcome) {
+                    Ok(summary) => TaskEvent::CompactSummaryFinished { op_id, summary },
+                    Err(err) => TaskEvent::CompactSummaryFailed { op_id, err },
                 },
                 (true, Err(err)) => TaskEvent::CompactSummaryFailed { op_id, err },
             };
