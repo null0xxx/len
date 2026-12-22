@@ -650,14 +650,15 @@ try:
     assert (home / "b.txt").read_text() == "second\n"
     assert b"Edit:session" in raw or "Edit:S" in screen(), screen()
     os.write(master, b"n")
-    wait("finished", shows("all done"))
+    wait("finished", shows("all done", "· idle"))
     assert not (home / "unwanted").exists()
 
     os.write(master, b"/revert\r")
     wait("revert", shows("Revert"))
     consent(master)
-    wait("reverted", lambda: not (home / "b.txt").exists())
-    assert (home / "a.txt").exists()
+    # The file is gone before Len reports it. Only then does it accept the next command.
+    wait("reverted", shows("Reverted", "· idle"))
+    assert not (home / "b.txt").exists() and (home / "a.txt").exists()
     os.write(master, b"/sandbox confined\r")
     wait("switched", lambda: "SYSTEM" not in screen().splitlines()[0])
     os.write(master, b"/quit\r")
