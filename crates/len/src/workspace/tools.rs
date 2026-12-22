@@ -217,11 +217,22 @@ pub fn write_temp_and_renameat(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), WorkspaceError> {
+    write_staged_and_renameat(parent_fd, leaf, bytes, mode, ".len.tmp")
+}
+
+/// As [`write_temp_and_renameat`], with a name prefix that crash recovery can look for.
+pub(crate) fn write_staged_and_renameat(
+    parent_fd: &OwnedFd,
+    leaf: &str,
+    bytes: &[u8],
+    mode: u32,
+    prefix: &str,
+) -> Result<(), WorkspaceError> {
     let pid = std::process::id();
     let mut created: Option<(String, OwnedFd)> = None;
     for _ in 0..MAX_TMP_ATTEMPTS {
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".len.tmp.{pid}.{seq}");
+        let tmp_name = format!("{prefix}.{pid}.{seq}");
         match openat(
             parent_fd,
             &tmp_name,
@@ -616,6 +627,8 @@ pub fn read_file_safe_with_limit(
     ))
 }
 
+/// A slower comparison is approximated. It still shows every changed line.
+const MAX_DIFF_TIME: Duration = Duration::from_millis(500);
 const MAX_WALK_TIME: Duration = Duration::from_secs(20);
 
 fn load_dir_gitignore(dir: &SafeDir, dir_rel: &str) -> Option<Gitignore> {
@@ -1271,13 +1284,16 @@ impl UnifiedDiffAcc {
         match (old_bytes, new_bytes) {
             (Some(ob), Some(nb)) if !ob.contains(&0) && !nb.contains(&0) => {
                 if let (Ok(os), Ok(ns)) = (std::str::from_utf8(ob), std::str::from_utf8(nb)) {
-                    let diff = TextDiff::from_lines(os, ns);
+                    let diff = TextDiff::configure()
+                        .timeout(MAX_DIFF_TIME)
+                        .diff_lines(os, ns);
                     let udiff = diff
                         .unified_diff()
                         .context_radius(3)
                         .header(&format!("a/{path}"), &format!("b/{path}"))
                         .to_string();
-                    for line in udiff.lines() {
+                    // Keep `\r` so that a change of line endings stays visible.
+                    for line in udiff.split_terminator('\n') {
                         if self.is_full() {
                             self.truncated = true;
                             break;

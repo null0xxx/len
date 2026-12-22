@@ -3356,6 +3356,48 @@ mod tests {
     }
 
     #[test]
+    fn a_different_change_needs_its_own_reading_time_and_says_when_it_continues() {
+        let ask = |app: &mut TuiApp, size: (u16, u16), digest: &str, lines: usize| {
+            let diff: String = (0..lines).map(|n| format!("+line {n}\n")).collect();
+            app.handle_ui_event(UiEvent::CommandApprovalRequested(CommandApprovalRequest {
+                op_id: OpId::new(2),
+                call_id: "c1".to_string(),
+                command: String::new(),
+                cwd: None,
+                timeout_secs: None,
+                actor_sandbox_mode: ActorSandboxMode::System,
+                raw_arguments: "{}".to_string(),
+                change: Some(crate::workspace::ChangePreview {
+                    path: "a.txt".to_string(),
+                    diff,
+                    digest: digest.to_string(),
+                }),
+            }));
+            let backend = ratatui::backend::TestBackend::new(size.0, size.1);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+            terminal.backend().to_string()
+        };
+        let mut app = make_app(true);
+        app.status.actor_sandbox_mode = ActorSandboxMode::System;
+        ask(&mut app, (80, 24), "one", 1);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        app.decision_shown.as_mut().unwrap().1 = long_ago;
+        // The same operation asks again because the file changed.
+        ask(&mut app, (80, 24), "two", 1);
+        let key = Event::Key(KeyEvent::from(KeyCode::Enter));
+        assert!(dispatch_term_event(&mut app, key, (80, 24)).is_empty());
+
+        for size in [(40, 12), (80, 24), (120, 35)] {
+            assert!(
+                ask(&mut app, size, "long", 200).contains("more · j/k"),
+                "{size:?}"
+            );
+            assert!(!ask(&mut app, (120, 35), "short", 1).contains("more · j/k"));
+        }
+    }
+
+    #[test]
     fn ctrl_c_and_turn_finished_clear_stale_active_modals() {
         let mut app = make_app(true);
         app.status.phase = EnginePhase::AwaitingGovernance {

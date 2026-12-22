@@ -10,9 +10,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 /// A new decision needs this long on screen before a key can accept it.
 const READING_TIME: Duration = Duration::from_millis(300);
 /// Longest usual pause between a press and its first repeat.
-const FIRST_REPEAT: Duration = Duration::from_millis(700);
+const FIRST_REPEAT: Duration = Duration::from_millis(1000);
 /// Longest usual pause between later repeats.
-const NEXT_REPEAT: Duration = Duration::from_millis(150);
+const NEXT_REPEAT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Default)]
 pub(super) struct PressFilter {
@@ -73,7 +73,14 @@ mod tests {
 
     #[test]
     fn a_held_key_is_one_press_at_every_usual_repeat_rate() {
-        for (delay, interval) in [(250, 15), (500, 33), (660, 40), (400, 100)] {
+        for (delay, interval) in [
+            (250, 15),
+            (500, 33),
+            (660, 40),
+            (400, 100),
+            (500, 200),
+            (900, 250),
+        ] {
             let mut held = vec![(1000, 'y')];
             held.extend((0..100).map(|n| (1000 + delay + n * interval, 'y')));
             assert_eq!(accepted(&held, 0), [1000], "{delay}/{interval}");
@@ -82,10 +89,10 @@ mod tests {
 
     #[test]
     fn separate_presses_are_accepted_and_impatient_ones_soon_get_through() {
-        assert_eq!(accepted(&[(1000, 'y'), (1800, 'y')], 0), [1000, 1800]);
+        assert_eq!(accepted(&[(1000, 'y'), (2000, 'y')], 0), [1000, 2000]);
         assert_eq!(
-            accepted(&[(1000, 'y'), (1250, 'y'), (1500, 'y')], 0),
-            [1000, 1500]
+            accepted(&[(1000, 'y'), (1400, 'y'), (1800, 'y')], 0),
+            [1000, 1800]
         );
         assert_eq!(accepted(&[(1000, 'j'), (1100, 'y')], 0), [1000, 1100]);
     }

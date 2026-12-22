@@ -1092,7 +1092,7 @@ impl EngineDriver {
                             .await;
                         self.emit_notice(
                             event_tx,
-                            "Command approval revoked. The next command will ask.",
+                            "Session approval revoked. The next command or live edit will ask.",
                         )
                         .await;
                     } else {
@@ -3346,11 +3346,11 @@ impl EngineDriver {
         let updated_policy = self.effective_policy();
         self.engine.set_policy_while_idle(updated_policy);
 
-        if new_mode.is_more_permissive_than(old_mode) {
+        // Consent to act on the live system says nothing about any other tier.
+        if new_mode.is_more_permissive_than(old_mode)
+            || (old_mode == ActorSandboxMode::System && new_mode != old_mode)
+        {
             self.revoke_session_grants();
-        }
-        if new_mode != ActorSandboxMode::System {
-            self.session_edits_approved = false;
         }
 
         let status = self.status_snapshot();
