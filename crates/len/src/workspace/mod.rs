@@ -7,7 +7,9 @@ pub mod governed;
 mod in_memory;
 mod review;
 pub use review::AmendReview;
+mod storage;
 pub mod tools;
+mod undo;
 pub mod unmanaged;
 
 pub use actor::{
