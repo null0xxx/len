@@ -4355,11 +4355,11 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
 
-        // Bind a closed ephemeral TCP port on loopback so the probe fails immediately
-        // as an offline endpoint without hitting any real service.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Reserve a loopback port without listening, so the probe fails immediately
+        // as an offline endpoint and no parallel test can take the port.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = reserved.local_addr().unwrap().port();
 
         let mut env = BTreeMap::new();
         env.insert("HOME".to_string(), home.display().to_string());

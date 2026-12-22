@@ -5913,9 +5913,10 @@ fn law_iv_json_error_stdout_across_subcommands() {
     let ws = TempDir::new().unwrap();
 
     // Closed port for health error
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Keep the port bound without listening, or a parallel test's server could take it.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
     let closed_url = format!("http://127.0.0.1:{closed_port}/v1");
 
     type SubcommandErrorCase<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>, u8);
@@ -6949,9 +6950,10 @@ async fn law_iv_readonly_subcommands_create_zero_xdg_dirs() {
     })
     .await;
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Keep the port bound without listening, or a parallel test's server could take it.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
     let closed_url = format!("http://127.0.0.1:{closed_port}/v1");
 
     let invocations: Vec<(Vec<&str>, u8)> = vec![
