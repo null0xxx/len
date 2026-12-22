@@ -66,7 +66,7 @@ pub struct GcReport {
 
 #[derive(Debug)]
 pub struct GcLock {
-    _fd: OwnedFd,
+    _fd: super::StoreLock,
 }
 
 pub fn try_acquire_gc_lock(paths: &StorePaths) -> StoreResult<Option<GcLock>> {
@@ -79,7 +79,9 @@ pub fn try_acquire_gc_lock(paths: &StorePaths) -> StoreResult<Option<GcLock>> {
         OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK,
     )?;
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(GcLock { _fd: fd })),
+        Ok(()) => Ok(Some(GcLock {
+            _fd: super::StoreLock(fd),
+        })),
         Err(Errno::WOULDBLOCK) => Ok(None),
         Err(e) => Err(io_err(Some(&lock_path), e)),
     }
@@ -127,7 +129,7 @@ pub fn run_gc_at(paths: &StorePaths, policy: &GcPolicy, now: SystemTime) -> Stor
 enum LockProbe {
     Missing,
     ContendedOrUnsafe,
-    Acquired(OwnedFd),
+    Acquired(super::StoreLock),
 }
 
 fn probe_and_lock_at(dir_fd: &impl AsFd, leaf: &str) -> LockProbe {
@@ -150,7 +152,7 @@ fn probe_and_lock_at(dir_fd: &impl AsFd, leaf: &str) -> LockProbe {
         return LockProbe::ContendedOrUnsafe;
     }
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => LockProbe::Acquired(fd),
+        Ok(()) => LockProbe::Acquired(super::StoreLock(fd)),
         Err(_) => LockProbe::ContendedOrUnsafe,
     }
 }
@@ -269,7 +271,7 @@ struct UndoTurnFile {
 }
 
 struct WorkspaceUndoState {
-    _ws_lock: Option<OwnedFd>,
+    _ws_lock: Option<super::StoreLock>,
     ws_dir_fd: OwnedFd,
     ws_path: PathBuf,
     turns_root_fd: Option<OwnedFd>,
@@ -847,7 +849,7 @@ fn collect_strings_from_json(val: &Value, out: &mut BTreeSet<String>) {
 
 struct CacheVictim {
     parent_fd: Arc<OwnedFd>,
-    _ws_lock: Option<Arc<OwnedFd>>,
+    _ws_lock: Option<Arc<super::StoreLock>>,
     name: String,
     full_path: PathBuf,
     is_dir: bool,
@@ -867,7 +869,7 @@ fn sweep_cache_lru(cache_dir: &Path, policy: &GcPolicy, report: &mut GcReport) -
 
     let cache_fd = Arc::new(cache_fd);
     let mut victims = Vec::new();
-    let mut ws_locks: Vec<Arc<OwnedFd>> = Vec::new();
+    let mut ws_locks: Vec<Arc<super::StoreLock>> = Vec::new();
     let shadows_path = cache_dir.join("shadows");
     if let Some(shadows_fd) = open_dir_at_nofollow(cache_fd.as_ref(), "shadows", &shadows_path)? {
         let shadows_fd = Arc::new(shadows_fd);
@@ -1011,7 +1013,7 @@ fn has_active_shadow_lock_at(ws_fd: &impl AsFd, shadow_name: &str, shadow_path: 
 
 fn inspect_cache_victim_at(
     parent_fd: &Arc<OwnedFd>,
-    ws_lock: Option<Arc<OwnedFd>>,
+    ws_lock: Option<Arc<super::StoreLock>>,
     name: &str,
     full_path: &Path,
     is_shadow_entry: bool,
@@ -1098,7 +1100,7 @@ fn sweep_old_sessions(
                     Err(e) => return Err(e),
                 };
                 match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-                    Ok(()) => fd,
+                    Ok(()) => super::StoreLock(fd),
                     Err(Errno::WOULDBLOCK) => {
                         report.skipped_locked_sessions += 1;
                         continue;
@@ -1467,11 +1469,15 @@ mod tests {
             tmp.path().join("cache"),
             tmp.path().join("state"),
         );
-        let _held = try_acquire_gc_lock(&paths)
+        let held = try_acquire_gc_lock(&paths)
             .unwrap()
             .expect("first gc lock succeeds");
         let report = run_gc(&paths, &GcPolicy::default()).expect("contended gc must return Ok");
         assert!(report.skipped_contended);
+        let inherited = rustix::io::fcntl_dupfd_cloexec(&held._fd.0, 0).unwrap();
+        drop(held);
+        assert!(try_acquire_gc_lock(&paths).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]

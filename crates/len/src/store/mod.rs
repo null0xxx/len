@@ -620,7 +620,7 @@ pub trait SessionStore: Send + Sync {
 }
 
 #[derive(Debug)]
-struct StoreLock(OwnedFd);
+pub(crate) struct StoreLock(pub(crate) OwnedFd);
 
 impl Drop for StoreLock {
     fn drop(&mut self) {

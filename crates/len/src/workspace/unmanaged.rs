@@ -55,6 +55,7 @@ use super::{
     is_universally_denied_write_path, map_lenrek_error, normalize_dir_path, normalize_file_path,
     opt_str, parse_tool_args, req_str,
 };
+use crate::store::StoreLock;
 
 const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by len.\n";
 const UNMANAGED_STAGE_PREFIX: &str = ".len-stage";
@@ -612,6 +613,18 @@ struct UndoDirs {
     objects: SafeDir,
     turns: SafeDir,
     tmp: SafeDir,
+}
+
+fn lock_undo(dir: &SafeDir) -> Result<StoreLock, WorkspaceError> {
+    lock_exclusive(dir, "LOCK")
+        .map(StoreLock)
+        .map_err(map_lenrek_error)
+}
+
+fn read_lock_undo(dir: &SafeDir) -> Result<Option<StoreLock>, WorkspaceError> {
+    lock_shared_existing(dir, "LOCK")
+        .map(|fd| fd.map(StoreLock))
+        .map_err(map_lenrek_error)
 }
 
 /// Kernel `flock(LOCK_EX | LOCK_NB)` leased shadow directory cleaned up automatically on Drop
@@ -1750,7 +1763,7 @@ impl Workspace for UnmanagedWorkspace {
             .ok_or_else(|| WorkspaceError::Rejected("no active shadow".to_string()))?;
 
         let dirs = ensure_unmanaged_undo_dirs(&self.ws_id, self.config.unmanaged_roots.as_ref())?;
-        let _lock = lock_exclusive(&dirs.ws_undo, "LOCK").map_err(map_lenrek_error)?;
+        let _lock = lock_undo(&dirs.ws_undo)?;
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
         self.recover_wal_locked(&dirs, &ws_dir)?;
 
@@ -1922,7 +1935,7 @@ impl Workspace for UnmanagedWorkspace {
         else {
             return Err(WorkspaceError::NothingToRevert);
         };
-        let _shared = lock_shared_existing(&dirs.ws_undo, "LOCK").map_err(map_lenrek_error)?;
+        let _shared = read_lock_undo(&dirs.ws_undo)?;
         if dirs
             .ws_undo
             .leaf_kind_nofollow("wal.json")
@@ -1961,7 +1974,7 @@ impl Workspace for UnmanagedWorkspace {
         else {
             return Err(WorkspaceError::NothingToRevert);
         };
-        let _lock = lock_exclusive(&dirs.ws_undo, "LOCK").map_err(map_lenrek_error)?;
+        let _lock = lock_undo(&dirs.ws_undo)?;
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
         self.recover_wal_locked(&dirs, &ws_dir)?;
 
@@ -2119,6 +2132,28 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
+
+    #[test]
+    fn undo_locks_end_at_scope_exit_even_with_inherited_descriptors() {
+        let tmp = TempDir::new().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        assert!(read_lock_undo(&dir).unwrap().is_none());
+        for exclusive in [true, false] {
+            let guard = if exclusive {
+                lock_undo(&dir).unwrap()
+            } else {
+                read_lock_undo(&dir).unwrap().unwrap()
+            };
+            // Model the open file description retained between fork and exec.
+            let inherited = rustix::io::fcntl_dupfd_cloexec(&guard.0, 0).unwrap();
+            let gc = fs::File::open(tmp.path().join("LOCK")).unwrap();
+            let probe = || flock(&gc, FlockOperation::NonBlockingLockExclusive);
+            assert_eq!(probe(), Err(Errno::WOULDBLOCK));
+            drop(guard);
+            probe().unwrap();
+            drop(inherited);
+        }
+    }
 
     fn test_config(roots: UnmanagedStorageRoots) -> WorkspaceConfig {
         WorkspaceConfig {
