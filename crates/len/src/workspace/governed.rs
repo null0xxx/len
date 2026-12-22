@@ -17,7 +17,8 @@ use len_core::{
     ActorSandboxMode, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
 };
 use lenrek::fs::{
-    BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, UnignoredPutMode, materialize_tree_nosync,
+    BlobSource, LeafKind, MAX_CONFIG_BYTES, MAX_METADATA_JSON_BYTES, SafeDir, UnignoredPutMode,
+    materialize_tree_nosync,
 };
 use lenrek::kernel::{
     AdmittedStep, AuthorizedLaw, CONFIG_FILE, CollapseMode, Delta, DeltaEntry, Entry, LawConfig,
@@ -29,7 +30,7 @@ use lenrek::kernel::{
 };
 use lenrek::sandbox::{TempDirGuard, new_run_tmp, new_work_shadow};
 use lenrek::store::{
-    RevertOutcome, commit_admitted, load_verified_baseline, parse_law_toml, plan_revert,
+    RevertOutcome, WalEntry, commit_admitted, load_verified_baseline, parse_law_toml, plan_revert,
     revert_expected,
 };
 use serde_json::{Value, json};
@@ -111,6 +112,27 @@ struct ReadyGoverned {
     base: VerifiedBaseline,
     live_law: LawSpec,
     cfg_sha: String,
+}
+
+/// Lenrek caps the node and the WAL when it reads them, not when it writes them. Refuse a step
+/// over that limit here, or the committed history could no longer be loaded or reverted.
+fn ensure_readable_step(step: &AdmittedStep) -> Result<(), WorkspaceError> {
+    let node = serde_json::to_vec_pretty(&step.node).map(|b| b.len());
+    let wal = serde_json::to_vec_pretty(&WalEntry {
+        target_head: Some(step.node.node_hash.clone()),
+        delta: step.node.delta.clone(),
+    })
+    .map(|b| b.len());
+    for size in [node, wal] {
+        let size = size.map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        if size > MAX_METADATA_JSON_BYTES {
+            return Err(WorkspaceError::Rejected(format!(
+                "this step is too large to record ({} files). Commit it in smaller parts.",
+                step.node.delta.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Governed workspace adapter wrapping upstream `lenrek`.
@@ -1465,6 +1487,8 @@ impl Workspace for GovernedWorkspace {
             }
         };
 
+        ensure_readable_step(&admitted)?;
+
         // CAS commit; on conflict, keep active_shadow intact so user's work is never lost!
         commit_admitted(
             &self.canon_root,
@@ -1818,6 +1842,7 @@ impl Workspace for GovernedWorkspace {
                 Some(message.to_string()),
             )
             .map_err(map_lenrek_error)
+            .and_then(|step| ensure_readable_step(&step).map(|()| step))
         })();
 
         let admitted = match commit_res {
@@ -3792,5 +3817,38 @@ mod tests {
         assert!(ws.stage_governance(GovernanceKind::TurnEnd).is_err());
         assert!(!ws_path.join("note").exists());
         eprintln!("LEN_EVIDENCE rejected_delta");
+    }
+
+    #[test]
+    fn a_step_lenrek_could_not_read_back_is_refused_before_anything_is_written() {
+        let tmp = TempDir::new().unwrap();
+        let ws_path = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        fs::create_dir_all(&ws_path).unwrap();
+        init_repo(&ws_path, &sample_law_toml_with_tests("[\"true\"]"), true);
+        let mut ws = GovernedWorkspace::open(&ws_path, test_cfg(ExecutionMode::Ask)).unwrap();
+        let wrote = ws.execute_tool(
+            "write_file",
+            r#"{"path":"src/extra.rs","content":"pub fn ok() {}\n"}"#,
+            &ToolContext::default(),
+        );
+        assert!(wrote.ok);
+        assert!(matches!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::LawAuthNeeded { .. }
+        ));
+        let proposal = ws.authorize_and_stage(true, None).unwrap().proposal_id;
+        let head = fs::read(ws_path.join(".lenrek/HEAD")).unwrap();
+
+        // The node stores the message, so this step exceeds what readers accept.
+        let refused = ws.commit_proposal(proposal, &"m".repeat(17 * 1024 * 1024));
+        assert!(matches!(refused, Err(WorkspaceError::Rejected(ref m)) if m.contains("too large")));
+        assert_eq!(fs::read(ws_path.join(".lenrek/HEAD")).unwrap(), head);
+        assert!(!ws_path.join("src/extra.rs").exists());
+        assert!(load_verified_snapshot(&ws_path).is_ok());
+
+        // W′ is intact, so the same work can still be committed.
+        ws.commit_proposal(proposal, "add extra").unwrap();
+        assert!(ws_path.join("src/extra.rs").exists());
+        assert!(load_verified_snapshot(&ws_path).is_ok());
     }
 }
