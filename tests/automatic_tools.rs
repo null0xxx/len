@@ -80,19 +80,19 @@ try:
     os.write(master, b"update value\r")
     if grant == "no":
         wait(cmd, lambda: cmd in screen())
-        os.write(master, b"y")
+        consent(master)
     wait(trust, lambda: trust in screen() and law in screen())
     assert not marker.exists()
-    os.write(master, b"y")
+    consent(master)
     if grant == "no":
         wait(cmd, lambda: counts[0] == 2)
         assert marker.read_text() == "before\n"
-        os.write(master, b"y")
+        consent(master)
     wait(review, lambda: review in screen())
     assert marker.read_text() == "before\nafter\nafter\n"
 
     assert counts == [0 if grant == "yes" else 2, 1, 1], counts
-    os.write(master, b"y")
+    consent(master)
     wait("commit", lambda: head.read_bytes() != initial and value.read_bytes()==b"after\n", False)
     wait("folded exploration", lambda: "Explored · 3 reads" in screen() and
          "invariants failed" in screen() and "invariants passed" in screen(), False)

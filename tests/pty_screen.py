@@ -1,6 +1,8 @@
 """Track the cursor moves, cell writes and clears used by Ratatui's PTY tests."""
 
+import os
 import re
+import time
 import unicodedata
 
 ansi = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -47,3 +49,9 @@ def draw(data):
 
 def screen():
     return "\n".join("".join(line).rstrip() for line in cells)
+
+
+def consent(master, key=b"y"):
+    """Press a consent key as a person would, after reading and apart from the last press."""
+    time.sleep(0.8)
+    os.write(master, key)

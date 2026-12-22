@@ -1,6 +1,7 @@
 //! Interactive Ratatui 0.30 TUI frontend (`TuiApp` state + `run_tui` async driver loop).
 
 pub mod approval;
+mod consent;
 pub mod highlight;
 mod layout;
 pub mod markdown;
@@ -236,6 +237,9 @@ pub struct TuiApp {
     pub composer: Composer,
     pub active_modal: Option<ActiveModal>,
     visible_decision: Option<approval::Receipt>,
+    /// When the current decision first appeared in its present form.
+    decision_shown: Option<(approval::Receipt, Instant)>,
+    presses: consent::PressFilter,
     reader: inspection::Reader,
     pub overlay: Option<Overlay>,
     pub completion: Option<CompletionPopup>,
@@ -270,6 +274,8 @@ impl TuiApp {
             composer: Composer::new(),
             active_modal: None,
             visible_decision: None,
+            decision_shown: None,
+            presses: consent::PressFilter::default(),
             reader: Default::default(),
             overlay: None,
             completion: None,
@@ -806,6 +812,21 @@ impl TuiApp {
             return vec![TuiAction::CancelTurn];
         }
         Vec::new()
+    }
+
+    /// Whether a key from the terminal may reach the app. Drops consent keys that are
+    /// auto-repeated or were typed before the question could be read.
+    fn admits_key(&mut self, key: &KeyEvent, now: Instant) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
+        let shown_at = self.decision_shown.as_ref().map_or(now, |(_, at)| *at);
+        let deliberate = self.presses.deliberate(key, shown_at, now);
+        let deciding = self
+            .active_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.is_editing_text());
+        deliberate || !deciding || !consent::PressFilter::grants(key.code)
     }
 
     /// Handle a terminal key event and return side-effect actions.
@@ -1862,7 +1883,11 @@ impl TuiApp {
                 ActiveModal::AmendConfirm(m) => m.render(frame, decision_area, &self.theme),
                 ActiveModal::RevertConfirm(m) => m.render(frame, decision_area, &self.theme),
             }
-            self.visible_decision = Some(modal.receipt((area.width, area.height), &self.status));
+            let receipt = modal.receipt((area.width, area.height), &self.status);
+            if self.decision_shown.as_ref().map(|(r, _)| r) != Some(&receipt) {
+                self.decision_shown = Some((receipt.clone(), Instant::now()));
+            }
+            self.visible_decision = Some(receipt);
             self.render_masthead(frame, Rect::new(area.x, area.y, area.width, 1));
             return;
         }
@@ -2570,7 +2595,17 @@ async fn poll_next_event(stream: &mut Option<EventStream>) -> Option<io::Result<
 }
 
 fn dispatch_term_event(app: &mut TuiApp, ev: Event, size: (u16, u16)) -> Vec<TuiAction> {
+    dispatch_term_event_at(app, ev, size, Instant::now())
+}
+
+fn dispatch_term_event_at(
+    app: &mut TuiApp,
+    ev: Event,
+    size: (u16, u16),
+    now: Instant,
+) -> Vec<TuiAction> {
     match ev {
+        Event::Key(key) if !app.admits_key(&key, now) => Vec::new(),
         Event::Key(key) => app.handle_key(key, size),
         Event::Mouse(mouse) => app.handle_mouse(mouse, size),
         Event::Paste(raw) => app.handle_paste(&raw),
@@ -3253,6 +3288,56 @@ mod tests {
         assert!(ctx_screen.contains("pin line 1"));
         assert!(ctx_screen.contains("pin line 2"));
         assert!(ctx_screen.contains("pin line 3"));
+    }
+
+    #[test]
+    fn terminal_auto_repeat_never_answers_a_question_but_declining_is_immediate() {
+        let ask = |app: &mut TuiApp| {
+            app.handle_ui_event(UiEvent::CommandApprovalRequested(CommandApprovalRequest {
+                op_id: OpId::new(2),
+                call_id: "c1".to_string(),
+                command: "make install".to_string(),
+                cwd: None,
+                timeout_secs: None,
+                actor_sandbox_mode: ActorSandboxMode::Confined,
+                raw_arguments: "{}".to_string(),
+            }));
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| app.render(frame)).unwrap();
+        };
+        let press = |app: &mut TuiApp, code, now| {
+            let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            dispatch_term_event_at(app, event, (80, 24), now)
+        };
+        let after = |ms| Instant::now() + Duration::from_millis(ms);
+
+        let mut app = make_app(true);
+        // The user is still typing "ay" into the draft when the question appears.
+        press(&mut app, KeyCode::Char('a'), Instant::now());
+        ask(&mut app);
+        for code in [KeyCode::Char('a'), KeyCode::Char('y'), KeyCode::Enter] {
+            assert!(press(&mut app, code, Instant::now()).is_empty());
+        }
+        assert!(app.active_modal.is_some());
+        let approved = press(&mut app, KeyCode::Char('y'), after(2000));
+        assert!(matches!(
+            approved.as_slice(),
+            [TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
+                approved: true,
+                ..
+            })]
+        ));
+
+        let mut app = make_app(true);
+        ask(&mut app);
+        let declined = press(&mut app, KeyCode::Char('n'), Instant::now());
+        assert!(matches!(
+            declined.as_slice(),
+            [TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
+                approved: false,
+                ..
+            })]
+        ));
     }
 
     #[test]
