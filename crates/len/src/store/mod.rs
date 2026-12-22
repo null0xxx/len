@@ -619,10 +619,21 @@ pub trait SessionStore: Send + Sync {
     fn list_session_ids(&self) -> StoreResult<Vec<String>>;
 }
 
+#[derive(Debug)]
+struct StoreLock(OwnedFd);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the open file description until exec.
+        // End the critical section here even if that copy is still open.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 /// Non-blocking exclusive `flock` sidecar guard (`0600` with `O_NOFOLLOW`).
 #[derive(Debug)]
 pub struct SessionLock {
-    _fd: OwnedFd,
+    _fd: StoreLock,
     pub path: PathBuf,
 }
 
@@ -640,7 +651,7 @@ impl SessionLock {
         )?;
         match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Self {
-                _fd: fd,
+                _fd: StoreLock(fd),
                 path: lock_path,
             }),
             Err(Errno::WOULDBLOCK) => Err(StoreError::SessionLocked {

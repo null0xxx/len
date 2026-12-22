@@ -453,17 +453,7 @@ fn read_regular_stat_at(
     }
 }
 
-struct IndexLock(OwnedFd);
-
-impl Drop for IndexLock {
-    fn drop(&mut self) {
-        // A concurrent fork may retain the open file description until exec.
-        // End the critical section here even if that copy is still open.
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
-
-fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<IndexLock> {
+fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<super::StoreLock> {
     let lock_path = cache_dir.join("sessions.sqlite.lock");
     let lock_fd = open_secure_file_0600(
         cache_fd,
@@ -472,7 +462,7 @@ fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<Index
         OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK,
     )?;
     flock(&lock_fd, FlockOperation::LockExclusive).map_err(|e| io_err(Some(&lock_path), e))?;
-    Ok(IndexLock(lock_fd))
+    Ok(super::StoreLock(lock_fd))
 }
 
 fn ensure_sqlite_sidecars_0600(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<()> {

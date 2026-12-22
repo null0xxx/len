@@ -93,7 +93,7 @@ pub struct FlightRecorder {
     dir_path: PathBuf,
     leaf_name: String,
     dir_fd: OwnedFd,
-    _lock_fd: OwnedFd,
+    _lock_fd: super::StoreLock,
     fd: OwnedFd,
     current_bytes: u64,
 }
@@ -263,7 +263,7 @@ fn open_and_lock_sidecar(
     lock_leaf: &str,
     lock_path: &Path,
     log_leaf: &str,
-) -> StoreResult<OwnedFd> {
+) -> StoreResult<super::StoreLock> {
     let fd = open_secure_file_0600(
         dir_fd,
         lock_leaf,
@@ -271,7 +271,7 @@ fn open_and_lock_sidecar(
         OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK,
     )?;
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(fd),
+        Ok(()) => Ok(super::StoreLock(fd)),
         Err(Errno::WOULDBLOCK) => Err(StoreError::SessionLocked {
             session_id: log_leaf.to_string(),
         }),
@@ -1723,10 +1723,12 @@ mod tests {
         assert!(logs_dir.join("flight.jsonl.1").exists());
         assert!(logs_dir.join("flight.jsonl.2").exists());
 
+        let inherited = rustix::io::fcntl_dupfd_cloexec(&rec._lock_fd.0, 0).unwrap();
         drop(rec);
 
         // Once dropped, a new FlightRecorder::open succeeds cleanly
         let rec2 = FlightRecorder::open(cfg).unwrap();
+        drop(inherited);
         drop(rec2);
 
         // Symlinked sidecar lockfile must fail closed
