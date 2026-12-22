@@ -27,14 +27,16 @@ impl Regions {
         draft: &len_core::RenderedComposer,
         popup: Option<&CompletionPopup>,
     ) -> Self {
-        let rows = draft
-            .visual_lines
-            .len()
-            .clamp(1, if area.height <= 14 { 2 } else { 6 }) as u16;
+        let max_rows = match area.height {
+            0..=6 => 1,
+            7..=14 => 2,
+            _ => 6,
+        };
+        let rows = draft.visual_lines.len().clamp(1, max_rows) as u16;
         let [header, transcript, composer, hint] = Layout::vertical([
             Constraint::Length(if area.height >= 9 { 3 } else { 1 }),
-            Constraint::Min(1),
-            Constraint::Length(rows + 1),
+            Constraint::Min(0),
+            Constraint::Length(rows + 2),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -289,7 +291,7 @@ mod tests {
         ] {
             app.status.workspace_state = state;
             for (w, h, min) in [
-                (39, 10, 4),
+                (39, 10, 3),
                 (40, 12, 4),
                 (59, 13, 4),
                 (60, 12, 4),
@@ -340,6 +342,28 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_rules_frame_prompt_above_footer() {
+        let mut app = make_app(true);
+        for (w, h) in [(10, 5), (40, 6), (40, 12), (80, 24)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for draft in ["", "one\ntwo"] {
+                app.composer.set_text(draft);
+                term.draw(|f| app.render(f)).unwrap();
+                let buf = term.backend().buffer();
+                let top = app.composer_area.y;
+                for x in 0..w {
+                    assert_eq!(buf[(x, top)].symbol(), "─");
+                    assert_eq!(buf[(x, h - 2)], buf[(x, top)]);
+                }
+                assert_eq!(buf[(0, top + 1)].symbol(), ">");
+                assert_ne!(buf[(w - 1, top + 1)].symbol(), "│");
+                assert_eq!(buf[(1, h - 1)].symbol(), "E");
+                assert_eq!(term.get_cursor_position().unwrap().y, h - 3);
+            }
+        }
+    }
+
+    #[test]
     fn exact_width_keeps_caret_and_submitted_graphemes() {
         let mut app = make_app(true);
         for (w, h) in [
@@ -364,7 +388,7 @@ mod tests {
                 term.draw(|f| app.render(f)).unwrap();
                 let cursor = term.get_cursor_position().unwrap();
                 assert_eq!(cursor.x, 2);
-                assert_eq!(cursor.y, h - 2 - u16::from(key == Some(KeyCode::Up)));
+                assert_eq!(cursor.y, h - 3 - u16::from(key == Some(KeyCode::Up)));
                 if key == Some(KeyCode::Up) {
                     let buf = term.backend().buffer();
                     assert_eq!(buf[(3, cursor.y)].symbol(), "e\u{301}");

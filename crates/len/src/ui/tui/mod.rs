@@ -1895,7 +1895,7 @@ impl TuiApp {
             self.theme.composer_border
         };
         let block = Block::default()
-            .borders(Borders::TOP)
+            .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(border_style);
         let mut inner = block.inner(area);
         frame.render_widget(block, area);
