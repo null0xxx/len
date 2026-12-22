@@ -53,5 +53,5 @@ def screen():
 
 def consent(master, key=b"y"):
     """Press a consent key as a person would, after reading and apart from the last press."""
-    time.sleep(0.8)
+    time.sleep(1.1)
     os.write(master, key)

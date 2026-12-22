@@ -18,7 +18,7 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{
     Pid, PidfdFlags, Signal, getppid, kill_process, kill_process_group, pidfd_open,
-    set_parent_process_death_signal, setsid,
+    set_parent_process_death_signal, setsid, test_kill_process_group,
 };
 
 use super::WorkspaceError;
@@ -27,6 +27,8 @@ use super::actor::is_denied_actor_env_key;
 pub const SYSTEM_EXEC_ARG: &str = "--internal-len-system-exec";
 /// Output still in flight when the command exits. A background process may hold the pipes open.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
+/// A command running as another user cannot be killed. Do not wait for it longer than this.
+const KILL_WAIT: Duration = Duration::from_secs(2);
 /// Used only where the kernel cannot report the exit through a pidfd.
 const EXIT_POLL: Duration = Duration::from_millis(25);
 
@@ -114,11 +116,36 @@ impl Running {
     }
 }
 
+impl Running {
+    /// The exit status, or `None` if the command survived the signal.
+    fn wait_after_kill(&mut self) -> io::Result<Option<ExitStatus>> {
+        let give_up = Instant::now() + KILL_WAIT;
+        loop {
+            match self.0.try_wait()? {
+                None if Instant::now() < give_up => std::thread::sleep(EXIT_POLL),
+                status => return Ok(status),
+            }
+        }
+    }
+
+    /// Whether any process of the command's group is left. Killed ones vanish shortly.
+    fn group_survives(&self) -> bool {
+        let group = Pid::from_child(&self.0);
+        (0..10).all(|_| {
+            let exists = test_kill_process_group(group) != Err(Errno::SRCH);
+            if exists {
+                std::thread::sleep(EXIT_POLL);
+            }
+            exists
+        })
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
             self.kill();
-            let _ = self.0.wait();
+            let _ = self.wait_after_kill();
         }
     }
 }
@@ -180,12 +207,26 @@ fn supervise(running: &mut Running, req: &SystemCommand<'_>) -> io::Result<Confi
     }
 
     let status = match exited {
-        Some((status, _)) => status,
+        Some((status, _)) => {
+            if stdout.is_open() || stderr.is_open() {
+                stderr.note(
+                    "len: a background process still writes to this output, which is now closed. \
+                     Redirect its output to a file to keep it running.",
+                );
+            }
+            Some(status)
+        }
         None => {
             running.kill();
-            let status = running.0.wait()?;
+            let status = running.wait_after_kill()?;
             stdout.read_available()?;
             stderr.read_available()?;
+            if status.is_none() || running.group_survives() {
+                stderr.note(
+                    "len: part of this command could not be stopped and may still be running, \
+                     for example because it runs as another user.",
+                );
+            }
             status
         }
     };
@@ -193,9 +234,11 @@ fn supervise(running: &mut Running, req: &SystemCommand<'_>) -> io::Result<Confi
         124
     } else {
         // Shells report death by signal as 128 plus its number.
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        status.map_or(128 + Signal::KILL.as_raw(), |status| {
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        })
     };
     Ok(ConfinedOutput {
         exit_code,
@@ -253,6 +296,16 @@ impl<R: io::Read + AsFd> Capture<R> {
             }
         }
         Ok(())
+    }
+
+    /// Add a line of our own, after whatever the command wrote.
+    fn note(&mut self, text: &str) {
+        let last = self.tail.back().or(self.head.last());
+        if last.is_some_and(|byte| *byte != b'\n') {
+            self.push(b"\n");
+        }
+        self.push(text.as_bytes());
+        self.push(b"\n");
     }
 
     fn push(&mut self, chunk: &[u8]) {

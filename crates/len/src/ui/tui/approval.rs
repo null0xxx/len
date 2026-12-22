@@ -1179,8 +1179,8 @@ impl ReviewScroll {
         }
         true
     }
-    /// Returns how many wrapped rows remain below the visible part.
-    fn draw(&self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) -> usize {
+    /// Whenever text continues below, the last row says so.
+    fn draw(&self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
         let width = usize::from(area.width);
         let mut starts = vec![0];
         let mut pos = 0;
@@ -1210,7 +1210,12 @@ impl ReviewScroll {
         if self.step.replace(0) != 0 || self.anchor.get() == usize::MAX {
             self.anchor.set(starts[top]);
         }
-        let mut rows = vec![Line::default(); usize::from(area.height)];
+        let total = starts.len() - 1;
+        let mut visible = usize::from(area.height);
+        if top + visible < total && visible > 1 {
+            visible -= 1;
+        }
+        let mut rows = vec![Line::default(); visible];
         let mut row = top;
         let mut pos = 0;
         for line in &lines {
@@ -1237,9 +1242,13 @@ impl ReviewScroll {
                 break;
             }
         }
-        let visible = rows.len();
+        if top + visible < total {
+            rows.push(Line::from(format!(
+                "▼ {} more · j/k",
+                total - top - visible
+            )));
+        }
         frame.render_widget(Paragraph::new(rows), area);
-        (starts.len() - 1).saturating_sub(top + visible)
     }
 }
 
@@ -1567,7 +1576,7 @@ impl CommandApprovalModal {
         }
         subject.append(&mut lines);
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
-        let below = self.scroll.draw(frame, rows[0], subject);
+        self.scroll.draw(frame, rows[0], subject);
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(
@@ -1582,19 +1591,11 @@ impl CommandApprovalModal {
                     theme.footer_hint,
                 ),
                 Line::styled(
-                    format!(
-                        "{}{}",
-                        match (self.allowed, &self.req.change) {
-                            (true, Some(_)) => "[a] Allow edits this session  j/k read",
-                            (true, None) => "[a] Approve for session  j/k read",
-                            (false, _) => "j/k read",
-                        },
-                        if below > 0 {
-                            format!("  ▼ {below} more")
-                        } else {
-                            String::new()
-                        }
-                    ),
+                    match (self.allowed, &self.req.change) {
+                        (true, Some(_)) => "[a] Allow edits this session  j/k read",
+                        (true, None) => "[a] Approve for session  j/k read",
+                        (false, _) => "j/k read",
+                    },
                     theme.notice,
                 ),
             ]),
@@ -2104,7 +2105,8 @@ pub(super) struct Receipt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecisionState {
-    Command(OpId),
+    /// The same operation asks again if the file changed, hence the digest.
+    Command(OpId, Option<String>),
     Law(ConfirmId, OpId),
     Revert(ConfirmId, OpId, RevertChoice),
     Proposal(ConfirmId, ProposalId, bool, bool),
@@ -2122,7 +2124,10 @@ impl ActiveModal {
 
     pub(super) fn receipt(&self, size: (u16, u16), status: &StatusSnapshot) -> Receipt {
         let state = match self {
-            Self::CommandApproval(m) => DecisionState::Command(m.req.op_id),
+            Self::CommandApproval(m) => DecisionState::Command(
+                m.req.op_id,
+                m.req.change.as_ref().map(|change| change.digest.clone()),
+            ),
             Self::LawAuth(m) => DecisionState::Law(m.view.confirm_id, m.view.op_id),
             Self::RevertConfirm(m) => {
                 DecisionState::Revert(m.view.confirm_id, m.view.op_id, m.choice())

@@ -832,6 +832,16 @@ fn reject_include_on_tui_launch(
     Ok(())
 }
 
+/// Whether commands and edits would reach the live files of the current folder.
+fn acts_live(runtime: &RuntimeConfig) -> bool {
+    runtime.config.sandbox.mode == ActorSandboxMode::System
+        && matches!(
+            runtime.config.execution_mode,
+            ExecutionMode::Ask | ExecutionMode::Auto
+        )
+        && crate::workspace::allows_system_access(&runtime.workspace)
+}
+
 async fn run_default_launch(cli: Cli, mut runtime: RuntimeConfig) -> ExitCode {
     let format = cli.output_format();
     let stdin_is_tty = io::stdin().is_terminal();
@@ -874,9 +884,9 @@ async fn run_default_launch(cli: Cli, mut runtime: RuntimeConfig) -> ExitCode {
         let choice = super::launch::choose_folder(
             &runtime.workspace,
             home.as_deref(),
-            runtime.config.sandbox.mode == ActorSandboxMode::System,
+            acts_live(&runtime),
             &mut io::stdin().lock(),
-            &mut io::stderr().lock(),
+            &mut io::stdout().lock(),
         );
         match choice {
             Ok(super::launch::Launch::Open(folder)) => runtime.workspace = folder,

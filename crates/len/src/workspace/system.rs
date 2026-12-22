@@ -14,6 +14,7 @@ use len_core::{
 };
 use lenrek::fs::SafeDir;
 use lenrek::kernel::{CONFIG_FILE, DeltaEntry, Entry, LawConfig, hash_blob};
+use rustix::process::geteuid;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -80,13 +81,17 @@ impl PlannedChange {
     }
 
     /// Consent is given to this exact change of this exact file.
-    fn preview(&self) -> ChangePreview {
+    fn digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.rel.as_bytes());
         for side in [self.old.as_ref().map(|(b, _)| b), self.new.as_ref()] {
             hasher.update([0, u8::from(side.is_some())]);
             hasher.update(side.map_or_else(String::new, |bytes| hash_blob(bytes)));
         }
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn preview(&self, digest: String) -> ChangePreview {
         let mut diff = UnifiedDiffAcc::default();
         diff.push_entry(
             &self.rel,
@@ -102,7 +107,7 @@ impl PlannedChange {
         ChangePreview {
             path: self.rel.clone(),
             diff,
-            digest: format!("{:x}", hasher.finalize()),
+            digest,
         }
     }
 }
@@ -113,12 +118,29 @@ fn read_live(root: &SafeDir, rel: &str) -> Result<Option<(Vec<u8>, u32)>, Worksp
         Err(WorkspaceError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
+    if st.st_uid != geteuid().as_raw() {
+        return Err(WorkspaceError::Rejected(format!(
+            "`{rel}` belongs to another user, and editing would change its owner. \
+             Use run_command instead."
+        )));
+    }
     let bytes = read_file_fd_capped(&fd, MAX_UNDOABLE_FILE_BYTES)?.ok_or_else(|| {
         WorkspaceError::Rejected(format!(
             "`{rel}` is too large to edit with undo. Use run_command instead."
         ))
     })?;
     Ok(Some((bytes, st.st_mode & 0o777)))
+}
+
+/// Resolve links in the part of `path` that exists.
+fn canonical_even_if_missing(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        if let Ok(canonical) = existing.canonicalize() {
+            let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
+            return canonical.join(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The nearest folder at or above `dir` that holds a `lenrek.toml`, whatever its type.
@@ -142,12 +164,11 @@ impl SystemWorkspace {
         SafeDir::open_root(&root).map_err(map_lenrek_error)?;
         config.actor_sandbox.mode = ActorSandboxMode::System;
         for dir in &mut config.protected_dirs {
-            if let Ok(canonical) = dir.canonicalize() {
-                *dir = canonical;
-            }
+            *dir = canonical_even_if_missing(dir);
         }
         let journal = UndoJournal::new(
             &root,
+            true,
             workspace_id_for_root(&root),
             config.unmanaged_roots.clone(),
             &config.session_id,
@@ -281,12 +302,16 @@ impl SystemWorkspace {
     ) -> Result<ToolResult, WorkspaceError> {
         let changed = !plan.is_noop();
         if changed {
-            let preview = plan.preview();
+            let digest = plan.digest();
             let approved = self.config.execution_mode == ExecutionMode::Auto
-                || ctx.edits_approved
-                || ctx.approved_change == Some(preview.digest.as_str());
+                || match ctx.approved_change {
+                    // An answer to a question counts for that question only, even if it also
+                    // allows later edits.
+                    Some(answered) => answered == digest,
+                    None => ctx.edits_approved,
+                };
             if !approved {
-                self.pending_change = Some(preview);
+                self.pending_change = Some(plan.preview(digest));
                 return Err(WorkspaceError::ApprovalRequired(
                     "changing a live file requires user approval in ask mode".to_string(),
                 ));

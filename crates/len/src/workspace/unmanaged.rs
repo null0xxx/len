@@ -122,6 +122,7 @@ impl UnmanagedWorkspace {
         let ws_id = workspace_id_for_root(&canon_root);
         let journal = UndoJournal::new(
             &canon_root,
+            false,
             ws_id.clone(),
             config.unmanaged_roots.clone(),
             &config.session_id,
@@ -2311,7 +2312,6 @@ mod tests {
 
     #[test]
     fn recovery_never_overwrites_a_file_someone_else_changed_unless_forced() {
-        use std::os::unix::fs::OpenOptionsExt;
         let tmp = crate::private_tempdir();
         let (mut ws, project, undo, head) = committed_edit(&tmp);
         let record: Value = serde_json::from_slice(
@@ -2319,19 +2319,7 @@ mod tests {
         )
         .unwrap();
         // An interrupted second write, after which the user repaired the file by hand.
-        let wal = json!({
-            "op": "apply",
-            "undo_id": "interrupted",
-            "stage_prefix": ".len-stage",
-            "delta": record["delta"],
-        });
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(undo.join("wal.json"))
-            .unwrap();
-        serde_json::to_writer(file, &wal).unwrap();
+        interrupt(&undo, "interrupted", "apply", &record["delta"]);
         fs::write(project.join("a.txt"), "repaired by hand\n").unwrap();
 
         assert!(
@@ -2364,5 +2352,83 @@ mod tests {
             "before\n"
         );
         assert!(!undo.join("wal.json").exists());
+    }
+
+    /// Leave the journal as a crash would.
+    fn interrupt(undo: &Path, head: &str, op: &str, delta: &Value) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let wal = json!({
+            "op": op, "undo_id": head, "stage_prefix": ".len-stage", "delta": delta,
+        });
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(undo.join("wal.json"))
+            .unwrap();
+        serde_json::to_writer(file, &wal).unwrap();
+    }
+
+    #[test]
+    fn reverting_after_an_interruption_restores_the_original_content() {
+        for (op, live) in [
+            // The edit was recorded, but its WAL was still there.
+            ("apply", "after\n"),
+            // An earlier /revert had written the file, but not yet moved the pointer.
+            ("revert", "before\n"),
+        ] {
+            let tmp = crate::private_tempdir();
+            let (mut ws, project, undo, head) = committed_edit(&tmp);
+            let record: Value = serde_json::from_slice(
+                &fs::read(undo.join("turns").join(undo_record_path(&head))).unwrap(),
+            )
+            .unwrap();
+            let mut delta: Delta = serde_json::from_value(record["delta"].clone()).unwrap();
+            if op == "revert" {
+                delta = invert(&delta);
+            }
+            fs::write(project.join("a.txt"), live).unwrap();
+            interrupt(&undo, &head, op, &serde_json::to_value(&delta).unwrap());
+
+            let plan = ws.stage_revert().unwrap();
+            let outcome = ws.commit_revert(&plan.expected_head, false).unwrap();
+            assert_eq!(outcome.new_head, None, "{op}");
+            assert_eq!(
+                fs::read_to_string(project.join("a.txt")).unwrap(),
+                "before\n",
+                "{op}"
+            );
+            assert!(matches!(
+                ws.stage_revert(),
+                Err(WorkspaceError::NothingToRevert)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_directory_can_be_reverted_without_force() {
+        let tmp = crate::private_tempdir();
+        let (mut ws, project, _, _) = committed_edit(&tmp);
+        for (tool, args) in [
+            ("delete_file", r#"{"path":"a.txt"}"#),
+            ("write_file", r#"{"path":"a.txt/inner","content":"x"}"#),
+        ] {
+            let done = ws.execute_tool(tool, args, &ToolContext::default());
+            assert!(done.ok, "{}", done.output_for_api);
+        }
+        let StageGovernanceOutcome::ProposalStaged(proposal) =
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!("expected ProposalStaged");
+        };
+        ws.commit_proposal(proposal.proposal_id, "").unwrap();
+        assert!(project.join("a.txt/inner").exists());
+        let plan = ws.stage_revert().unwrap();
+        assert!(plan.cas_drifted_paths.is_empty());
+        ws.commit_revert(&plan.expected_head, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(project.join("a.txt")).unwrap(),
+            "after\n"
+        );
     }
 }

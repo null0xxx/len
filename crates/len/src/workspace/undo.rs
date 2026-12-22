@@ -25,7 +25,7 @@ use super::storage::{
 use super::system::refuse_governed;
 use super::tools::{
     apply_delta_safe, delete_file_safe, ensure_parent_dir_safe, inspect_target_leaf,
-    open_file_ro_safe, select_stage_location, write_temp_and_renameat,
+    open_file_ro_safe, select_stage_location, write_staged_and_renameat,
 };
 use super::{
     RevertCommitOutcome, RevertStageOutput, UnmanagedStorageRoots, WorkspaceError, map_lenrek_error,
@@ -92,6 +92,8 @@ pub(super) struct Change<'a> {
 
 pub(super) struct UndoJournal {
     root: PathBuf,
+    /// Leave governed subfolders alone. Required for system access.
+    spares_governed: bool,
     ws_id: String,
     roots: Option<UnmanagedStorageRoots>,
     session_id: String,
@@ -130,6 +132,7 @@ fn from_json<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> Result<T
 impl UndoJournal {
     pub(super) fn new(
         root: &Path,
+        spares_governed: bool,
         ws_id: String,
         roots: Option<UnmanagedStorageRoots>,
         session_id: &str,
@@ -138,6 +141,7 @@ impl UndoJournal {
         validate_session_id(session_id)?;
         Ok(Self {
             root: root.to_path_buf(),
+            spares_governed,
             ws_id,
             roots,
             session_id: session_id.to_string(),
@@ -164,6 +168,7 @@ impl UndoJournal {
         let dirs = ensure_unmanaged_undo_dirs(&self.ws_id, self.roots.as_ref())?;
         let _lock = lock_undo(&dirs.ws_undo)?;
         self.recover(&dirs, ws_dir, false)?;
+        self.ensure_may_write(change.delta)?;
         before()?;
 
         let previous = self.latest(&dirs)?;
@@ -224,7 +229,8 @@ impl UndoJournal {
         if let Err(cause) = applied {
             // Without a complete rollback the WAL is the only way back. Keep it.
             return Err(
-                match self.apply(&dirs, ws_dir, &invert(change.delta), change.modes.as_ref()) {
+                match self.apply_missing(&dirs, ws_dir, invert(change.delta), change.modes.as_ref())
+                {
                     Ok(()) => {
                         remove_wal(&dirs)?;
                         cause
@@ -301,8 +307,13 @@ impl UndoJournal {
             .is_some_and(|wal| wal.undo_id == expected_head);
         self.recover(&dirs, ws_dir, force && finishing)?;
         let latest = self.latest(&dirs)?;
+        // If the change is still the latest one, recovery only settled it. Undo it now.
+        let still_latest = latest
+            .as_ref()
+            .is_some_and(|(pointer, _)| pointer.latest_id == expected_head);
         if let Some(wal) = interrupted
             && finishing
+            && !still_latest
         {
             self.head = latest.map(|(pointer, _)| pointer.latest_id);
             return Ok(RevertCommitOutcome {
@@ -332,6 +343,7 @@ impl UndoJournal {
         }
 
         let inverse = invert(&record.delta);
+        self.ensure_may_write(&inverse)?;
         for entry in &inverse {
             if let Some(Entry::File { sha256, .. }) = &entry.new {
                 dirs.objects.verify_blob_file(sha256).map_err(|e| {
@@ -408,8 +420,43 @@ impl UndoJournal {
         } else {
             invert(&wal.delta)
         };
-        self.apply(dirs, ws_dir, &delta, wal.modes.as_ref())?;
+        // A folder governed since then keeps its present state. Its own law covers it now.
+        let delta = delta
+            .into_iter()
+            .filter(|entry| self.ensure_may_write(std::slice::from_ref(entry)).is_ok())
+            .collect();
+        self.apply_missing(dirs, ws_dir, delta, wal.modes.as_ref())?;
         remove_wal(dirs)
+    }
+
+    fn ensure_may_write(&self, delta: &[DeltaEntry]) -> Result<(), WorkspaceError> {
+        if !self.spares_governed {
+            return Ok(());
+        }
+        delta.iter().try_for_each(|entry| {
+            let target = self.root.join(&entry.path);
+            refuse_governed(target.parent().unwrap_or(&self.root))
+        })
+    }
+
+    /// Apply only what the live tree does not hold yet. A write that failed because its folder
+    /// is read-only needs no rollback, and attempting one would fail the same way forever.
+    fn apply_missing(
+        &self,
+        dirs: &UndoDirs,
+        ws_dir: &SafeDir,
+        delta: Delta,
+        modes: Option<&FileModes>,
+    ) -> Result<(), WorkspaceError> {
+        let missing = drifted_paths(ws_dir, &delta)?;
+        let delta: Delta = delta
+            .into_iter()
+            .filter(|entry| missing.contains(&entry.path))
+            .collect();
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.apply(dirs, ws_dir, &delta, modes)
     }
 
     fn apply(
@@ -420,12 +467,9 @@ impl UndoJournal {
         modes: Option<&FileModes>,
     ) -> Result<(), WorkspaceError> {
         if let Some(modes) = modes {
-            return delta.iter().try_for_each(|entry| {
-                // A folder can become governed between an edit and its undo.
-                let target = self.root.join(&entry.path);
-                refuse_governed(target.parent().unwrap_or(&self.root))?;
-                apply_direct(ws_dir, &dirs.objects, entry, modes)
-            });
+            return delta
+                .iter()
+                .try_for_each(|entry| apply_direct(ws_dir, &dirs.objects, entry, modes));
         }
         let stage: StageLocation<'_> = select_stage_location(ws_dir, &dirs.tmp, STAGE_PREFIX)?;
         apply_delta_safe(
@@ -529,7 +573,7 @@ fn parent_pointer(dirs: &UndoDirs, record: &UndoRecord) -> Option<UndoPointer> {
 #[derive(PartialEq, Eq)]
 enum Live {
     Is(Option<Entry>),
-    /// A directory, special file or unreadable path. Never something this journal wrote.
+    /// A special file or unreadable path. Never something this journal wrote.
     Other,
 }
 
@@ -556,6 +600,8 @@ fn live_entry(ws_dir: &SafeDir, rel: &str) -> Result<Live, WorkspaceError> {
                 _ => Live::Other,
             }
         }
+        // Trees list files only, so a directory in place of a file means the file is absent.
+        FileType::Directory => Live::Is(None),
         _ => Live::Other,
     })
 }
@@ -613,7 +659,7 @@ fn apply_direct(
             })?;
             let (parent, leaf) = ensure_parent_dir_safe(ws_dir, rel)?;
             inspect_target_leaf(ws_dir.root_dev, &parent, &leaf, rel)?;
-            write_temp_and_renameat(&parent, &leaf, &bytes, mode)?;
+            write_staged_and_renameat(&parent, &leaf, &bytes, mode, STAGE_PREFIX)?;
             let (file, _) = open_file_ro_safe(ws_dir, rel)?;
             fsync(&file)
                 .and_then(|()| fsync(&parent))
@@ -778,6 +824,7 @@ mod tests {
         };
         let mut journal = UndoJournal::new(
             &live,
+            false,
             "ws".into(),
             Some(roots),
             "session",

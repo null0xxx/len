@@ -253,6 +253,10 @@ fn ask_mode_needs_consent_for_each_command_and_each_exact_change() {
     assert_eq!(first.path, "notes.txt");
     assert!(first.diff.contains("-one") && first.diff.contains("+two"));
 
+    let crlf = json!({ "path": "notes.txt", "content": "one\r\n" });
+    call(&mut ws, "write_file", crlf);
+    assert!(ws.take_change_preview().unwrap().diff.contains("+one\r\n"));
+
     // The file changes while the question is on screen. The old answer no longer counts.
     fs::write(&file, "someone else\n").unwrap();
     let approve = |digest: &str, ws: &mut SystemWorkspace| {
@@ -453,7 +457,125 @@ fn a_governed_folder_never_gets_system_access() {
     let plan = before.stage_revert().unwrap();
     assert!(before.commit_revert(&plan.expected_head, true).is_err());
     assert_eq!(fs::read_to_string(project.join("src/a")).unwrap(), "1");
+    // The refusal concerns that folder only. Work elsewhere continues.
+    let (ok, out) = call(
+        &mut before,
+        "write_file",
+        json!({ "path": "free.txt", "content": "x" }),
+    );
+    assert!(ok, "{out}");
     assert!(!project.join("src/ran").exists() && !project.join("new").exists());
+}
+
+#[test]
+fn a_change_published_from_a_shadow_is_not_undone_inside_a_folder_governed_since() {
+    let machine = Machine::new();
+    let parent = machine.home.join("work");
+    fs::create_dir_all(parent.join("app")).unwrap();
+    let mut config = machine.config(ExecutionMode::Auto);
+    config.actor_sandbox.mode = ActorSandboxMode::Confined;
+    let mut shadow = open_workspace(&parent, config).unwrap();
+    assert!(
+        call(
+            &mut *shadow,
+            "write_file",
+            json!({ "path": "app/a", "content": "1" })
+        )
+        .0
+    );
+    let StageGovernanceOutcome::ProposalStaged(proposal) =
+        shadow.stage_governance(GovernanceKind::TurnEnd).unwrap()
+    else {
+        panic!("expected a proposal")
+    };
+    shadow.commit_proposal(proposal.proposal_id, "").unwrap();
+    fs::write(parent.join("app/lenrek.toml"), "[law]\n").unwrap();
+
+    let mut ws = shadow.reopen_with_tier(ActorSandboxMode::System).unwrap();
+    let plan = ws.stage_revert().unwrap();
+    assert!(ws.commit_revert(&plan.expected_head, true).is_err());
+    assert_eq!(fs::read_to_string(parent.join("app/a")).unwrap(), "1");
+}
+
+#[test]
+fn a_failed_write_blocks_neither_later_edits_nor_undo() {
+    let machine = Machine::new();
+    let locked = machine.home.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("f"), "old\n").unwrap();
+    let mut ws = machine.open(ExecutionMode::Auto);
+    assert!(
+        call(
+            &mut ws,
+            "write_file",
+            json!({ "path": "ok.txt", "content": "1" })
+        )
+        .0
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    for (tool, args) in [
+        (
+            "write_file",
+            json!({ "path": "locked/f", "content": "new\n" }),
+        ),
+        ("delete_file", json!({ "path": "locked/f" })),
+        (
+            "write_file",
+            json!({ "path": "locked/created", "content": "new\n" }),
+        ),
+    ] {
+        assert!(!call(&mut ws, tool, args).0);
+        assert_eq!(fs::read_to_string(locked.join("f")).unwrap(), "old\n");
+    }
+    let (ok, out) = call(
+        &mut ws,
+        "write_file",
+        json!({ "path": "ok.txt", "content": "2" }),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(ok, "{out}");
+    let plan = ws.stage_revert().unwrap();
+    ws.commit_revert(&plan.expected_head, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(machine.home.join("ok.txt")).unwrap(),
+        "1"
+    );
+}
+
+#[test]
+fn files_of_another_user_are_left_to_commands() {
+    // Replacing a file gives it a new owner. Asking is refused before consent is even requested.
+    if geteuid().is_root() {
+        return;
+    }
+    let machine = Machine::new();
+    let mut ws = SystemWorkspace::open(Path::new("/"), machine.config(ExecutionMode::Ask)).unwrap();
+    let (ok, out) = call(
+        &mut ws,
+        "write_file",
+        json!({ "path": "etc/passwd", "content": "x" }),
+    );
+    assert!(
+        !ok && out["message"].as_str().unwrap().contains("another user"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_background_process_that_still_uses_the_output_is_reported() {
+    let machine = Machine::new();
+    let mut ws = machine.open(ExecutionMode::Auto);
+    let out = run(&mut ws, "sleep 3 & echo started");
+    assert_eq!(out["stdout"], "started\n");
+    assert!(
+        out["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("Redirect its output"),
+        "{out}"
+    );
+    let out = run(&mut ws, "sleep 3 >/dev/null 2>&1 & echo started");
+    assert_eq!(out["stderr"], "");
 }
 
 #[test]
@@ -674,7 +796,19 @@ async fn a_changed_file_is_asked_about_again_and_grants_end_with_the_tier() {
             "r1",
             "run_command",
             json!({ "command": "echo ran > ran" }),
-        )]));
+        )]))
+        .push_turn(ReplayTurn::DeltasAndOutcome {
+            deltas: vec![],
+            outcome: CompletionOutcome {
+                content: "done".to_string(),
+                reasoning_content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".to_string(),
+                usage: None,
+                timings: None,
+                wall_ms: 0,
+            },
+        });
     let driver = EngineDriver::with_adapters(
         CorePolicy {
             execution_mode: ExecutionMode::Ask,
@@ -699,7 +833,8 @@ async fn a_changed_file_is_asked_about_again_and_grants_end_with_the_tier() {
 
     let first = question(&mut session).await;
     fs::write(&file, "someone else\n").unwrap();
-    answer(&session, &first, false).await;
+    // Even "allow all edits" answers only the change that was shown.
+    answer(&session, &first, true).await;
     let again = question(&mut session).await;
     assert!(
         again
@@ -717,8 +852,9 @@ async fn a_changed_file_is_asked_about_again_and_grants_end_with_the_tier() {
     assert_eq!(command.change, None);
     assert_eq!(fs::read_to_string(&file).unwrap(), "len\n");
     assert!(machine.home.join("b.txt").exists() && !machine.home.join("ran").exists());
-    session.cancel();
+    answer(&session, &command, true).await;
     next(&mut session, |e| matches!(e, UiEvent::TurnFinished { .. })).await;
+    assert!(machine.home.join("ran").exists());
 
     for tier in [
         ActorSandboxMode::Confined,
@@ -729,7 +865,7 @@ async fn a_changed_file_is_asked_about_again_and_grants_end_with_the_tier() {
             .send(UiCommand::SetActorSandboxMode(tier))
             .await
             .unwrap();
-        // Status events of the cancelled turn may still be queued.
+        // Status events of the last turn may still be queued.
         loop {
             let UiEvent::StatusUpdated(status) =
                 next(&mut session, |e| matches!(e, UiEvent::StatusUpdated(_))).await

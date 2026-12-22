@@ -909,8 +909,7 @@ pub fn open_workspace(
 ) -> Result<Box<dyn Workspace>, WorkspaceError> {
     let state = detect_workspace_state(root)?;
     if config.actor_sandbox.mode == ActorSandboxMode::System {
-        let canonical = std::fs::canonicalize(root).map_err(WorkspaceError::from)?;
-        if state == WorkspaceState::Unmanaged && system::governing_folder(&canonical).is_none() {
+        if state == WorkspaceState::Unmanaged && allows_system_access(root) {
             return Ok(Box::new(SystemWorkspace::open(root, config)?));
         }
         config.actor_sandbox.mode = ActorSandboxMode::Networked;
@@ -921,6 +920,12 @@ pub fn open_workspace(
         | WorkspaceState::GovernedUninitialized
         | WorkspaceState::LiveDiverged => Ok(Box::new(GovernedWorkspace::open(root, config)?)),
     }
+}
+
+/// Whether neither `root` nor any folder above it is governed.
+#[must_use]
+pub fn allows_system_access(root: &Path) -> bool {
+    std::fs::canonicalize(root).is_ok_and(|root| system::governing_folder(&root).is_none())
 }
 
 /// Open `root` with exactly `tier`, or explain why it is unavailable.
