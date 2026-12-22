@@ -110,11 +110,11 @@ const SLASH_COMMANDS: &[SlashDef] = &[
     SlashDef {
         name: "/permissions",
         usage: "/permissions [revoke]",
-        description: "Inspect or revoke session command approval",
+        description: "Inspect or revoke session command and edit approval",
     },
     SlashDef {
         name: "/sandbox",
-        usage: "/sandbox [confined|networked|host]",
+        usage: "/sandbox [confined|networked|host|system]",
         description: "Inspect or switch actor command sandbox tier",
     },
     SlashDef {
@@ -1498,6 +1498,7 @@ impl TuiApp {
                 ("confined", "Isolated network + Landlock ABI V3"),
                 ("networked", "Outbound network + Landlock ABI V3"),
                 ("host", "HOST mode (no Landlock / PID ns)"),
+                ("system", "Live system: no sandbox, no W′"),
             ];
             let matches: Vec<CompletionItem> = modes
                 .iter()
@@ -1688,7 +1689,10 @@ impl TuiApp {
                     (_, other) if !matches!(other, "" | "revoke") => "Use /permissions [revoke]".to_string(),
                     (ExecutionMode::Ask, "revoke") if self.is_busy() => "Wait until idle to revoke command approval.".to_string(),
                     (ExecutionMode::Ask, "revoke") => return vec![TuiAction::SendCommand(UiCommand::RevokeCommandApproval)],
+                    (ExecutionMode::Ask, _) if self.status.session_commands_approved && self.status.actor_sandbox_mode == ActorSandboxMode::System => format!("Commands{} allowed on your live system this session. /permissions revoke restores prompts.", if self.status.session_edits_approved { " and edits" } else { "" }),
                     (ExecutionMode::Ask, _) if self.status.session_commands_approved => "Commands allowed this session. /permissions revoke restores prompts. Project checks and live changes need separate approval.".to_string(),
+                    (ExecutionMode::Ask, _) if self.status.session_edits_approved => "Edits to live files allowed this session. Commands still ask. /permissions revoke restores prompts.".to_string(),
+                    (ExecutionMode::Ask, _) if self.status.actor_sandbox_mode == ActorSandboxMode::System => "Ask prompts for every command and file change. No session approval.".to_string(),
                     (ExecutionMode::Ask, _) => "Ask prompts for commands. No session approval.".to_string(),
                     (ExecutionMode::ReadOnly, _) => "Read-only disables commands. Use /mode ask for prompts.".to_string(),
                     (mode, _) => format!("{} runs commands automatically. Use /mode ask for prompts.",mode.as_str()),
@@ -1749,7 +1753,7 @@ impl TuiApp {
                     self.flash_notice(format!("Actor sandbox mode: {mode}"));
                     self.transcript.push_notice(
                         &format!(
-                            "Actor sandbox mode: {mode} (use /sandbox <confined|networked|host>)"
+                            "Actor sandbox mode: {mode} (use /sandbox <confined|networked|host|system>)"
                         ),
                         false,
                     );
@@ -1764,9 +1768,12 @@ impl TuiApp {
                 "host" => vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
                     ActorSandboxMode::Host,
                 ))],
+                "system" => vec![TuiAction::SendCommand(UiCommand::SetActorSandboxMode(
+                    ActorSandboxMode::System,
+                ))],
                 _ => {
                     self.transcript
-                        .push_notice("Usage: /sandbox [confined|networked|host]", true);
+                        .push_notice("Usage: /sandbox [confined|networked|host|system]", true);
                     Vec::new()
                 }
             },
@@ -2735,6 +2742,7 @@ mod tests {
     fn sample_status(online: bool) -> StatusSnapshot {
         StatusSnapshot {
             session_commands_approved: false,
+            session_edits_approved: false,
             session_id: "01JTESTSESSION000000000001".to_string(),
             session_seq: 1,
             phase: EnginePhase::Idle,
@@ -3038,6 +3046,7 @@ mod tests {
             timeout_secs: Some(30),
             actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
+            change: None,
         }));
         let cmd_screen = render_app_to_string(&mut app, 90, 24);
         assert!(cmd_screen.contains("Confirm Confined Command"));
@@ -3301,6 +3310,7 @@ mod tests {
                 timeout_secs: None,
                 actor_sandbox_mode: ActorSandboxMode::Confined,
                 raw_arguments: "{}".to_string(),
+                change: None,
             }));
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
             terminal.draw(|frame| app.render(frame)).unwrap();
@@ -3376,6 +3386,7 @@ mod tests {
             timeout_secs: None,
             actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
+            change: None,
         }));
         assert!(app.active_modal.is_some());
         app.handle_ui_event(UiEvent::TurnFinished {
@@ -3681,6 +3692,7 @@ mod tests {
             timeout_secs: None,
             actor_sandbox_mode: ActorSandboxMode::Confined,
             raw_arguments: "{}".to_string(),
+            change: None,
         }));
         assert_eq!(app.handle_sigint(), TuiAction::CancelTurn);
         assert!(app.active_modal.is_none());
@@ -4048,6 +4060,7 @@ mod tests {
             timeout_secs: Some(90),
             actor_sandbox_mode: ActorSandboxMode::Host,
             raw_arguments: "{}".to_string(),
+            change: None,
         }));
         let mut modal_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
         modal_term.draw(|f| app.render(f)).unwrap();

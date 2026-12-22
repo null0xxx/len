@@ -121,6 +121,7 @@ impl UnmanagedWorkspace {
         let _ = SafeDir::open_root(&canon_root).map_err(map_lenrek_error)?;
         let ws_id = workspace_id_for_root(&canon_root);
         let journal = UndoJournal::new(
+            &canon_root,
             ws_id.clone(),
             config.unmanaged_roots.clone(),
             &config.session_id,
@@ -550,6 +551,13 @@ impl Workspace for UnmanagedWorkspace {
 
     fn set_actor_sandbox_mode(&mut self, mode: ActorSandboxMode) {
         self.config.actor_sandbox.mode = mode;
+    }
+
+    fn reopen_with_tier(
+        &self,
+        tier: ActorSandboxMode,
+    ) -> Result<Box<dyn Workspace>, WorkspaceError> {
+        super::open_tier(&self.canon_root, &self.config, tier)
     }
 
     fn active_shadow_id(&self) -> Option<ShadowId> {
@@ -1282,7 +1290,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: false,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!denied.ok);
@@ -1295,7 +1303,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(ok.ok, "run_command failed: {}", ok.output_for_api);
@@ -1542,7 +1550,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(cmd_res.ok, "run_command failed: {}", cmd_res.output_for_api);
@@ -1702,7 +1710,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 }
             )
             .ok
@@ -1842,7 +1850,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -1872,7 +1880,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -1945,7 +1953,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 },
             );
             assert!(!res.ok, "{tool} must fail in ReadOnly mode");
@@ -1972,7 +1980,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!bad_to.ok);
@@ -2158,7 +2166,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(mock_res.ok, "mock run_command failed: {mock_res:?}");
@@ -2175,7 +2183,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!missing_cwd.ok);
@@ -2196,7 +2204,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(

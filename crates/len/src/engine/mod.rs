@@ -26,9 +26,9 @@ use crate::store::index::{SearchHit, SessionSummary};
 use crate::store::jsonl::{ForkResult, ForkTarget};
 use crate::store::{StoreError, StorePaths};
 use crate::workspace::{
-    AmendStageOutput, CommitOutcome, LawAuthPreview, RevertCommitOutcome, RevertStageOutput,
-    SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult, UnmanagedStorageRoots,
-    WorkspaceConfig, WorkspaceError,
+    AmendStageOutput, ChangePreview, CommitOutcome, LawAuthPreview, RevertCommitOutcome,
+    RevertStageOutput, SandboxExecPaths, ShadowStatus, StagedProposal, ToolResult,
+    UnmanagedStorageRoots, WorkspaceConfig, WorkspaceError,
 };
 
 pub use cancel::EngineHandle;
@@ -294,6 +294,12 @@ pub fn workspace_config_from_runtime(
         session_id: session_id.into(),
         unmanaged_roots: Some(unmanaged_roots_from_xdg(&runtime.xdg)),
         sandbox_exec: driver.sandbox_exec.clone(),
+        protected_dirs: vec![
+            runtime.xdg.config_dir.clone(),
+            runtime.xdg.data_dir.clone(),
+            runtime.xdg.cache_dir.clone(),
+            runtime.xdg.state_dir.clone(),
+        ],
     }
 }
 
@@ -307,6 +313,7 @@ pub fn store_paths_from_runtime(runtime: &RuntimeConfig) -> StorePaths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub session_commands_approved: bool,
+    pub session_edits_approved: bool,
     pub session_id: String,
     pub session_seq: u64,
     pub phase: EnginePhase,
@@ -379,6 +386,8 @@ pub struct CommandApprovalRequest {
     pub timeout_secs: Option<u64>,
     pub actor_sandbox_mode: ActorSandboxMode,
     pub raw_arguments: String,
+    /// Set if the question is about changing a live file. `command` is then empty.
+    pub change: Option<ChangePreview>,
 }
 
 /// Commands accepted by [`EngineDriver`] from TUI and headless CLI frontends.

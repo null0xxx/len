@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use globset::Glob;
 use ignore::Match;
@@ -303,6 +304,24 @@ pub fn read_file_fd_all_utf8(fd: &OwnedFd, rel: &str) -> Result<String, Workspac
     String::from_utf8(bytes).map_err(|_| WorkspaceError::BinaryOrInvalidUtf8(rel.to_string()))
 }
 
+/// Read a whole file, or return `None` if it is larger than `max_bytes`.
+pub(crate) fn read_file_fd_capped(
+    fd: &OwnedFd,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, WorkspaceError> {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) => return Ok(Some(bytes)),
+            Ok(n) if bytes.len() + n > max_bytes => return Ok(None),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(Errno::INTR | Errno::AGAIN) => {}
+            Err(e) => return Err(WorkspaceError::Io(e.to_string())),
+        }
+    }
+}
+
 pub fn list_dir_safe(root: &SafeDir, args: &Value) -> Result<ToolResult, WorkspaceError> {
     list_dir_safe_with_limit(root, args, MAX_LIST_DIR_ENTRIES)
 }
@@ -597,6 +616,8 @@ pub fn read_file_safe_with_limit(
     ))
 }
 
+const MAX_WALK_TIME: Duration = Duration::from_secs(20);
+
 fn load_dir_gitignore(dir: &SafeDir, dir_rel: &str) -> Option<Gitignore> {
     let fd = match openat2(
         &dir.fd,
@@ -709,7 +730,15 @@ where
         base_ignores,
     )];
 
+    // With system access the root can be a whole home directory and the walk cannot be cancelled.
+    let give_up = Instant::now() + MAX_WALK_TIME;
     while let Some((dir, dir_rel, mut ignores)) = stack.pop() {
+        if Instant::now() > give_up {
+            return Err(WorkspaceError::Rejected(format!(
+                "the search did not finish in {} s. Pass a narrower `path`.",
+                MAX_WALK_TIME.as_secs()
+            )));
+        }
         if !dir_rel.is_empty()
             && Some(dir_rel.as_str()) != start_dir_rel
             && let Some(gi) = load_dir_gitignore(&dir, &dir_rel)

@@ -5,6 +5,7 @@
 //! change. Recovery and undo never overwrite content they did not write unless forced.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use lenrek::fs::{
     BlobSource, SafeDir, StageLocation, UnignoredPutMode, hash_blob_fd, read_dir_raw, write_all_fd,
@@ -21,6 +22,7 @@ use super::storage::{
     open_existing_private_subdir, open_existing_unmanaged_undo_dirs, read_lock_undo,
     write_private_0600_atomic,
 };
+use super::system::refuse_governed;
 use super::tools::{
     apply_delta_safe, delete_file_safe, ensure_parent_dir_safe, inspect_target_leaf,
     open_file_ro_safe, select_stage_location, write_temp_and_renameat,
@@ -89,6 +91,7 @@ pub(super) struct Change<'a> {
 }
 
 pub(super) struct UndoJournal {
+    root: PathBuf,
     ws_id: String,
     roots: Option<UnmanagedStorageRoots>,
     session_id: String,
@@ -126,6 +129,7 @@ fn from_json<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> Result<T
 
 impl UndoJournal {
     pub(super) fn new(
+        root: &Path,
         ws_id: String,
         roots: Option<UnmanagedStorageRoots>,
         session_id: &str,
@@ -133,6 +137,7 @@ impl UndoJournal {
     ) -> Result<Self, WorkspaceError> {
         validate_session_id(session_id)?;
         Ok(Self {
+            root: root.to_path_buf(),
             ws_id,
             roots,
             session_id: session_id.to_string(),
@@ -415,9 +420,12 @@ impl UndoJournal {
         modes: Option<&FileModes>,
     ) -> Result<(), WorkspaceError> {
         if let Some(modes) = modes {
-            return delta
-                .iter()
-                .try_for_each(|entry| apply_direct(ws_dir, &dirs.objects, entry, modes));
+            return delta.iter().try_for_each(|entry| {
+                // A folder can become governed between an edit and its undo.
+                let target = self.root.join(&entry.path);
+                refuse_governed(target.parent().unwrap_or(&self.root))?;
+                apply_direct(ws_dir, &dirs.objects, entry, modes)
+            });
         }
         let stage: StageLocation<'_> = select_stage_location(ws_dir, &dirs.tmp, STAGE_PREFIX)?;
         apply_delta_safe(
@@ -768,8 +776,14 @@ mod tests {
             xdg_data_home: Some(root.join("data")),
             ..UnmanagedStorageRoots::default()
         };
-        let mut journal =
-            UndoJournal::new("ws".into(), Some(roots), "session", LawConfig::default()).unwrap();
+        let mut journal = UndoJournal::new(
+            &live,
+            "ws".into(),
+            Some(roots),
+            "session",
+            LawConfig::default(),
+        )
+        .unwrap();
         let live_dir = SafeDir::open_root(&live).unwrap();
         let shadow_dir = SafeDir::open_root(&shadow).unwrap();
         let delta = [DeltaEntry {

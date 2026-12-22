@@ -1752,7 +1752,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(
@@ -1771,7 +1771,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!err_res.ok);

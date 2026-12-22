@@ -55,6 +55,8 @@ pub enum ActorSandboxMode {
     Confined,
     Networked,
     Host,
+    /// Live system without W′. The workspace grants it only outside governed folders.
+    System,
 }
 
 impl ActorSandboxMode {
@@ -65,13 +67,14 @@ impl ActorSandboxMode {
             Self::Confined => "confined",
             Self::Networked => "networked",
             Self::Host => "host",
+            Self::System => "system",
         }
     }
 
     /// Whether actor command execution allows outbound network access.
     #[must_use]
     pub const fn allows_network(self) -> bool {
-        matches!(self, Self::Networked | Self::Host)
+        matches!(self, Self::Networked | Self::Host | Self::System)
     }
 
     const fn rank(self) -> u8 {
@@ -79,10 +82,11 @@ impl ActorSandboxMode {
             Self::Confined => 0,
             Self::Networked => 1,
             Self::Host => 2,
+            Self::System => 3,
         }
     }
 
-    /// Whether `self` is strictly more permissive than `other` (`Confined < Networked < Host`).
+    /// Whether `self` is strictly more permissive than `other` (`Confined < Networked < Host < System`).
     #[must_use]
     pub const fn is_more_permissive_than(self, other: Self) -> bool {
         self.rank() > other.rank()

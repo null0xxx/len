@@ -165,6 +165,7 @@ impl TuiApp {
             "Esc dismiss · clear selection · cancel",
             "Gov Governed · Init! uninitialized · Drift live diverged · Free Unmanaged",
             "RO read-only · Net networked · Box confined · Cmd:S session command grant",
+            "SYSTEM live system, no sandbox · Edit:S session edit grant",
             ].map(Line::from));
                     (lines, "PgUp/Dn / find Esc close")
                 }

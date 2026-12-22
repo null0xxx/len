@@ -11,6 +11,7 @@ use len::ui::cli::{
 enum TrampolineKind {
     Exec,
     Init,
+    System,
 }
 
 impl TrampolineKind {
@@ -18,6 +19,7 @@ impl TrampolineKind {
         match self {
             Self::Exec => "--internal-lenrek-exec",
             Self::Init => "--internal-lenrek-init",
+            Self::System => len::workspace::SYSTEM_EXEC_ARG,
         }
     }
 }
@@ -26,6 +28,7 @@ fn detect_trampoline_kind(args: &[OsString]) -> Option<TrampolineKind> {
     match args.get(1).map(OsString::as_os_str) {
         Some(arg) if arg == TrampolineKind::Exec.flag() => Some(TrampolineKind::Exec),
         Some(arg) if arg == TrampolineKind::Init.flag() => Some(TrampolineKind::Init),
+        Some(arg) if arg == TrampolineKind::System.flag() => Some(TrampolineKind::System),
         _ => None,
     }
 }
@@ -59,6 +62,7 @@ where
     let code = match kind {
         TrampolineKind::Exec => exec_fn(&tail),
         TrampolineKind::Init => init_fn(&tail),
+        TrampolineKind::System => len::workspace::exec_detached(&tail),
     };
     Some(i32_to_exit_code_byte(code))
 }

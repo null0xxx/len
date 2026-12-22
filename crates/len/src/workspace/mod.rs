@@ -8,6 +8,8 @@ mod in_memory;
 mod review;
 pub use review::AmendReview;
 mod storage;
+mod system;
+mod system_command;
 pub mod tools;
 mod undo;
 pub mod unmanaged;
@@ -19,6 +21,8 @@ pub use actor::{
 };
 pub use governed::GovernedWorkspace;
 pub use in_memory::{InMemoryFile, InMemoryUndoEntry, InMemoryWorkspace};
+pub use system::SystemWorkspace;
+pub use system_command::{SYSTEM_EXEC_ARG, SystemCommandRunner, exec_detached};
 pub use unmanaged::UnmanagedWorkspace;
 
 use std::collections::BTreeMap;
@@ -281,6 +285,8 @@ pub struct WorkspaceConfig {
     pub session_id: String,
     pub unmanaged_roots: Option<UnmanagedStorageRoots>,
     pub sandbox_exec: SandboxExecPaths,
+    /// `len`'s own configuration and data. File tools with system access never write there.
+    pub protected_dirs: Vec<PathBuf>,
 }
 
 impl Default for WorkspaceConfig {
@@ -298,6 +304,7 @@ impl Default for WorkspaceConfig {
             session_id: ulid::Ulid::new().to_string(),
             unmanaged_roots: None,
             sandbox_exec: SandboxExecPaths::default(),
+            protected_dirs: Vec::new(),
         }
     }
 }
@@ -306,6 +313,10 @@ impl Default for WorkspaceConfig {
 pub struct ToolContext<'a> {
     pub turn_id: TurnId,
     pub command_approved: bool,
+    /// Consent to every edit of a live file in this session.
+    pub edits_approved: bool,
+    /// Consent to the one change with this [`ChangePreview::digest`].
+    pub approved_change: Option<&'a str>,
     pub cancel_fd: Option<BorrowedFd<'a>>,
 }
 
@@ -314,9 +325,20 @@ impl Default for ToolContext<'_> {
         Self {
             turn_id: TurnId::new(1),
             command_approved: false,
+            edits_approved: false,
+            approved_change: None,
             cancel_fd: None,
         }
     }
+}
+
+/// A change to a live file that waits for consent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangePreview {
+    pub path: String,
+    pub diff: String,
+    /// Identifies the path and both contents. Consent does not carry over to any other change.
+    pub digest: String,
 }
 
 /// Canonical tool result returned by `Workspace::execute_tool`.
@@ -525,6 +547,10 @@ impl ReadSet {
         self.shadow_entries.insert(path.to_string(), None);
     }
 
+    pub fn forget_live(&mut self, path: &str) {
+        self.live_entries.remove(path);
+    }
+
     pub fn clear_shadow(&mut self) {
         self.shadow_entries.clear();
     }
@@ -703,6 +729,24 @@ pub trait Workspace: Send {
         ActorSandboxMode::Confined
     }
     fn set_actor_sandbox_mode(&mut self, _mode: ActorSandboxMode) {}
+
+    /// Open the adapter that serves `tier` for the same root and settings. Needed when switching
+    /// to or from `system`, which is a different adapter rather than a setting.
+    fn reopen_with_tier(
+        &self,
+        tier: ActorSandboxMode,
+    ) -> Result<Box<dyn Workspace>, WorkspaceError> {
+        Err(WorkspaceError::Rejected(format!(
+            "this workspace cannot switch to {} access",
+            tier.as_str()
+        )))
+    }
+
+    /// The change behind the latest `approval_required` result of a file tool.
+    fn take_change_preview(&mut self) -> Option<ChangePreview> {
+        None
+    }
+
     fn active_shadow_id(&self) -> Option<ShadowId>;
     fn dirty_file_count(&self) -> usize;
     fn is_amend_mode(&self) -> bool;
@@ -855,17 +899,46 @@ pub fn detect_workspace_state(root: &Path) -> Result<WorkspaceState, WorkspaceEr
     Ok(inspect_workspace(root)?.state)
 }
 
-/// Open the concrete `Workspace` adapter (`GovernedWorkspace` or `UnmanagedWorkspace`) for `root`.
+/// Open the `Workspace` adapter for `root`.
+///
+/// System access is a request. Inside or below a governed folder it becomes `networked`, and the
+/// caller reads the tier in effect from [`Workspace::actor_sandbox_mode`].
 pub fn open_workspace(
     root: &Path,
-    config: WorkspaceConfig,
+    mut config: WorkspaceConfig,
 ) -> Result<Box<dyn Workspace>, WorkspaceError> {
-    match detect_workspace_state(root)? {
+    let state = detect_workspace_state(root)?;
+    if config.actor_sandbox.mode == ActorSandboxMode::System {
+        let canonical = std::fs::canonicalize(root).map_err(WorkspaceError::from)?;
+        if state == WorkspaceState::Unmanaged && system::governing_folder(&canonical).is_none() {
+            return Ok(Box::new(SystemWorkspace::open(root, config)?));
+        }
+        config.actor_sandbox.mode = ActorSandboxMode::Networked;
+    }
+    match state {
         WorkspaceState::Unmanaged => Ok(Box::new(UnmanagedWorkspace::open(root, config)?)),
         WorkspaceState::Governed
         | WorkspaceState::GovernedUninitialized
         | WorkspaceState::LiveDiverged => Ok(Box::new(GovernedWorkspace::open(root, config)?)),
     }
+}
+
+/// Open `root` with exactly `tier`, or explain why it is unavailable.
+pub(crate) fn open_tier(
+    root: &Path,
+    config: &WorkspaceConfig,
+    tier: ActorSandboxMode,
+) -> Result<Box<dyn Workspace>, WorkspaceError> {
+    let mut config = config.clone();
+    config.actor_sandbox.mode = tier;
+    let workspace = open_workspace(root, config)?;
+    if workspace.actor_sandbox_mode() != tier {
+        return Err(WorkspaceError::Rejected(format!(
+            "{} access is not available in a folder governed by {CONFIG_FILE}",
+            tier.as_str()
+        )));
+    }
+    Ok(workspace)
 }
 
 /// Normalize a workspace-relative file path, rejecting traversal, leading/trailing slashes, NUL, and `\`.
@@ -1383,7 +1456,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 }
             )
             .ok
@@ -1583,7 +1656,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!bad_to.ok);
@@ -1616,7 +1689,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(ok_cwd.ok, "valid cwd failed: {}", ok_cwd.output_for_api);
@@ -1635,7 +1708,7 @@ mod tests {
                 &ToolContext {
                     turn_id: TurnId::new(1),
                     command_approved: true,
-                    cancel_fd: None,
+                    ..Default::default()
                 },
             );
             assert!(!err_cwd.ok, "expected bad cwd `{bad_cwd}` to fail");
@@ -1656,7 +1729,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(1),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!err.ok);
@@ -1686,7 +1759,7 @@ mod tests {
             &ToolContext {
                 turn_id: TurnId::new(2),
                 command_approved: true,
-                cancel_fd: None,
+                ..Default::default()
             },
         );
         assert!(!err2.ok);
