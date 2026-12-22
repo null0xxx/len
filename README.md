@@ -109,9 +109,10 @@ len --actor-sandbox system            # this session
 | Command | Asks. `y` once, `a` for this session, `n` deny | Runs |
 | File change | Shows the diff. `y` once, `a` all edits this session, `n` deny | Applies |
 
-- It works in any folder, including your home directory. `$HOME`, the network and background processes behave as in your own shell.
+- It works in any folder, including your home directory. `$HOME` and the network are those of your own shell. A background process keeps running if you redirect its output, for example `server >server.log 2>&1 &`.
 - `/revert` undoes the latest file edit. **It cannot undo what a command did.**
-- `sudo` works only if it needs no password. `len` never asks for one. Run such commands yourself.
+- `sudo` works only if it needs no password. `len` never asks for one. Run such commands yourself. Cancelling may not stop a command that runs as root. The result says so.
+- File tools leave files of other users alone.
 - API keys and other secrets on the deny-list are still removed from the command's environment.
 - Folders with a `lenrek.toml`, and everything below them, never get system access. `len` uses `networked` there and shows it.
 - An approved command can do anything you can. Use `auto` with `system` only if you accept that.
