@@ -4668,13 +4668,21 @@ mod tests {
         let cli_status = parse_cli_from(["len", "status", "--json"]).unwrap();
         assert_eq!(run_status(&cli_status, &rt), EXIT_OK);
 
-        // run_health against disabled TLS URL fails with EXIT_GATE
-        rt.config.base_url = "https://127.0.0.1:8443/v1".to_string();
+        // Reserve an unserved loopback port so no local service can affect health.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        rt.config.base_url = format!("https://{}/v1", socket.local_addr().unwrap());
         let cli_health = parse_cli_from(["len", "health", "--json"]).unwrap();
-        assert_eq!(run_health(&cli_health, &rt).await, EXIT_GATE);
+        // The default build rejects HTTPS before connecting. With TLS enabled,
+        // the endpoint is allowed but the connection must fail at runtime.
+        let expected = if cfg!(feature = "tls") {
+            EXIT_RUNTIME
+        } else {
+            EXIT_GATE
+        };
+        assert_eq!(run_health(&cli_health, &rt).await, expected);
 
-        // run_revert must NOT fail on https:// TLS error because EngineDriver::from_runtime_offline
-        // bypasses LocalHttpProvider; it completes against workspace with NothingToRevert (EXIT_GATE).
+        // Offline revert must reach NothingToRevert regardless of provider support.
         let cli_revert = parse_cli_from(["len", "revert", "--json"]).unwrap();
         let revert_code = run_revert(&cli_revert, rt, false).await;
         assert_eq!(revert_code, EXIT_GATE);

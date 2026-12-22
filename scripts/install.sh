@@ -2,7 +2,7 @@
 set -eu
 
 REPO="null0xxx/len"
-LENREK_REV="df9fd82076e799075da532c61ad7f6e59f3a74a2"
+LENREK_REV="b09a084437c06804632e33b99e449b101a9c3377"
 INSTALL_DIR="${LEN_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() {
