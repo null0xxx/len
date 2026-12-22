@@ -453,7 +453,17 @@ fn read_regular_stat_at(
     }
 }
 
-fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<OwnedFd> {
+struct IndexLock(OwnedFd);
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the open file description until exec.
+        // End the critical section here even if that copy is still open.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<IndexLock> {
     let lock_path = cache_dir.join("sessions.sqlite.lock");
     let lock_fd = open_secure_file_0600(
         cache_fd,
@@ -462,7 +472,7 @@ fn acquire_index_lock(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<Owned
         OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK,
     )?;
     flock(&lock_fd, FlockOperation::LockExclusive).map_err(|e| io_err(Some(&lock_path), e))?;
-    Ok(lock_fd)
+    Ok(IndexLock(lock_fd))
 }
 
 fn ensure_sqlite_sidecars_0600(cache_fd: &OwnedFd, cache_dir: &Path) -> StoreResult<()> {
@@ -1075,6 +1085,12 @@ mod tests {
         assert!(idx_b.list_sessions(10).unwrap().is_empty());
         assert!(idx_b.search("unique_beta_query", 10).unwrap().is_empty());
 
+        // Model an inherited descriptor without racing an actual fork.
+        let cache = ensure_secure_dir_0700(&paths.cache_dir).unwrap();
+        let guard = acquire_index_lock(&cache, &paths.cache_dir).unwrap();
+        let inherited = rustix::io::fcntl_dupfd_cloexec(&guard.0, 0).unwrap();
+        drop(guard);
+
         // Subsequent sync_incremental acquires sessions.sqlite.lock
         let lock_path = paths.cache_dir.join("sessions.sqlite.lock");
         let lock_fd = rustix::fs::open(
@@ -1093,6 +1109,7 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(80)).is_err(),
             "sync_incremental must block while sessions.sqlite.lock is held"
         );
+        drop(inherited);
         drop(lock_fd);
         let sync_res = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(sync_res.removed_stale, 0);
