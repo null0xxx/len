@@ -125,6 +125,10 @@ pub enum CoreInput {
     RejectedProposalUnchanged {
         op_id: OpId,
     },
+    /// The workspace owns W′. The host reports it after work whose result was not delivered.
+    ShadowReconciled {
+        shadow_id: Option<ShadowId>,
+    },
     ProposalStaged {
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         inspect_only: bool,
@@ -662,6 +666,11 @@ impl Engine {
                         Some(UNCHANGED_REJECTION.to_string()),
                         &mut effects,
                     );
+                }
+            }
+            CoreInput::ShadowReconciled { shadow_id } => {
+                if self.phase == EnginePhase::Idle {
+                    self.active_shadow = shadow_id;
                 }
             }
             CoreInput::ProposalStaged {
