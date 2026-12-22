@@ -90,7 +90,7 @@ This document sits **above** all implementations (`crates/len-core`, `crates/len
    - In `/amend` (`LawStep`), human confirmation of the full `lenrek.toml` + protected diff MUST occur **strictly before** `authorize_law_amend` and `run_probes`, enforcing `check_law_orthogonality` and P3 un-ignore separation.
 
 4. **Zero Direct LLM Live-Disk Mutation, `W ⊥ L`, Confinement & Execution Modes:**
-   - Every write/edit/delete/shell tool runs strictly against an isolated shadow `W'`. Once `W'` is active, ALL read tools read seamlessly through `W'` (unified read-through-shadow view). Lazy `W'` creation checks session `read_set` (`sha256`, `mtime_ns`, `size`, `HEAD`) against `U_1` and fails closed with `stale_file_read` if live disk drifted since read.
+   - Every write/edit/delete/shell tool runs strictly against an isolated shadow `W'`. The only exception is system access under Law III.5, which this clause does not govern. Once `W'` is active, ALL read tools read seamlessly through `W'` (unified read-through-shadow view). Lazy `W'` creation checks session `read_set` (`sha256`, `mtime_ns`, `size`, `HEAD`) against `U_1` and fails closed with `stale_file_read` if live disk drifted since read.
    - **Universal Write Deny-List (all tiers):** `.git`, `.git/**`, `.lenrek`, `.lenrek/**`, symlinks, non-regular files, and cross-`root_dev` paths. Additionally in `Governed` `WorldStep`, `lenrek.toml` and all `is_protected(C1, path)` paths (`P(U)`) are strictly immutable (`W ⊥ L`).
    - In-process `write_file` and `edit_file` ALWAYS stage a temporary file and `renameat` (never `O_TRUNC` in-place, preventing hardlink bypasses).
    - **`Profile::Probe` vs Three-Tier `ActorSandboxMode` (`crates/len/src/workspace/actor.rs`):**
@@ -113,19 +113,35 @@ This document sits **above** all implementations (`crates/len-core`, `crates/len
      - `ask` (TUI default): gates `run_command` and opens Approval Workspace (`CollapseMode::Ask`); headless CLI fails closed with exit `3` (`approval_required`).
      - `auto`: auto-approves `run_command`; in `Unmanaged` auto-applies atomically at turn end (with CAS + XDG undo); in `Governed` maps to `lenrek::kernel::CollapseMode::Auto` (auto-commits strictly when `after.energy < before.energy`; on `0 -> 0`, `lenrek` Law II mandates human `Confirmation::ZeroToZero` — TUI opens Approval Workspace passing `CollapseMode::Ask` + `|| Ok(true)` after approval, while headless CLI fails closed with exit `3` `zero_to_zero_confirmation_required`).
 
+5. **System Access — Explicit Consent Instead of `W'` (`crates/len/src/workspace/system.rs`):**
+   - **Selection.** `ActorSandboxMode::System` comes strictly from the trusted user (`[sandbox].mode`, `--actor-sandbox system`, `/sandbox system`), never from a repository. `confined` stays the built-in default. `System` ranks above `Host`, so selecting it clears every session grant.
+   - **Never in governed folders.** `len` MUST NOT grant system access at or below a folder that contains `lenrek.toml`, whatever its state. A configured or CLI request there falls back to `networked` and reports the tier in effect. An interactive request is refused. The check repeats before every action, so a folder that becomes governed later is protected at once. The laws, admission rules, proof chain and verifier of `lenrek` are unaffected.
+   - **Consent precedes each action.** In `ask`, every command and every file change needs its own approval or a session grant. Grants for commands and for edits are separate, live in memory only and end with the session, the mode or the tier. Approval of a change binds its path and the content hashes of both sides. If the file differs when the answer arrives, `len` MUST ask again. `auto` acts without asking. `read-only` and `shadow` refuse, and headless `ask` fails closed with exit `3`.
+   - **Commands** run as `/bin/sh -c` on the live system with the user's `HOME`, network and privileges, without namespaces, Landlock or `PR_SET_NO_NEW_PRIVS`. The secret deny-list is still removed from the child's initial environment. The child leaves the terminal session, so no prompt can reach the interface. Timeout and cancellation kill its process group. A background process outlives a command that exits normally.
+   - **File tools** change one live file at a time, keep its permission bits and journal the change before writing. `/revert` undoes the latest change and refuses to overwrite later edits without explicit force. They MUST refuse the universal write deny-list, `lenrek.toml`, symlinks, other filesystems, `len`'s own XDG directories and every path in a governed subtree.
+   - *Documented boundary:* an approved command can do whatever the user can, including changing a governed folder, and `/revert` cannot undo it. `lenrek` detects such a change as drift (`LiveDiverged`).
+   - Enforced by `tests/system_access.rs`.
+
+6. **Undo Journal Durability (`crates/len/src/workspace/undo.rs`):**
+   - The WAL is removed only after the change or its rollback is complete. A failed rollback keeps it.
+   - Recovery MUST NOT overwrite content that matches neither side of the interrupted change. It reports the paths, and only an explicit forced `/revert` may replace them.
+   - `len` MUST refuse to write undo or proof metadata larger than its readers accept.
+
 ---
 
 ## Law IV — Unified Engine, Safe Trampoline, Honest Terminals & Executable Verification
 
 1. **Single-Thread Trampoline & TID-Bound Sandbox Lifecycle:**
    - The `len` crate entrypoint (`fn main() -> ExitCode`, no `#[tokio::main]`) MUST be synchronous.
-   - Its first lines MUST inspect `std::env::args_os().nth(1)` for `--internal-lenrek-exec` / `--internal-lenrek-init` **before** Tokio runtime creation, config loading, or `clap` parsing.
+   - Its first lines MUST inspect `std::env::args_os().nth(1)` for `--internal-lenrek-exec` / `--internal-lenrek-init` / `--internal-len-system-exec` **before** Tokio runtime creation, config loading, or `clap` parsing.
    - Sandbox re-exec MUST invoke `/proc/self/exe` (immune to bind-mount eclipse and binary upgrade unlink), pass a 1-byte parent-alive pipe to `exec_init` (closing the PID-1 orphan race), and drive a single `rustix::event::poll` loop inside one `spawn_blocking` TID (preserving `PR_SET_PDEATHSIG`, eliminating pipe deadlock, capping output head 16 KiB + tail 16 KiB, and enabling immediate `Esc` cancellation).
 
 2. **Unified Engine Seam, Terminal Safety & File Permissions:**
    - TUI and Headless CLI drive the exact same `EngineDriver` (`Op` / `Event`).
    - All untrusted text passes through the zero-bypass ECMA-48 output sanitizer module (`VisibleEscape` on diffs/modals/filenames; `StripAnsi`/`SafeSgrOnly` on markdown/tool output; mandatory `\t` expansion and BiDi control stripping; CLI stdout sanitized iff `stdout.is_terminal()`).
    - Read-only subcommands NEVER mutate disk.
+   - A held key MUST count as one press. A key that grants consent is ignored if it auto-repeats or arrives before the current decision could be read.
+   - An interactive start in `/`, the home directory or a parent of it, without an explicit folder or session, MUST explain the situation and let the user choose before a session opens.
    - All `len` XDG directories are created `0700` and files `0600` at `open(2)` with `O_NOFOLLOW`, ignoring empty or non-absolute `XDG_*` environment variables.
 
 3. **Frozen CLI Exit Codes & JSON Contract:**

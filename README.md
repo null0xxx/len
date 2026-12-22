@@ -73,11 +73,12 @@ Full normative clauses live in [`LAW.md`](LAW.md):
 - **Shadow `W'` & `read_set`**: Mutations materialize `W'` lazily after verifying session `read_set` snapshots (`sha256`, `mtime_ns`, `size`, `HEAD`), failing closed with `stale_file_read` on drift. All read tools read transparently through `W'` once active.
 - **Confinement (`Profile::Probe` vs 3-Tier `ActorSandboxMode`)**:
   - `Profile::Probe` executes `[[invariant]]` probes in a fresh disposable shadow + `0700` `run_tmp` under Linux namespaces and Landlock ABI V3 `FullyEnforced`, honoring `[law].read_allow`, `[law].rw_allow`, and `[law].env_allow` strictly after per-invocation `AuthorizedLaw`.
-  - **3-tier `ActorSandboxMode` for `run_command`** *(configured strictly via user `[sandbox]`, `--actor-sandbox`, or `/sandbox`, never repo `lenrek.toml`; see [`LAW.md`](LAW.md) Law III.4)*:
+  - **`ActorSandboxMode` for `run_command`** *(configured strictly via user `[sandbox]`, `--actor-sandbox`, or `/sandbox`, never repo `lenrek.toml`; see [`LAW.md`](LAW.md) Law III.4)*:
     - **`confined`** *(default, `Profile::Actor`)*: Full Linux namespaces (`user`, `mount`, `net`, `pid`, `ipc`), Landlock ABI V3 `FullyEnforced` (RW limited to `W'` + `run_tmp`), and `env -i` minimal non-secret baseline plus user `[sandbox].read_allow` / legacy `actor_read_allow`.
     - **`networked`** *(opt-in, `Profile::Actor`)*: Retains namespaces, Landlock ABI V3, and `env -i` while omitting `CLONE_NEWNET`, enabling Landlock-RO OS DNS paths and Landlock-RW user `[sandbox].rw_allow`.
     - **`host`** *(explicit opt-in, `Profile::ActorHost`)*: Runs under `CLONE_NEWUSER | CLONE_NEWNS` with live `W` eclipse (`W'`), RO protected/workspace mounts, `P(W')` CAS restore, and `env -u` secret scrubbing. *Kernel boundary:* omits Landlock, `CLONE_NEWNET` (permitting host and outbound network access), `CLONE_NEWIPC`, and `CLONE_NEWPID` — so same-UID child commands can access the host filesystem and host `/proc` (including same-UID `/proc/<pid>/environ`), and descendants calling `setsid()` cannot be atomically kernel-reaped like a PID-1 namespace (use `confined` or `networked` for kernel-enforced filesystem, `/proc`, and PID isolation).
-    - **Shared invariants**: `.git` mounts read-only via `ro_workspace_mounts`, `LEN_API_KEY` and secret-pattern variables are scrubbed from initial child process environments across all tiers (`env -i` on `confined` / `networked`, `env -u` on `host`), and `P(W')` + universal deny-list invariants remain enforced.
+    - **`system`** *(explicit opt-in, ungoverned folders only)*: No `W'` and no sandbox. See [System access](#system-access).
+    - **Shared invariants** *(tiers with `W'`)*: `.git` mounts read-only via `ro_workspace_mounts`, `LEN_API_KEY` and secret-pattern variables are scrubbed from initial child process environments across all tiers (`env -i` on `confined` / `networked`, `env -u` on `host`), and `P(W')` + universal deny-list invariants remain enforced.
 - **Execution Modes (`--mode` / `/mode`)**:
   - `read-only`: no shadow created; mutating/execution tools disabled.
   - `shadow`: edits execute in `W'`, probes run if authorized, live disk is never mutated (`CollapseMode::Never`).
@@ -91,6 +92,31 @@ Start a fresh interactive session with `len --mode ask --actor-sandbox confined 
 Use `/permissions` to see the scope. Use `/permissions revoke` while idle to restore command prompts. Starting another session, leaving Ask or increasing sandbox access clears the grant. Auto and Shadow already run commands without prompting. Switch to Ask to request prompts.
 
 The first direct project check or staged change that needs probes requests authorization for the current Law. Review all commands and host allowlists. The terminal always requests this decision even when given the headless `--trust-law` flag. A command grant never approves a project check, a zero-to-zero transition, an amendment or a revert. A changed Law requires fresh consent.
+
+### System access
+
+By default nothing the model does reaches your system before review. That also means it cannot install software for you. With `system` access, commands and edits act directly on your machine, after you approve them.
+
+```bash
+len --actor-sandbox system            # this session
+# or permanently, in $XDG_CONFIG_HOME/len/config.toml:
+# [sandbox]
+# mode = "system"
+```
+
+| | `ask` | `auto` |
+|---|---|---|
+| Command | Asks. `y` once, `a` for this session, `n` deny | Runs |
+| File change | Shows the diff. `y` once, `a` all edits this session, `n` deny | Applies |
+
+- It works in any folder, including your home directory. `$HOME`, the network and background processes behave as in your own shell.
+- `/revert` undoes the latest file edit. **It cannot undo what a command did.**
+- `sudo` works only if it needs no password. `len` never asks for one. Run such commands yourself.
+- API keys and other secrets on the deny-list are still removed from the command's environment.
+- Folders with a `lenrek.toml`, and everything below them, never get system access. `len` uses `networked` there and shows it.
+- An approved command can do anything you can. Use `auto` with `system` only if you accept that.
+
+Started in `/` or your home directory without `--workspace`, `len` first offers to create or open a project in `~/len-projects`.
 
 ### Reading and navigating the terminal
 
@@ -114,7 +140,7 @@ Changing execution mode keeps the current session tool list fixed. To expose add
 7. `edit_file` (CRLF-preserving multi-hunk matcher)
 8. `delete_file`
 9. `check_invariants` (`Governed` only, requires per-invocation Law Authorization)
-10. `run_command` (3-tier actor sandbox: `confined` | `networked` | `host`, optional workspace-relative `cwd` and `timeout_secs`)
+10. `run_command` (tiers `confined` | `networked` | `host` | `system`, optional workspace-relative `cwd` and `timeout_secs`)
 
 ---
 
@@ -166,7 +192,7 @@ Configuration overrides:
 
 - `--config <FILE>` or `LEN_CONFIG` (`schema_version = 1`, `#[serde(deny_unknown_fields)]`)
 - `--system-prompt <FILE>`
-- `--actor-sandbox <confined|networked|host>` (CLI override; `/sandbox` switches interactively in TUI)
+- `--actor-sandbox <confined|networked|host|system>` (CLI override; `/sandbox` switches interactively in TUI)
 - `LEN_API_KEY` (redacted in logs/config; sent over loopback or HTTPS, refused on non-loopback plaintext HTTP unless `allow_plaintext_auth = true`)
 
 ### Configuration Example
@@ -178,7 +204,7 @@ network_policy = "loopback"
 execution_mode = "ask"
 
 [sandbox]
-mode = "confined"                  # "confined", "networked", or "host"
+mode = "confined"                  # "confined", "networked", "host", or "system"
 read_allow = []                    # absolute or ~/... RO paths (merged with actor_read_allow)
 rw_allow = []                      # absolute or ~/... RW paths (enabled in networked tier)
 env_allow = []                     # ASCII POSIX env var names (secrets always denied)
@@ -297,7 +323,7 @@ len replay /path/to/flight-replay.jsonl
 
 ### Slash Commands
 
-- `/permissions [revoke]` — Inspect or revoke this session’s command grant
+- `/permissions [revoke]` — Inspect or revoke this session’s command and edit grants
 - `/help` — Show keybindings and slash commands
 - `/commit [msg]` — Stage and commit active shadow changes
 - `/discard` — Discard active shadow changes without mutating disk
@@ -307,7 +333,7 @@ len replay /path/to/flight-replay.jsonl
 - `/sessions [query]` — Browse, search, open, or fork saved sessions
 - `/model [name]` — Inspect or switch active local model
 - `/mode <read-only|shadow|ask|auto>` — Switch workspace execution mode
-- `/sandbox [confined|networked|host]` — Show or switch active actor sandbox tier (escalating clears session command approval)
+- `/sandbox [confined|networked|host|system]` — Show or switch active actor sandbox tier (escalating clears session command approval)
 - `/context` — Show token budget, calibration, and context breakdown
 - `/copy [all | code [N]]` — Copy selection, response, transcript, or code block N
 - `/mouse [on|off]` — Toggle mouse capture
@@ -348,7 +374,7 @@ Use a clean Linux checkout and an unprivileged account with Python 3.11+, Git, u
 
 A mandatory pass compares the discovered names with the final libtest summary and requires every named scenario. Missing tools, skipped checks, unexpected output and missing or repeated checkpoints fail verification. `--self-test` checks only the runner. Ordinary Cargo runs may omit external checks when tools are unavailable. Equilibrium covers the configured invariants only.
 
-See [ADR-0004](docs/adr/0005-automatic-tools.md) for the dependency decision.
+See [ADR-0005](docs/adr/0005-automatic-tools.md) for the dependency decision and [ADR-0006](docs/adr/0006-system-access.md) for system access.
 
 ---
 
