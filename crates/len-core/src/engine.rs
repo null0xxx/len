@@ -122,6 +122,9 @@ pub enum CoreInput {
         confirm_id: ConfirmId,
         approved: bool,
     },
+    RejectedProposalUnchanged {
+        op_id: OpId,
+    },
     ProposalStaged {
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         inspect_only: bool,
@@ -239,6 +242,9 @@ pub enum CoreEffect {
     CommitRevert {
         op_id: OpId,
         expected_head: String,
+    },
+    RejectProposal {
+        proposal_id: ProposalId,
     },
     DiscardProposal {
         proposal_id: ProposalId,
@@ -432,6 +438,8 @@ pub struct Engine {
     round_step_a_tried: bool,
     round_max_tokens_override: Option<u32>,
 }
+
+pub const UNCHANGED_REJECTION: &str = "No revisions since rejection. Changes remain in W′. Use /commit to review or /discard to remove them.";
 
 impl Engine {
     #[must_use]
@@ -641,6 +649,20 @@ impl Engine {
                 approved,
             } => {
                 self.handle_law_approval_decision(now_ms, confirm_id, approved, &mut effects);
+            }
+            CoreInput::RejectedProposalUnchanged { op_id } => {
+                if matches!(self.phase, EnginePhase::AwaitingGovernance {
+                    op_id: expected, stage: GovernanceStage::Staging
+                } if expected == op_id)
+                    && self.pending_commit_message.is_none()
+                {
+                    self.finish_turn_with_outcome(
+                        now_ms,
+                        TurnOutcome::Completed,
+                        Some(UNCHANGED_REJECTION.to_string()),
+                        &mut effects,
+                    );
+                }
             }
             CoreInput::ProposalStaged {
                 inspect_only,
@@ -1627,7 +1649,7 @@ impl Engine {
             }
             ProposalUserDecision::Reject => {
                 self.pending_commit_message = None;
-                effects.push(CoreEffect::DiscardProposal { proposal_id });
+                effects.push(CoreEffect::RejectProposal { proposal_id });
                 if let Some(critique) = feedback.filter(|s| !s.trim().is_empty()) {
                     let max_rounds = self.policy.max_rounds.max(1);
                     let next_round = self.window.turns.last().map_or(1, |t| t.rounds.len() + 1);
@@ -2065,6 +2087,7 @@ fn input_op_id(input: &CoreInput) -> Option<OpId> {
         | CoreInput::CompletionFailed { op_id, .. }
         | CoreInput::ToolFinished { op_id, .. }
         | CoreInput::LawAuthNeeded { op_id, .. }
+        | CoreInput::RejectedProposalUnchanged { op_id }
         | CoreInput::ProposalStaged { op_id, .. }
         | CoreInput::ProposalCommitted { op_id, .. }
         | CoreInput::GovernanceFailed { op_id, .. }
@@ -2084,6 +2107,7 @@ fn input_is_terminal_op(input: &CoreInput) -> bool {
             | CoreInput::CompletionFailed { .. }
             | CoreInput::ToolFinished { .. }
             | CoreInput::LawAuthNeeded { .. }
+            | CoreInput::RejectedProposalUnchanged { .. }
             | CoreInput::ProposalStaged { .. }
             | CoreInput::ProposalCommitted { .. }
             | CoreInput::GovernanceFailed { .. }

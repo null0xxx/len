@@ -1657,6 +1657,13 @@ impl EngineDriver {
                 }
 
                 match result {
+                    Ok(StageGovernanceOutcome::RejectedProposalUnchanged) => {
+                        self.drive_core_input(
+                            CoreInput::RejectedProposalUnchanged { op_id },
+                            event_tx,
+                        )
+                        .await?;
+                    }
                     Ok(StageGovernanceOutcome::NoChanges) => {
                         let input = self.prepare_noop_changes(op_id, kind);
                         self.drive_core_input(input, event_tx).await?;
@@ -2346,6 +2353,11 @@ impl EngineDriver {
             } => {
                 let force = self.pending_revert_force;
                 self.spawn_commit_revert(op_id, expected_head, force)?;
+            }
+            CoreEffect::RejectProposal { proposal_id } => {
+                // Finish recording the decision before dispatching the feedback round.
+                self.run_ws_blocking(move |ws| ws.reject_proposal(proposal_id))
+                    .await?;
             }
             CoreEffect::DiscardProposal { proposal_id } => {
                 if let Some(noop) = self.noop_governance

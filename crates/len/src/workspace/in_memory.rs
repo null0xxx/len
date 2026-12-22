@@ -10,7 +10,7 @@ use len_core::{
     ActorSandboxMode, EditRequest, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId,
     WorkspaceState, apply_edits,
 };
-use lenrek::kernel::{CONFIG_FILE, matches_prefix};
+use lenrek::kernel::{CONFIG_FILE, Delta, DeltaEntry, Entry, matches_prefix};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
@@ -47,6 +47,7 @@ pub struct InMemoryUndoEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InMemoryStagedProposal {
+    delta: Delta,
     id: ProposalId,
     delta_summary: Vec<DiffEntryPreview>,
     energy_before: u64,
@@ -80,6 +81,7 @@ pub struct InMemoryWorkspace {
     protected_prefixes: BTreeSet<String>,
     live_files: BTreeMap<String, InMemoryFile>,
     shadow_files: Option<BTreeMap<String, InMemoryFile>>,
+    rejected_delta: Option<Delta>,
     active_shadow_id: Option<ShadowId>,
     next_shadow_id: u64,
     next_proposal_id: u64,
@@ -119,6 +121,7 @@ impl InMemoryWorkspace {
             protected_prefixes: BTreeSet::new(),
             live_files: BTreeMap::new(),
             shadow_files: None,
+            rejected_delta: None,
             active_shadow_id: None,
             next_shadow_id: 1,
             next_proposal_id: 1,
@@ -304,6 +307,7 @@ impl InMemoryWorkspace {
         self.shadow_files = Some(self.live_files.clone());
         let sid = ShadowId::new(self.next_shadow_id);
         self.next_shadow_id += 1;
+        self.rejected_delta = None;
         self.active_shadow_id = Some(sid);
         Ok(sid)
     }
@@ -349,6 +353,22 @@ impl InMemoryWorkspace {
             _ => 2,
         });
         out
+    }
+
+    fn candidate_delta(&self, changes: &[DiffEntryPreview]) -> Delta {
+        let entry = |file: &InMemoryFile| Entry::File {
+            sha256: sha256_hex(&file.bytes),
+            exec: file.exec,
+        };
+        changes
+            .iter()
+            .map(|change| DeltaEntry {
+                path: change.path.clone(),
+                old: self.live_files.get(&change.path).map(entry),
+                new: self.active_view().get(&change.path).map(entry),
+            })
+            .filter(|d| d.old != d.new)
+            .collect()
     }
 
     fn fingerprint_active(&self) -> String {
@@ -1264,7 +1284,7 @@ impl Workspace for InMemoryWorkspace {
 
     fn stage_governance(
         &mut self,
-        _kind: GovernanceKind,
+        kind: GovernanceKind,
     ) -> Result<StageGovernanceOutcome, WorkspaceError> {
         match self.state {
             WorkspaceState::GovernedUninitialized => {
@@ -1290,6 +1310,14 @@ impl Workspace for InMemoryWorkspace {
             .find(|c| is_universally_denied_write_path(&c.path))
         {
             return Err(WorkspaceError::DeniedPath(denied.path.clone()));
+        }
+        if kind == GovernanceKind::TurnEnd
+            && self
+                .rejected_delta
+                .as_ref()
+                .is_some_and(|d| *d == self.candidate_delta(&changes))
+        {
+            return Ok(StageGovernanceOutcome::RejectedProposalUnchanged);
         }
         if self.state == WorkspaceState::Governed && !self.law_authorized && !self.trust_law {
             return Ok(StageGovernanceOutcome::LawAuthNeeded {
@@ -1361,6 +1389,7 @@ impl Workspace for InMemoryWorkspace {
             e_after
         );
         self.staged_proposal = Some(InMemoryStagedProposal {
+            delta: self.candidate_delta(&changes),
             id: pid,
             delta_summary: changes.clone(),
             energy_before: e_before,
@@ -1438,6 +1467,15 @@ impl Workspace for InMemoryWorkspace {
             energy: Some(self.energy),
             changed_files: staged.delta_summary.len(),
         })
+    }
+
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        let staged = self
+            .staged_proposal
+            .take_if(|p| p.id == proposal_id)
+            .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        self.rejected_delta = Some(staged.delta);
+        Ok(())
     }
 
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {

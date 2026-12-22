@@ -323,9 +323,12 @@ pub(super) fn replay_single_turn(engine: &mut Engine, turn: &Turn) {
             .is_some_and(|n| n.starts_with("User rejected changes with feedback: "))
     });
     let is_gov_rejected_turn = turn.outcome == Some(TurnOutcome::GovernanceRejected);
+    let unchanged = turn.outcome == Some(TurnOutcome::Completed)
+        && turn.outcome_detail.as_deref() == Some(len_core::engine::UNCHANGED_REJECTION);
     let is_deferred_turn = turn.outcome == Some(TurnOutcome::Completed)
         && turn.outcome_detail.as_deref() == Some("changes deferred in shadow workspace");
-    let needs_shadow_replay = has_reject_nudge || is_gov_rejected_turn || is_deferred_turn;
+    let needs_shadow_replay =
+        has_reject_nudge || is_gov_rejected_turn || is_deferred_turn || unchanged;
     let mut injected_shadow = false;
 
     for (round_idx, round) in turn.rounds.iter().enumerate() {
@@ -442,6 +445,13 @@ pub(super) fn replay_single_turn(engine: &mut Engine, turn: &Turn) {
             _ => None,
         }) {
             let is_last_round = round_idx + 1 == turn.rounds.len();
+            if is_last_round && unchanged {
+                effects = engine.step(
+                    ts_end,
+                    CoreInput::RejectedProposalUnchanged { op_id: stage_op },
+                );
+                continue;
+            }
             if is_last_round && is_gov_rejected_turn {
                 let reason = turn
                     .outcome_detail

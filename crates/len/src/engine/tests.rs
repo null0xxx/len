@@ -888,6 +888,9 @@ impl Workspace for BlockingCancelWorkspace {
     ) -> Result<CommitOutcome, WorkspaceError> {
         self.inner.commit_proposal(proposal_id, message)
     }
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        self.inner.reject_proposal(proposal_id)
+    }
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
         self.inner.discard_proposal(proposal_id)
     }
@@ -2468,6 +2471,9 @@ impl Workspace for BlockingCommitAmendWorkspace {
     ) -> Result<CommitOutcome, WorkspaceError> {
         self.inner.commit_proposal(proposal_id, message)
     }
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        self.inner.reject_proposal(proposal_id)
+    }
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
         self.inner.discard_proposal(proposal_id)
     }
@@ -2838,6 +2844,9 @@ impl Workspace for BlockingCommitProposalWorkspace {
         let rt = tokio::runtime::Handle::current();
         rt.block_on(self.release.notified());
         self.inner.commit_proposal(proposal_id, message)
+    }
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        self.inner.reject_proposal(proposal_id)
     }
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
         self.inner.discard_proposal(proposal_id)
@@ -3312,6 +3321,9 @@ impl Workspace for SpyWorkspace {
     ) -> Result<CommitOutcome, WorkspaceError> {
         self.commit_proposal_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.commit_proposal(proposal_id, message)
+    }
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        self.inner.reject_proposal(proposal_id)
     }
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
         self.inner.discard_proposal(proposal_id)
@@ -5656,4 +5668,114 @@ async fn deferred_work_survives_mode_switch_and_reverts_as_one_step() {
         }
     }
     eprintln!("LEN_EVIDENCE switched_modes");
+}
+
+#[tokio::test]
+async fn unchanged_rejection_ends_feedback_without_reprobe_or_automatic_review() {
+    let reply = || ReplayTurn::DeltasAndOutcome {
+        deltas: vec![],
+        outcome: stop_outcome("Stopped"),
+    };
+    let provider = ReplayMockProvider::new("unchanged")
+        .push_turn(ReplayTurn::DeltasAndOutcome {
+            deltas: vec![],
+            outcome: tool_outcome(vec![ApiToolCall {
+                id: "write".into(),
+                kind: "function".into(),
+                function: ApiFunctionCall {
+                    name: "write_file".into(),
+                    arguments: json!({"path":"note.txt","content":"one"}).to_string(),
+                },
+            }]),
+        })
+        .push_turn(reply())
+        .push_turn(reply())
+        .push_turn(reply());
+    let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Ask);
+    ws.set_trust_law(true);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = probes.clone();
+    ws.set_probe_handler(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok((0, vec![]))
+    });
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Ask, WorkspaceState::Governed),
+        Arc::new(provider),
+        Box::new(ws),
+        Arc::new(EphemeralStore::new()),
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "Write note".into(),
+        })
+        .await
+        .unwrap();
+    let review = |ev: &UiEvent| matches!(ev, UiEvent::ProposalApprovalRequested(_));
+    let events = recv_until(&mut session, review).await;
+    let Some(UiEvent::ProposalApprovalRequested(view)) = events.last() else {
+        unreachable!()
+    };
+    session
+        .send(UiCommand::ProposalDecision {
+            confirm_id: view.confirm_id,
+            decision: ProposalUserDecision::Reject,
+            feedback: Some("Stop".into()),
+        })
+        .await
+        .unwrap();
+    for next in [false, true] {
+        if next {
+            session
+                .send(UiCommand::SubmitPrompt {
+                    prompt: "Just explain".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let events = recv_until(&mut session, |e| {
+            review(e) || matches!(e, UiEvent::TurnFinished { .. })
+        })
+        .await;
+        assert!(!events.iter().any(review), "unchanged proposal returned");
+        let Some(UiEvent::TurnFinished {
+            turn: Some(turn), ..
+        }) = events.last()
+        else {
+            panic!("missing completed turn")
+        };
+        assert_eq!(turn.outcome, Some(TurnOutcome::Completed));
+        assert_eq!(
+            turn.outcome_detail.as_deref(),
+            Some(len_core::engine::UNCHANGED_REJECTION)
+        );
+        if !next {
+            let mut replay =
+                len_core::Engine::new(test_policy(ExecutionMode::Ask, WorkspaceState::Governed));
+            super::hydrate::replay_single_turn(&mut replay, turn);
+            assert_eq!(replay.phase(), &EnginePhase::Idle);
+            assert_eq!(replay.turns()[0].outcome_detail, turn.outcome_detail);
+            assert!(replay.active_shadow().is_none());
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(fetch_status(&mut session).await.active_shadow.is_some());
+    }
+    session
+        .send(UiCommand::CommitShadow {
+            message: "reconsider".into(),
+        })
+        .await
+        .unwrap();
+    let events = recv_until(&mut session, review).await;
+    let Some(UiEvent::ProposalApprovalRequested(next)) = events.last() else {
+        unreachable!()
+    };
+    assert_ne!(view.confirm_id, next.confirm_id);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    session.shutdown().await.unwrap();
 }

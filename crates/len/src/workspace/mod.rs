@@ -448,6 +448,8 @@ pub enum StageGovernanceOutcome {
         law_hash: String,
         preview: Box<LawAuthPreview>,
     },
+    /// A turn ended with the same delta the user rejected in this shadow.
+    RejectedProposalUnchanged,
     ProposalStaged(StagedProposal),
     NoChanges,
 }
@@ -741,6 +743,8 @@ pub trait Workspace: Send {
         message: &str,
     ) -> Result<CommitOutcome, WorkspaceError>;
 
+    /// Release the staged candidate and remember its exact delta for automatic reviews.
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError>;
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError>;
     fn discard_shadow(&mut self, shadow_id: ShadowId) -> Result<(), WorkspaceError>;
 

@@ -888,6 +888,9 @@ enum TurnCheckpointState {
 }
 
 struct ActiveShadow {
+    // Scoped to one immutable baseline. Delta entries include old/new content
+    // hashes, executable bits and symlink targets, independent of preview caps.
+    rejected_delta: Option<Delta>,
     id: ShadowId,
     _guard: LeasedDirGuard,
     dir: SafeDir,
@@ -1058,6 +1061,7 @@ impl UnmanagedWorkspace {
 
         let path = guard.path.clone();
         self.active_shadow = Some(ActiveShadow {
+            rejected_delta: None,
             id: sid,
             _guard: guard,
             dir: sh_dir,
@@ -1646,7 +1650,7 @@ impl Workspace for UnmanagedWorkspace {
 
     fn stage_governance(
         &mut self,
-        _kind: GovernanceKind,
+        kind: GovernanceKind,
     ) -> Result<StageGovernanceOutcome, WorkspaceError> {
         let Some(sh) = &self.active_shadow else {
             return Ok(StageGovernanceOutcome::NoChanges);
@@ -1666,6 +1670,9 @@ impl Workspace for UnmanagedWorkspace {
             .find(|d| is_universally_denied_write_path(&d.path))
         {
             return Err(WorkspaceError::DeniedPath(denied.path.clone()));
+        }
+        if kind == GovernanceKind::TurnEnd && sh.rejected_delta.as_ref() == Some(&delta) {
+            return Ok(StageGovernanceOutcome::RejectedProposalUnchanged);
         }
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
         let (udiff, _) = build_unified_diff_preview(
@@ -1705,6 +1712,9 @@ impl Workspace for UnmanagedWorkspace {
         }
         match self.stage_governance(GovernanceKind::TurnEnd)? {
             StageGovernanceOutcome::ProposalStaged(p) => Ok(p),
+            StageGovernanceOutcome::RejectedProposalUnchanged => Err(WorkspaceError::Rejected(
+                len_core::engine::UNCHANGED_REJECTION.into(),
+            )),
             StageGovernanceOutcome::NoChanges => Err(WorkspaceError::Rejected(
                 "no pending changes to stage".to_string(),
             )),
@@ -1844,6 +1854,19 @@ impl Workspace for UnmanagedWorkspace {
             energy: None,
             changed_files: staged_delta.len(),
         })
+    }
+
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        let staged = self
+            .staged_proposal
+            .take_if(|p| p.id == proposal_id)
+            .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        let sh = self
+            .active_shadow
+            .as_mut()
+            .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        sh.rejected_delta = Some(staged.delta);
+        Ok(())
     }
 
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
@@ -3346,5 +3369,57 @@ mod tests {
         assert!(sh_path.join("sub/created.txt").exists());
         assert!(!sh_path.join(".git").exists());
         assert!(!ws_path.join("sub/created.txt").exists());
+    }
+    #[test]
+    fn rejected_delta_respects_exec_bits_and_shadow_lifetime() {
+        let tmp = crate::private_tempdir();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mut ws = UnmanagedWorkspace::open(
+            &repo,
+            test_config(UnmanagedStorageRoots {
+                xdg_cache_home: Some(root.join("cache")),
+                xdg_data_home: Some(root.join("data")),
+                home: Some(root.clone()),
+                var_tmp_root: None,
+            }),
+        )
+        .unwrap();
+        let write = |ws: &mut UnmanagedWorkspace| {
+            assert!(
+                ws.execute_tool(
+                    "write_file",
+                    r#"{"path":"note","content":"one"}"#,
+                    &ToolContext::default()
+                )
+                .ok
+            );
+        };
+        write(&mut ws);
+        let StageGovernanceOutcome::ProposalStaged(p) =
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!()
+        };
+        ws.reject_proposal(p.proposal_id).unwrap();
+        assert_eq!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::RejectedProposalUnchanged
+        );
+        let sh = ws.active_shadow.as_ref().unwrap();
+        let sid = sh.id;
+        fs::set_permissions(sh.path.join("note"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::ProposalStaged(_)
+        ));
+        ws.discard_shadow(sid).unwrap();
+        write(&mut ws);
+        assert!(matches!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::ProposalStaged(_)
+        ));
+        assert!(!repo.join("note").exists());
     }
 }

@@ -4877,6 +4877,9 @@ mod tests {
             ) -> Result<CommitOutcome, WorkspaceError> {
                 self.inner.commit_proposal(proposal_id, message)
             }
+            fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+                self.inner.reject_proposal(proposal_id)
+            }
             fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
                 self.inner.discard_proposal(proposal_id)
             }

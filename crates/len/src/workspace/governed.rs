@@ -70,6 +70,9 @@ enum TurnCheckpoint {
 }
 
 struct ActiveShadow {
+    // Scoped to one immutable baseline. Delta entries include old/new content
+    // hashes, executable bits and symlink targets, independent of preview caps.
+    rejected_delta: Option<Delta>,
     id: ShadowId,
     _guard: TempDirGuard,
     dir: SafeDir,
@@ -88,7 +91,7 @@ struct StagedWorldProposal {
     u2: Tree,
     metrics: Metrics,
     eligibility: Option<WorldEligibility>,
-    changed_files: usize,
+    delta: Delta,
 }
 
 struct StagedAmendProposal {
@@ -402,6 +405,7 @@ impl GovernedWorkspace {
 
         let path = guard.path.clone();
         self.active_shadow = Some(ActiveShadow {
+            rejected_delta: None,
             id: sid,
             _guard: guard,
             dir: sh_dir,
@@ -704,7 +708,6 @@ impl GovernedWorkspace {
             e_after
         );
         let probes = probe_outcomes_to_preview(&rep.outcomes);
-        let changed_files = delta.len();
 
         self.staged_proposal = Some(StagedWorldProposal {
             id: pid,
@@ -712,7 +715,7 @@ impl GovernedWorkspace {
             u2,
             metrics: rep.metrics,
             eligibility,
-            changed_files,
+            delta,
         });
 
         Ok(StagedProposal {
@@ -1266,7 +1269,7 @@ impl Workspace for GovernedWorkspace {
 
     fn stage_governance(
         &mut self,
-        _kind: GovernanceKind,
+        kind: GovernanceKind,
     ) -> Result<StageGovernanceOutcome, WorkspaceError> {
         if self.amend_mode {
             return Err(WorkspaceError::Rejected(
@@ -1311,6 +1314,9 @@ impl Workspace for GovernedWorkspace {
         )
         .map_err(|e| WorkspaceError::LawOrthogonalityViolation(e.to_string()))?;
 
+        if kind == GovernanceKind::TurnEnd && sh.rejected_delta.as_ref() == Some(&delta) {
+            return Ok(StageGovernanceOutcome::RejectedProposalUnchanged);
+        }
         match self.get_or_mint_auth(&ready.base, &ready.live_law, &ready.cfg_sha) {
             Ok(auth) => {
                 let staged =
@@ -1471,7 +1477,7 @@ impl Workspace for GovernedWorkspace {
             other => map_lenrek_error(other),
         })?;
 
-        let changed_files = staged.changed_files;
+        let changed_files = staged.delta.len();
         self.active_shadow = None;
         self.staged_proposal = None;
         self.read_set.clear_all();
@@ -1483,6 +1489,19 @@ impl Workspace for GovernedWorkspace {
             energy: Some(admitted.node.after.energy),
             changed_files,
         })
+    }
+
+    fn reject_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
+        let staged = self
+            .staged_proposal
+            .take_if(|p| p.id == proposal_id)
+            .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        let sh = self
+            .active_shadow
+            .as_mut()
+            .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        sh.rejected_delta = Some(staged.delta);
+        Ok(())
     }
 
     fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<(), WorkspaceError> {
@@ -3725,5 +3744,53 @@ mod tests {
             ws2.execute_tool("check_invariants", "{}", &ToolContext::default())
                 .ok
         );
+    }
+    #[test]
+    fn rejected_delta_is_checked_after_baseline_and_before_probes() {
+        let tmp = crate::private_tempdir();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws_path = root.join("repo");
+        fs::create_dir(&ws_path).unwrap();
+        init_repo(&ws_path, &sample_law_toml_with_tests(r#"["true"]"#), true);
+        let mut ws = GovernedWorkspace::open(&ws_path, test_cfg(ExecutionMode::Ask)).unwrap();
+        let write = |ws: &mut GovernedWorkspace, content: &str| {
+            let args = serde_json::json!({"path":"note","content":content});
+            assert!(
+                ws.execute_tool("write_file", &args.to_string(), &ToolContext::default())
+                    .ok
+            );
+        };
+        write(&mut ws, "abc");
+        let p = ws.authorize_and_stage(true, None).unwrap();
+        assert!(ws.reject_proposal(ProposalId::new(999)).is_err());
+        ws.reject_proposal(p.proposal_id).unwrap();
+        assert!(ws.commit_proposal(p.proposal_id, "stale").is_err());
+        ws.auth_cache = None;
+        ws.set_execution_mode(ExecutionMode::Auto);
+        write(&mut ws, "xyz");
+        write(&mut ws, "abc");
+        assert_eq!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::RejectedProposalUnchanged
+        );
+        // Explicit review must still ask for current law; no authority was minted.
+        assert!(matches!(
+            ws.stage_governance(GovernanceKind::ManualCommit).unwrap(),
+            StageGovernanceOutcome::LawAuthNeeded { .. }
+        ));
+        write(&mut ws, "abd");
+        assert!(matches!(
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap(),
+            StageGovernanceOutcome::LawAuthNeeded { .. }
+        ));
+        let changed = ws.authorize_and_stage(true, None).unwrap();
+        assert!(changed.needs_confirm);
+        assert_ne!(changed.proposal_id, p.proposal_id);
+        ws.discard_proposal(changed.proposal_id).unwrap();
+        write(&mut ws, "abc");
+        fs::write(ws_path.join("src/lib.rs"), "external").unwrap();
+        assert!(ws.stage_governance(GovernanceKind::TurnEnd).is_err());
+        assert!(!ws_path.join("note").exists());
+        eprintln!("LEN_EVIDENCE rejected_delta");
     }
 }

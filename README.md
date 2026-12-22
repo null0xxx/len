@@ -311,7 +311,7 @@ len replay /path/to/flight-replay.jsonl
 - **Approval Workspace**: Full-canvas adaptive review (`>= 110` columns split rail + diff + probes; `< 110` columns 4-tab `1:Files`, `2:Diff`, `3:Probes`, `4:Transcript`). Sorts changed files strictly `[LAW]` -> `[PROTECTED]` -> `[WORLD]` with `-U3` diffs:
   - `a` / `y`: Approve and commit (enforces a two-step confirmation guardrail when touching `[LAW]`, `[PROTECTED]`, `energy > 0`, or `0 -> 0` transitions)
   - `d` / `Esc`: Defer changes in `W'` (inspect, `/commit`, or `/discard` later)
-  - `r`: Reject with feedback (sends critique back to the model as a follow-up round)
+  - `r`: Reject with feedback. Len keeps the edits in W′ for revision. If the result matches the last rejected change set in this shadow, Len skips automatic probes, review and publication. A revised change set follows the usual rules. Use `/commit` to reconsider or `/discard` to drop the edits.
   - `v`: View full sanitized diff in `$PAGER`
   - `j` / `k` / `h` / `l` / `{` / `}` / `Tab`: Navigate files, scroll diff, jump hunks, switch panes/tabs
 - **Law Authorization Modal (Per-Invocation)**: Displays `law_hash`, `world_hash`, `[[invariant]]` commands, `read_allow`, danger-highlighted `rw_allow`, and `env_allow` before minting `AuthorizedLaw` (`y`/`Enter` authorize, `n`/`Esc` decline).
