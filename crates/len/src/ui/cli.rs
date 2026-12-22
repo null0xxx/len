@@ -2844,6 +2844,19 @@ fn parse_replay_steps(text: &str) -> Result<Vec<ReplayStep>, (u8, &'static str, 
                         ),
                     ));
                 };
+                // Older flight logs used DiscardProposal for both defer and reject.
+                // Only the explicit Reject input disambiguates that legacy spelling.
+                // Keep the recorded ID, ordering and exact replay comparison intact.
+                let eff = match (&last.input, eff) {
+                    (
+                        CoreInput::ProposalDecision {
+                            decision: len_core::ProposalUserDecision::Reject,
+                            ..
+                        },
+                        CoreEffect::DiscardProposal { proposal_id },
+                    ) => CoreEffect::RejectProposal { proposal_id },
+                    (_, effect) => effect,
+                };
                 last.expected_effects.push(eff);
             }
             _ => {}
@@ -3363,6 +3376,36 @@ mod tests {
 
         let ok_text = read_prompt_file_safe(&target).unwrap();
         assert_eq!(ok_text, "real prompt");
+    }
+
+    #[test]
+    fn legacy_flight_rejection_keeps_proposal_identity_and_distinguishes_defer() {
+        use len_core::{ConfirmId, ProposalId, ProposalUserDecision};
+        let proposal_id = ProposalId::new(42);
+        let discard = CoreEffect::DiscardProposal { proposal_id };
+        for decision in [
+            ProposalUserDecision::Reject,
+            ProposalUserDecision::Defer,
+            ProposalUserDecision::Approve,
+        ] {
+            let input = CoreInput::ProposalDecision {
+                confirm_id: ConfirmId::new(8),
+                decision,
+                feedback: None,
+            };
+            let log = format!(
+                "{}\n{}",
+                json!({"kind":"replay_input","payload":input}),
+                json!({"kind":"replay_effect","payload":discard})
+            );
+            let steps = parse_replay_steps(&log).unwrap();
+            let expected = if decision == ProposalUserDecision::Reject {
+                CoreEffect::RejectProposal { proposal_id }
+            } else {
+                discard.clone()
+            };
+            assert_eq!(steps[0].expected_effects, [expected]);
+        }
     }
 
     #[tokio::test]
