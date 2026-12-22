@@ -5644,7 +5644,16 @@ async fn law_iii_positive_amend_law_step_proof_node_and_verify_py() {
         "content": law_v2,
     })
     .to_string();
+    let large_text = format!("{}// FINAL_SENTINEL\n", "// abcdefghijklm\n".repeat(4096));
+    let protected_args = json!({"path": "tests/check.rs", "content": large_text}).to_string();
     let srv = spawn_mock_server(move |method, path, turn_idx| {
+        if method == "GET" && path == "/props" {
+            return MockHttpReply::json(
+                "200 OK",
+                br#"{"default_generation_settings":{"n_ctx":262144}}"#.to_vec(),
+            );
+        }
+        let protected = protected_args.clone();
         let l2 = law_v2_args.clone();
         chat_mock_reply(method, path, turn_idx, "m", move |t| {
             if t == 0 {
@@ -5655,11 +5664,7 @@ async fn law_iii_positive_amend_law_step_proof_node_and_verify_py() {
                             "write_file",
                             r#"{"path":"src/lib.rs","content":"blocked"}"#,
                         ),
-                        (
-                            "c_prot",
-                            "write_file",
-                            r#"{"path":"tests/check.rs","content":"pub const CHECK: i32 = 2;\n"}"#,
-                        ),
+                        ("c_prot", "write_file", &protected),
                         ("c_law", "write_file", &l2),
                     ]),
                     "data: [DONE]",
@@ -5684,8 +5689,7 @@ proc = subprocess.Popen(
 )
 os.close(slave)
 
-ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-captured = bytearray()
+init_screen(40, 120)
 
 def pump(timeout_s):
     r, _, _ = select.select([master], [], [], timeout_s)
@@ -5693,20 +5697,17 @@ def pump(timeout_s):
         try:
             data = os.read(master, 8192)
             if data:
-                captured.extend(data)
+                draw(data)
         except OSError:
             pass
-
-def clean_text():
-    return ansi_re.sub("", captured.decode("utf-8", "replace"))
 
 def wait_for(substr, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         pump(0.05)
-        if substr in clean_text():
+        if substr in screen():
             return
-    raise AssertionError(f"timed out waiting for {substr!r}; screen={clean_text()[-1500:]!r}")
+    raise AssertionError(f"timed out waiting for {substr!r}; screen={screen()[-1500:]!r}")
 
 try:
     wait_for("Connected to local inference server")
@@ -5717,6 +5718,14 @@ try:
     time.sleep(0.15)
     os.write(master, b"/amend stage\r")
     wait_for("Pre-Probe Confirmation")
+    os.write(master, b"\x1b[F")
+    wait_for("FINAL_SENTINEL")
+    os.write(master, b"n")
+    wait_for("declined")
+    with open(head_file) as f:
+        assert f.read().strip() == gen_head
+    os.write(master, b"/amend stage\r")
+    wait_for("Pre-Probe Confirmation")
     os.write(master, b"y")
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
@@ -5725,11 +5734,11 @@ try:
             if f.read().strip() != gen_head:
                 break
     else:
-        raise AssertionError(f"HEAD did not advance after /amend confirmation; screen={clean_text()[-1500:]!r}")
+        raise AssertionError(f"HEAD did not advance after /amend confirmation; screen={screen()[-1500:]!r}")
     wait_for("Law /amend committed")
     os.write(master, b"/quit\r")
     rc = proc.wait(timeout=10)
-    assert rc == 0, f"len TUI exited {rc}; screen={clean_text()[-1500:]!r}"
+    assert rc == 0, f"len TUI exited {rc}; screen={screen()[-1500:]!r}"
 finally:
     try:
         os.close(master)
@@ -5743,7 +5752,7 @@ finally:
     let mut py_cmd = xdg.command_for("python3");
     py_cmd
         .arg("-c")
-        .arg(py_driver)
+        .arg(format!("{}\n{}", include_str!("pty_screen.py"), py_driver))
         .arg(len_bin())
         .arg(&ws_path)
         .arg(&srv.base_url)
@@ -5777,7 +5786,7 @@ finally:
     assert_ne!(new_head, genesis_head);
     assert_eq!(
         fs::read_to_string(ws_path.join("tests/check.rs")).unwrap(),
-        "pub const CHECK: i32 = 2;\n"
+        large_text
     );
     assert_eq!(
         fs::read_to_string(ws_path.join("src/lib.rs")).unwrap(),
@@ -10009,3 +10018,5 @@ fn law_iv_doctor_sandbox_dns_and_allowlist_audit_readonly() {
 
     assert_zero_len_env(&ws_root, &xdg);
 }
+
+mod automatic_tools;

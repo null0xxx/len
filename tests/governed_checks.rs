@@ -376,8 +376,13 @@ pub(super) fn existing(ws: &Path, law: &str, case: Case) {
                 "lenrek.toml".into(),
                 file(&format!("{law}# amended law v2\n")),
             );
-            next.protected
-                .insert(protected.into(), file("pub const CHECK: i32 = 2;\n"));
+            next.protected.insert(
+                protected.into(),
+                file(&format!(
+                    "{}// FINAL_SENTINEL\n",
+                    "// abcdefghijklm\n".repeat(4096)
+                )),
+            );
             states.push(&next);
         }
         World => {
@@ -740,4 +745,28 @@ fn reject_bad_observers() {
         .kind(),
         io::ErrorKind::TimedOut
     );
+}
+
+pub(super) fn verify_interactive(ws: &Path, law: &str, grant: bool, applied: bool) {
+    let id = match (grant, applied) {
+        (true, false) => "session_g",
+        (true, true) => "session_a",
+        (false, false) => "ask_g",
+        (false, true) => "ask_a",
+    };
+    let mut genesis = State::genesis(law, 10, &[]);
+    genesis.world.insert("value.txt".into(), file("before\n"));
+    let mut world = genesis.clone();
+    world.kind = StepKind::World;
+    world.metrics = Metrics {
+        energy: 0,
+        passed: vec!["changed".into()],
+    };
+    world.world.insert("value.txt".into(), file("after\n"));
+    let mut states = vec![&genesis];
+    if applied {
+        states.push(&world);
+    }
+    let tools = Tools::prepare(id);
+    checkpoint(id, ws, tools.as_ref(), &states, &[]);
 }

@@ -143,7 +143,8 @@ def options():
 
 
 REQUIRED = {
-    "kernel_actor", "cross_mount", "confined_command", "head_drift", "governed_headless",
+    "session_g", "session_a", "ask_g", "ask_a",
+    "automatic_tools", "kernel_actor", "cross_mount", "confined_command", "head_drift", "governed_headless",
     "pty_amend", "world_step", "actor_modes", "ro_git", "untrusted_policy",
     "fork_g", "fork_a", "fork_pop_a", "fork_c", "fork_pop_c", "fork_drift",
     "stack_g", "stack_a", "stack_b", "stack_pop_b", "stack_pop_a", "stack_drift",
