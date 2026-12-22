@@ -832,7 +832,7 @@ fn reject_include_on_tui_launch(
     Ok(())
 }
 
-async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
+async fn run_default_launch(cli: Cli, mut runtime: RuntimeConfig) -> ExitCode {
     let format = cli.output_format();
     let stdin_is_tty = io::stdin().is_terminal();
     let stdout_is_tty = io::stdout().is_terminal();
@@ -863,6 +863,36 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
         ));
+    }
+    // An explicit folder or session already answers where to work.
+    if target == LaunchTarget::Tui
+        && cli.workspace.is_none()
+        && cli.resume.is_none()
+        && !cli.continue_session
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let choice = super::launch::choose_folder(
+            &runtime.workspace,
+            home.as_deref(),
+            runtime.config.sandbox.mode == ActorSandboxMode::System,
+            &mut io::stdin().lock(),
+            &mut io::stderr().lock(),
+        );
+        match choice {
+            Ok(super::launch::Launch::Open(folder)) => runtime.workspace = folder,
+            Ok(super::launch::Launch::Quit) => return ExitCode::from(EXIT_OK),
+            Err(e) => {
+                return ExitCode::from(emit_cli_error(
+                    format,
+                    "launch_folder",
+                    &format!("cannot choose a project folder: {e}"),
+                    EXIT_RUNTIME,
+                    false,
+                    &mut io::stdout().lock(),
+                    &mut io::stderr().lock(),
+                ));
+            }
+        }
     }
     let mut driver_config = match build_driver_config(&cli, &runtime) {
         Ok(dc) => dc,
