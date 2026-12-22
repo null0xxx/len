@@ -92,7 +92,16 @@ Use `/permissions` to see the scope. Use `/permissions revoke` while idle to res
 
 The first direct project check or staged change that needs probes requests authorization for the current Law. Review all commands and host allowlists. The terminal always requests this decision even when given the headless `--trust-law` flag. A command grant never approves a project check, a zero-to-zero transition, an amendment or a revert. A changed Law requires fresh consent.
 
-Use `Ctrl+T` to toggle tool output and `Ctrl+End` to return to the latest event. Changing execution mode keeps the current session tool list fixed. To expose additional tools after starting in read-only mode, start a new session after switching mode.
+### Reading and navigating the terminal
+
+- In `/help`, type `/` to filter the command registry and shortcuts. Use arrows, Page Up/Down, Home or End in Help, Context and ID details. Escape clears a filter or returns from detail before closing. Enter in Help never runs an example.
+- In `/model` and `/sessions`, `>` marks the cursor and `*` the active identity. Right opens the complete ID. Use `r` in the model picker to refresh. If a selection disappears, choose again with an arrow. In Sessions, Tab switches search focus, Enter opens and Ctrl+F forks. Escape leaves the draft intact.
+- When offline, use Ctrl+R while idle to retry with the draft intact. See `/context` for the full error. On small screens Gov means Governed, Init! requires initialization, Drift means live divergence and Free means Unmanaged. Box, Net and HOST show actor isolation.
+- Ctrl+T expands tool results, including consecutive successful reads in one round. A completed invariant call can report failing checks. Ctrl+O folds or expands supplied thinking when enabled. Folding is local to the display. Full transcript exports still include enabled thinking. With `show_thinking = false`, it stays out of the display and exports. Ctrl+P opens the pager, Ctrl+E edits the draft and Ctrl+End follows the newest output.
+- Review needs at least 40 columns and 10 rows. After resizing or arming an action, read the updated choice and press again. A pending diff or a passed check does not mean files were written. A zero-to-zero change still needs a second confirmation. Rejection keeps the shadow. Use `/commit` to inspect unchanged work again.
+- Governed `/revert` restores the immediate parent. The former `f` shortcut is inactive there. Unmanaged undo offers `f` only for detected drift. Read the affected paths before overwriting them.
+
+Changing execution mode keeps the current session tool list fixed. To expose additional tools after starting in read-only mode, start a new session after switching mode.
 
 ### Workspace Tools
 

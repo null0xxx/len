@@ -94,6 +94,16 @@ try:
     assert counts == [0 if grant == "yes" else 2, 1, 1], counts
     os.write(master, b"y")
     wait("commit", lambda: head.read_bytes() != initial and value.read_bytes()==b"after\n", False)
+    wait("folded exploration", lambda: "Explored · 3 reads" in screen() and
+         "invariants failed" in screen() and "invariants passed" in screen(), False)
+    if grant == "yes":
+        os.write(master, b"\x14")
+        wait("expanded results", lambda: "seedonetwo" in screen(), False)
+        os.write(master, b"\x1b[5~")
+        wait("expanded exploration", lambda: "Explored · 3 reads" not in screen() and
+             "list_dir" in screen(), False)
+        os.write(master, b"\x14")
+        wait("refolded exploration", lambda: "Explored · 3 reads" in screen(), False)
     os.write(master, b"/quit\r")
     assert proc.wait(timeout=10) == 0
     print("grant",grant,"command/law/review",counts)
@@ -235,4 +245,88 @@ fn session_grant_rejects_noninteractive_launch_before_any_operation() {
         let value: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(value["error"]["code"], "invalid_arguments");
     }
+}
+
+#[test]
+fn offline_draft_survives_resize_failed_editor_and_reconnect() {
+    let tmp = private_tempdir().unwrap();
+    let xdg = IsolatedXdg::new();
+    let driver = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+requests = []
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        requests.append(self.path)
+        body = b'{"data":[{"id":"m"}]}' if self.path.endswith("/models") else b'{}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+# Reserve a port without listening until the user requests a reconnect.
+server = HTTPServer(("127.0.0.1", 0), Handler, bind_and_activate=False)
+server.server_bind()
+master, slave = pty.openpty()
+initial = termios.tcgetattr(slave)
+def size(w,h):
+    init_screen(h,w)
+    fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack("HHHH",h,w,0,0))
+size(40,12)
+args = [sys.argv[1],"--ephemeral","--workspace",sys.argv[2],
+        "--base-url","http://127.0.0.1:%s/v1" % server.server_port]
+proc = subprocess.Popen(args,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+def wait(*labels):
+    end = time.monotonic()+10
+    while time.monotonic()<end:
+        if all(label in screen() for label in labels):
+            return
+        if select.select([master],[],[],.05)[0]:
+            draw(os.read(master,32768))
+        assert proc.poll() is None, screen()
+    raise AssertionError((labels,screen()))
+try:
+    draft="ქართული ტექსტი"
+    wait("unreachable","/reconnect","Ctrl+R")
+    os.write(master,b"\x1b[200~"+draft.encode()+b"\x1b[201~")
+    wait(draft)
+    for w,h in [(59,13),(60,12),(40,12)]:
+        size(w,h)
+        proc.send_signal(signal.SIGWINCH)
+        wait("Offline","/reconnect",draft)
+    os.write(master,b"\x05")
+    wait("$EDITOR error",draft)
+    assert not termios.tcgetattr(slave)[3] & termios.ICANON
+    server.server_activate()
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    os.write(master,b"\x12")
+    wait("Connected to local inference server",draft)
+    assert requests.count("/v1/models")==1,requests
+    os.write(master,b"\x15/quit\r")
+    assert proc.wait(timeout=10)==0
+    assert termios.tcgetattr(slave)==initial
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+    os.close(slave)
+    server.server_close()
+"#;
+    let output = xdg
+        .command_for("python3")
+        .env("VISUAL", tmp.path().join("absent-editor"))
+        .env("NO_COLOR", "1")
+        .arg("-c")
+        .arg(format!("{}\n{driver}", include_str!("pty_screen.py")))
+        .arg(len_bin())
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -2158,6 +2158,12 @@ impl EngineDriver {
                 self.emit_event(
                     event_tx,
                     UiEvent::ToolStarted {
+                        round_index: self
+                            .engine
+                            .turns()
+                            .last()
+                            .and_then(|turn| turn.rounds.last())
+                            .map_or(0, |round| round.round_index),
                         op_id,
                         turn_id,
                         call_id: call_id.clone(),

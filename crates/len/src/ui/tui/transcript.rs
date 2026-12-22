@@ -73,6 +73,7 @@ pub enum BlockPayload {
         text: String,
     },
     Reasoning {
+        expanded: bool,
         turn_id: TurnId,
         text: String,
     },
@@ -84,6 +85,7 @@ pub enum BlockPayload {
         code_base: usize,
     },
     ToolCall {
+        round_index: usize,
         turn_id: TurnId,
         call_id: String,
         name: String,
@@ -104,10 +106,18 @@ pub enum BlockPayload {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exploration {
+    Separate,
+    Heading(usize),
+    Hidden(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscriptBlock {
     pub id: u64,
     pub payload: BlockPayload,
+    exploration: Exploration,
     cached_width: u16,
     cached_lines: Vec<RenderedMdLine>,
     estimated_lines: usize,
@@ -120,6 +130,7 @@ impl TranscriptBlock {
         Self {
             id,
             payload,
+            exploration: Exploration::Separate,
             cached_width: 0,
             cached_lines: Vec::new(),
             estimated_lines: est,
@@ -130,7 +141,11 @@ impl TranscriptBlock {
     #[must_use]
     pub fn line_count(&self) -> usize {
         if self.dirty {
-            self.estimated_lines
+            match self.exploration {
+                Exploration::Heading(_) => 1,
+                Exploration::Hidden(_) => 0,
+                Exploration::Separate => self.estimated_lines,
+            }
         } else {
             self.cached_lines.len()
         }
@@ -140,7 +155,18 @@ impl TranscriptBlock {
         if !self.dirty && self.cached_width == width {
             return;
         }
-        let lines = render_payload(&mut self.payload, width, theme, show_thinking);
+        let lines = match self.exploration {
+            Exploration::Separate => render_payload(&mut self.payload, width, theme, show_thinking),
+            Exploration::Hidden(_) => Vec::new(),
+            Exploration::Heading(n) => {
+                let text = format!("Explored · {n} reads · Ctrl+T");
+                let mut row = blank_line(0);
+                row.line = Line::styled(format!("✓ {text}"), theme.tool_success);
+                row.copyable_text = text;
+                row.gutter_cols = 2;
+                vec![row]
+            }
+        };
         self.cached_lines = lines;
         self.cached_width = width;
         self.estimated_lines = self.cached_lines.len();
@@ -161,7 +187,13 @@ fn estimate_payload_lines(payload: &BlockPayload, width: u16) -> usize {
     };
     match payload {
         BlockPayload::UserPrompt { text, .. } => count_text(text) + 1,
-        BlockPayload::Reasoning { text, .. } => count_text(text) + 1,
+        BlockPayload::Reasoning { text, expanded, .. } => {
+            if *expanded {
+                count_text(text) + 2
+            } else {
+                1
+            }
+        }
         BlockPayload::AssistantMarkdown { raw, .. } => count_text(raw) + 1,
         BlockPayload::ToolCall {
             preview,
@@ -206,19 +238,30 @@ fn render_payload(
             lines.push(blank_line(end_off));
             lines
         }
-        BlockPayload::Reasoning { text, .. } => {
+        BlockPayload::Reasoning { text, expanded, .. } => {
             if !show_thinking || text.trim().is_empty() {
                 return Vec::new();
             }
             let clean = sanitize_strip_ansi(text);
+            if clean.trim().is_empty() {
+                return Vec::new();
+            }
+            let label = if *expanded {
+                "┆ thinking · Ctrl+O fold"
+            } else {
+                "┆ thinking · Ctrl+O show"
+            };
             let mut lines = vec![RenderedMdLine {
-                line: Line::from(Span::styled("┆ thinking", theme.reasoning_prefix)),
+                line: Line::from(Span::styled(label, theme.reasoning_prefix)),
                 copyable_text: String::new(),
-                gutter_cols: 10,
+                gutter_cols: label.width() as u16,
                 hard_break: true,
                 byte_offset: 0,
                 copy_badge: None,
             }];
+            if !*expanded {
+                return lines;
+            }
             lines.extend(wrap_plain_text(
                 &clean,
                 w,
@@ -303,13 +346,35 @@ fn render_payload(
                 copy_badge: None,
             }];
 
+            if name == "check_invariants" && *status == ToolStatus::Succeeded {
+                let report = body
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                let outcomes = report
+                    .as_ref()
+                    .filter(|r| r["ok"] == true)
+                    .and_then(|r| r["outcomes"].as_array());
+                let (label, style) = match outcomes {
+                    Some(rows) if rows.iter().any(|r| r["passed"] == false) => {
+                        ("✗ invariants failed", theme.tool_error)
+                    }
+                    Some(rows) if !rows.is_empty() && rows.iter().all(|r| r["passed"] == true) => {
+                        ("✓ invariants passed", theme.tool_success)
+                    }
+                    _ => ("? invariants unknown", theme.notice),
+                };
+                let mut row = blank_line(1);
+                row.line = Line::styled(label, style);
+                row.copyable_text = label.to_string();
+                lines.push(row);
+            }
             if show_body {
                 if let Some(full) = body
                     && !full.trim().is_empty()
                 {
                     let sgr_lines = sgr_to_ratatui_lines(full, theme.assistant_body);
                     let truncated = sgr_lines.len() > 200;
-                    let mut offset = 1;
+                    let mut offset = lines.len();
                     for l in sgr_lines.into_iter().take(200) {
                         let copy_t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
                         let start = offset;
@@ -505,6 +570,7 @@ impl TranscriptState {
         self.scroll_anchor = ScrollAnchor::Bottom;
         self.selection = None;
         self.last_scroll_top = 0;
+        self.last_render_area = Rect::ZERO;
     }
 
     #[must_use]
@@ -550,7 +616,9 @@ impl TranscriptState {
             return;
         }
         if let Some(last) = self.blocks.last_mut()
-            && let BlockPayload::Reasoning { turn_id: tid, text } = &mut last.payload
+            && let BlockPayload::Reasoning {
+                turn_id: tid, text, ..
+            } = &mut last.payload
             && *tid == turn_id
         {
             text.push_str(delta);
@@ -558,7 +626,22 @@ impl TranscriptState {
             last.estimated_lines = estimate_payload_lines(&last.payload, self.last_width.max(80));
             return;
         }
+        let expanded = self
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|b| match b.payload {
+                BlockPayload::Reasoning {
+                    turn_id: tid,
+                    expanded,
+                    ..
+                } if tid == turn_id => Some(expanded),
+                BlockPayload::UserPrompt { .. } => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
         self.push_block(BlockPayload::Reasoning {
+            expanded,
             turn_id,
             text: delta.to_string(),
         });
@@ -592,49 +675,163 @@ impl TranscriptState {
         });
     }
 
+    pub fn toggle_thinking(&mut self) {
+        if self.show_thinking {
+            self.toggle_detail(true);
+        }
+    }
+
     /// Toggle only the tool group being read. Keep the wire transcript, scroll
     /// anchor and the initial preference for future turns untouched.
     pub fn toggle_tools(&mut self) {
+        self.toggle_detail(false);
+    }
+
+    fn toggle_detail(&mut self, thinking: bool) {
         let anchor = match self.scroll_anchor {
             ScrollAnchor::Pinned { block_id, .. } => {
                 self.blocks.partition_point(|b| b.id < block_id)
             }
             ScrollAnchor::Bottom => self.blocks.len().saturating_sub(1),
         };
-        let Some((target, open)) = self
+        // A turn's answer can be visible while its thinking is above the viewport.
+        let height = usize::from(self.last_render_area.height);
+        let mut visible_turns = Vec::new();
+        if thinking && height > 0 {
+            let top = self.resolved_scroll_top(height);
+            let first = self
+                .block_line_offsets
+                .partition_point(|&y| y <= top)
+                .saturating_sub(1);
+            let end = self
+                .block_line_offsets
+                .partition_point(|&y| y < top + height)
+                .min(self.blocks.len());
+            for b in &self.blocks[first..end] {
+                match b.payload {
+                    BlockPayload::UserPrompt { turn_id, .. }
+                    | BlockPayload::AssistantMarkdown { turn_id, .. }
+                    | BlockPayload::Reasoning { turn_id, .. }
+                    | BlockPayload::ToolCall { turn_id, .. } => visible_turns.push(turn_id),
+                    _ => {}
+                }
+            }
+            visible_turns.dedup();
+        }
+        let detail = |b: &TranscriptBlock| match &b.payload {
+            BlockPayload::ToolCall {
+                turn_id, expanded, ..
+            } if !thinking => Some((*turn_id, *expanded)),
+            BlockPayload::Reasoning {
+                turn_id,
+                expanded,
+                text,
+            } if thinking && !text.trim().is_empty() => Some((*turn_id, *expanded)),
+            _ => None,
+        };
+        let Some((_, target, open)) = self
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(idx, b)| {
-                if let BlockPayload::ToolCall {
-                    turn_id, expanded, ..
-                } = b.payload
-                {
-                    Some((idx.abs_diff(anchor), turn_id, !expanded))
-                } else {
-                    None
+                let (id, expanded) = detail(b)?;
+                if thinking && height > 0 && !visible_turns.contains(&id) {
+                    return None;
                 }
+                Some((idx.abs_diff(anchor), id, !expanded))
             })
-            .min_by_key(|(distance, ..)| *distance)
-            .map(|(_, turn, open)| (turn, open))
+            .min_by_key(|v| v.0)
         else {
             return;
         };
-        for block in &mut self.blocks {
-            if let BlockPayload::ToolCall {
-                turn_id, expanded, ..
-            } = &mut block.payload
-                && *turn_id == target
-            {
-                *expanded = open;
+        if let Some(sel) = self.selection {
+            let (start, end) = sel.normalized();
+            if self.blocks.iter().enumerate().any(|(i, b)| {
+                (start.block_idx..=end.block_idx).contains(&i)
+                    && detail(b).is_some_and(|(id, _)| id == target)
+            }) {
+                return;
+            }
+        }
+        let mut start = self.blocks.len();
+        let mut end = 0;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            if detail(block).is_some_and(|(id, _)| id == target) {
+                start = start.min(i);
+                end = i + 1;
+                match &mut block.payload {
+                    BlockPayload::Reasoning { expanded, .. }
+                    | BlockPayload::ToolCall { expanded, .. } => *expanded = open,
+                    _ => unreachable!(),
+                }
                 block.dirty = true;
             }
+        }
+        if !thinking {
+            self.regroup(start, end);
+        }
+    }
+
+    // Keep canonical calls in place, including their IDs and all available output.
+    fn regroup(&mut self, mut start: usize, limit: usize) {
+        let key = |b: &TranscriptBlock| match &b.payload {
+            BlockPayload::ToolCall {
+                turn_id,
+                round_index,
+                status: ToolStatus::Succeeded,
+                expanded: false,
+                name,
+                ..
+            } if matches!(name.as_str(), "list_dir" | "glob" | "grep" | "read_file") => {
+                Some((*turn_id, *round_index))
+            }
+            _ => None,
+        };
+        while start < limit {
+            let mut end = start + 1;
+            if let Some(group) = key(&self.blocks[start]) {
+                while end < limit && key(&self.blocks[end]) == Some(group) {
+                    end += 1;
+                }
+            }
+            let selected = self.selection.is_some_and(|s| {
+                let (a, b) = s.normalized();
+                a.block_idx < end && b.block_idx >= start
+            });
+            for (offset, block) in self.blocks[start..end].iter_mut().enumerate() {
+                if selected {
+                    continue;
+                }
+                let view = if end - start == 1 {
+                    Exploration::Separate
+                } else if offset == 0 {
+                    Exploration::Heading(end - start)
+                } else {
+                    Exploration::Hidden(start)
+                };
+                if block.exploration != view {
+                    block.exploration = view;
+                    block.dirty = true;
+                }
+            }
+            start = end;
         }
     }
 
     pub fn push_tool_started(
         &mut self,
         turn_id: TurnId,
+        call_id: &str,
+        name: &str,
+        raw_arguments: &str,
+    ) {
+        self.push_round_tool(turn_id, 1, call_id, name, raw_arguments);
+    }
+
+    pub(super) fn push_round_tool(
+        &mut self,
+        turn_id: TurnId,
+        round_index: usize,
         call_id: &str,
         name: &str,
         raw_arguments: &str,
@@ -652,10 +849,12 @@ impl TranscriptState {
                     expanded,
                     ..
                 } if tid == turn_id => Some(expanded),
+                BlockPayload::UserPrompt { .. } => Some(self.expand_tools),
                 _ => None,
             })
             .unwrap_or(self.expand_tools);
         self.push_block(BlockPayload::ToolCall {
+            round_index,
             turn_id,
             call_id: call_id.to_string(),
             name: name.to_string(),
@@ -677,7 +876,7 @@ impl TranscriptState {
         body: Option<String>,
         duration_ms: u64,
     ) {
-        for block in self.blocks.iter_mut().rev() {
+        for (i, block) in self.blocks.iter_mut().enumerate().rev() {
             if let BlockPayload::ToolCall {
                 turn_id: tid,
                 call_id: cid,
@@ -697,6 +896,16 @@ impl TranscriptState {
                 block.dirty = true;
                 block.estimated_lines =
                     estimate_payload_lines(&block.payload, self.last_width.max(80));
+                let same_turn = |b: &TranscriptBlock| matches!(b.payload,BlockPayload::ToolCall {turn_id:tid,..} if tid==turn_id);
+                let mut start = i;
+                let mut end = i + 1;
+                while start > 0 && same_turn(&self.blocks[start - 1]) {
+                    start -= 1;
+                }
+                while end < self.blocks.len() && same_turn(&self.blocks[end]) {
+                    end += 1;
+                }
+                self.regroup(start, end);
                 return;
             }
         }
@@ -720,7 +929,7 @@ impl TranscriptState {
                     *finalized = true;
                     *code_base = self.total_code_blocks + added_codes;
                     cache.update(raw, true);
-                    let cnt = cache.code_blocks().len();
+                    let cnt = cache.code_count();
                     added_codes += cnt;
                     block.dirty = true;
                 }
@@ -784,6 +993,7 @@ impl TranscriptState {
                     }
                 }
             }
+            self.regroup(0, self.blocks.len());
             self.rebuild_offsets_only();
         } else {
             // Round-1 abort rolled back this turn cleanly.
@@ -835,6 +1045,7 @@ impl TranscriptState {
             for round in &turn.rounds {
                 if !round.reasoning.trim().is_empty() {
                     self.push_block(BlockPayload::Reasoning {
+                        expanded: false,
                         turn_id: turn.id,
                         text: round.reasoning.clone(),
                     });
@@ -842,7 +1053,7 @@ impl TranscriptState {
                 if !round.content.trim().is_empty() {
                     let mut cache = IncrementalMarkdownCache::new();
                     cache.update(&round.content, true);
-                    let cnt = cache.code_blocks().len();
+                    let cnt = cache.code_count();
                     let code_base = self.total_code_blocks;
                     self.total_code_blocks += cnt;
                     self.push_block(BlockPayload::AssistantMarkdown {
@@ -855,6 +1066,7 @@ impl TranscriptState {
                 }
                 for rec in &round.tools {
                     self.push_block(BlockPayload::ToolCall {
+                        round_index: round.round_index,
                         turn_id: turn.id,
                         call_id: rec.invocation.call_id.clone(),
                         name: rec.invocation.name.clone(),
@@ -881,6 +1093,7 @@ impl TranscriptState {
                 self.push_notice(detail, is_err);
             }
         }
+        self.regroup(0, self.blocks.len());
         self.scroll_anchor = ScrollAnchor::Bottom;
     }
 
@@ -899,7 +1112,7 @@ impl TranscriptState {
                 if *finalized {
                     cache.update(raw, true);
                 }
-                let cnt = cache.code_blocks().len();
+                let cnt = cache.code_count();
                 base += cnt;
                 b.dirty = true;
             }
@@ -980,6 +1193,10 @@ impl TranscriptState {
             }
         };
 
+        let anchor_block_idx = match self.blocks[anchor_block_idx].exploration {
+            Exploration::Hidden(start) => start,
+            _ => anchor_block_idx,
+        };
         // Ensure anchor block and surrounding window covering ~3 viewports are wrapped.
         let win_blocks = viewport_h.max(16);
         let start = anchor_block_idx.saturating_sub(win_blocks);
@@ -1017,7 +1234,7 @@ impl TranscriptState {
                 b.ensure_wrapped(width, theme, self.show_thinking);
             }
             if let BlockPayload::AssistantMarkdown { cache, .. } = &b.payload {
-                running_code_base += cache.code_blocks().len();
+                running_code_base += cache.code_count();
             }
         }
         self.total_code_blocks = running_code_base;
@@ -1059,6 +1276,10 @@ impl TranscriptState {
                     .blocks
                     .partition_point(|b| b.id < block_id)
                     .min(self.blocks.len() - 1);
+                let b_idx = match self.blocks[b_idx].exploration {
+                    Exploration::Hidden(start) => start,
+                    _ => b_idx,
+                };
                 let block = &self.blocks[b_idx];
                 let local_line = if !block.dirty && !block.cached_lines.is_empty() {
                     let pos = block
@@ -2100,5 +2321,236 @@ mod tests {
         ts.clear_selection();
         assert!(!ts.has_selection());
         assert_eq!(ts.finish_selection(), None);
+    }
+
+    fn screen(ts: &mut TranscriptState, width: u16, height: u16) -> String {
+        let rect = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(rect);
+        ts.render_to_buffer(
+            rect,
+            &mut buf,
+            &Theme::build(ColorDepth::None, ThemePolarity::Light),
+        );
+        buf.content
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn adjacent_reads_keep_round_boundaries_selected_output_and_source_anchor() {
+        let mut ts = TranscriptState::new(true, false);
+        let tid = TurnId::new(1);
+        for (round, call, name) in [
+            (1, "a", "read_file"),
+            (1, "b", "grep"),
+            (2, "c", "glob"),
+            (2, "d", "run_command"),
+            (2, "e", "list_dir"),
+        ] {
+            ts.push_round_tool(tid, round, call, name, "{}");
+            ts.finish_tool_call(
+                tid,
+                call,
+                ToolStatus::Succeeded,
+                None,
+                Some(format!("body-{call}")),
+                1,
+            );
+        }
+        ts.push_round_tool(tid, 2, "f", "read_file", "{}");
+        let dump = ts.plain_transcript_dump();
+        let folded = screen(&mut ts, 60, 12);
+        for label in [
+            "2 reads",
+            "glob",
+            "run_command",
+            "list_dir",
+            "running read_file",
+        ] {
+            assert!(folded.contains(label), "{folded}");
+        }
+        assert_eq!(folded.matches("reads").count(), 1);
+        ts.toggle_tools();
+        ts.scroll_anchor = ScrollAnchor::Pinned {
+            block_id: ts.blocks[1].id,
+            byte_offset: 1,
+            screen_row: 0,
+        };
+        assert!(screen(&mut ts, 60, 3).starts_with("  │ body-b"));
+        let area = Rect::new(0, 0, 60, 3);
+        ts.start_selection(area, 4, 0);
+        ts.update_selection(area, 10, 0);
+        assert_eq!(ts.finish_selection().as_deref(), Some("body-b"));
+        ts.toggle_tools();
+        assert!(screen(&mut ts, 40, 3).contains("body-b"));
+        assert_eq!(ts.selected_text().as_deref(), Some("body-b"));
+        ts.clear_selection();
+        ts.toggle_tools();
+        assert!(screen(&mut ts, 40, 3).starts_with("✓ Explored"));
+        ts.toggle_tools();
+        assert!(screen(&mut ts, 40, 3).starts_with("  │ body-b"));
+        assert_eq!(ts.plain_transcript_dump(), dump);
+    }
+
+    #[test]
+    fn successful_check_uses_structured_outcomes_and_never_the_preview() {
+        let mut ts = TranscriptState::new(false, false);
+        let tid = TurnId::new(7);
+        for (id, body) in [
+            (
+                "1",
+                Some(r#"{"ok":true,"outcomes":[{"passed":true},{"passed":false}]}"#),
+            ),
+            ("2", None),
+            ("3", Some(r#"{"ok":true,"outcomes":[{"passed":true}]}"#)),
+        ] {
+            ts.push_tool_started(tid, id, "check_invariants", "{}");
+            ts.finish_tool_call(
+                tid,
+                id,
+                ToolStatus::Succeeded,
+                Some("passed".into()),
+                body.map(str::to_owned),
+                0,
+            );
+        }
+        let text = screen(&mut ts, 40, 12);
+        assert_eq!(text.matches("✓ check_invariants").count(), 3);
+        for label in [
+            "✗ invariants failed",
+            "? invariants unknown",
+            "✓ invariants passed",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+
+    #[test]
+    fn thinking_is_a_local_display_choice_for_stream_and_restore() {
+        use crate::ui::tui::tests::make_app;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use len_core::{AssistantRound, ReasoningHistoryPolicy};
+        let tid = TurnId::new(1);
+        let turn = Turn {
+            id: tid,
+            rev: 1,
+            user_prompt: "ask".into(),
+            rounds: vec![AssistantRound {
+                round_index: 1,
+                content: "answer\n\n```rs\nlet x = 1;\n```".into(),
+                reasoning: "private\u{202e}\x1b[31m note".into(),
+                tools: vec![],
+                finish_reason: None,
+                usage: None,
+                nudge: None,
+            }],
+            outcome: Some(TurnOutcome::Completed),
+            outcome_detail: None,
+            started_at_ms: 0,
+            finished_at_ms: Some(1),
+        };
+        let wire = turn.project_wire_messages(ReasoningHistoryPolicy::PreserveAll);
+        let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        for enabled in [true, false] {
+            let mut app = make_app(true);
+            app.composer.set_text("draft");
+            app.transcript = TranscriptState::new(enabled, false);
+            app.transcript.push_user_prompt(tid, "ask");
+            app.transcript.append_reasoning_delta(tid, "private");
+            assert!(app.handle_key(key, (80, 24)).is_empty());
+            app.transcript
+                .append_reasoning_delta(tid, "\u{202e}\x1b[31m note");
+            for part in ["answer\n\n``", "`rs\nlet x = 1;\n`", "``"] {
+                app.transcript.append_content_delta(tid, part);
+            }
+            let live = screen(&mut app.transcript, 80, 20);
+            assert_eq!(live.contains("private note"), enabled);
+            let dump = app.transcript.plain_transcript_dump();
+            assert_eq!(dump.contains("private note"), enabled);
+            app.transcript
+                .hydrate_turns(std::slice::from_ref(&turn), None);
+            let restored = screen(&mut app.transcript, 80, 20);
+            assert!(!restored.contains("private"));
+            assert_eq!(restored.contains("thinking"), enabled);
+            assert_eq!(app.transcript.plain_transcript_dump(), dump);
+            assert!(app.handle_key(key, (80, 24)).is_empty());
+            assert_eq!(screen(&mut app.transcript, 80, 20), live);
+            assert_eq!(
+                app.transcript.copy_code_block(Some(1)).unwrap().code,
+                "let x = 1;\n"
+            );
+            assert_eq!(app.composer.text(), "draft");
+            let rect = Rect::new(0, 0, 80, 20);
+            app.transcript.start_selection(rect, 0, 0);
+            app.transcript.update_selection(rect, 79, 19);
+            assert_eq!(
+                app.transcript
+                    .finish_selection()
+                    .unwrap()
+                    .contains("private"),
+                enabled
+            );
+            assert_eq!(
+                turn.project_wire_messages(ReasoningHistoryPolicy::PreserveAll),
+                wire
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_toggle_ignores_an_offscreen_turn() {
+        let mut ts = TranscriptState::new(true, false);
+        ts.append_reasoning_delta(TurnId::new(1), "earlier");
+        ts.push_user_prompt(TurnId::new(2), "current");
+        ts.append_content_delta(TurnId::new(2), &"word ".repeat(200));
+        screen(&mut ts, 40, 6);
+        ts.toggle_thinking();
+        ts.scroll_to_top(
+            Rect::new(0, 0, 40, 6),
+            &Theme::build(ColorDepth::None, ThemePolarity::Light),
+        );
+        assert!(!screen(&mut ts, 40, 6).contains("earlier"));
+        ts.toggle_thinking();
+        assert!(screen(&mut ts, 40, 6).contains("earlier"));
+    }
+
+    #[test]
+    fn wide_streamed_code_preserves_the_source_row_and_selection_on_reflow() {
+        let mut ts = TranscriptState::new(true, false);
+        let tid = TurnId::new(1);
+        for part in [
+            "``",
+            "`txt\n",
+            &"界".repeat(150),
+            "\nselected text\n",
+            &"tail\n".repeat(20),
+            "\n`",
+            "``",
+        ] {
+            ts.append_content_delta(tid, part);
+            screen(&mut ts, 40, 6);
+        }
+        let idx = ts.blocks[0]
+            .cached_lines
+            .iter()
+            .position(|r| r.copyable_text == "selected text")
+            .unwrap();
+        let area = Rect::new(0, 0, 40, 6);
+        let theme = Theme::build(ColorDepth::None, ThemePolarity::Light);
+        ts.scroll_to_top(area, &theme);
+        ts.scroll_lines(idx as isize, area, &theme);
+        screen(&mut ts, 40, 6);
+        ts.start_selection(area, 2, 0);
+        ts.update_selection(area, 15, 0);
+        assert_eq!(ts.finish_selection().as_deref(), Some("selected text"));
+        let code = ts.copy_code_block(Some(1)).unwrap().code;
+        for width in [80, 120, 39, 40] {
+            ts.append_content_delta(tid, "\n\nmore");
+            assert!(screen(&mut ts, width, 6).starts_with("│ selected text"));
+            assert_eq!(ts.selected_text().as_deref(), Some("selected text"));
+            assert_eq!(ts.copy_code_block(Some(1)).unwrap().code, code);
+        }
     }
 }

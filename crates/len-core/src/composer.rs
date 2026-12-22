@@ -577,22 +577,18 @@ impl Composer {
                 cur_width += gw;
             }
 
+            // The end position belongs to the next visual row even when the
+            // caret is elsewhere. Otherwise Up changes wrapping and Down
+            // cannot return to the end of an exactly full logical line.
+            if cur_width >= width {
+                segments.push(VisualSegment {
+                    text: mem::take(&mut cur_line),
+                    logical_row,
+                    positions: mem::take(&mut cur_positions),
+                });
+                cur_width = 0;
+            }
             if logical_row == self.row && self.col >= graphemes.len() {
-                if cur_width >= width {
-                    segments.push(VisualSegment {
-                        text: mem::take(&mut cur_line),
-                        logical_row,
-                        positions: mem::take(&mut cur_positions),
-                    });
-                    cursor_visual_row = segments.len();
-                    cursor_visual_x = 0;
-                    segments.push(VisualSegment {
-                        text: String::new(),
-                        logical_row,
-                        positions: vec![(graphemes.len(), 0)],
-                    });
-                    continue;
-                }
                 cursor_visual_row = segments.len();
                 cursor_visual_x = cur_width;
             }

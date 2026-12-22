@@ -54,6 +54,28 @@ fn pin(dir: &SafeDir) -> Result<SafeDir, WorkspaceError> {
 }
 
 impl AmendReview {
+    #[cfg(test)]
+    pub(crate) fn candidate_fixture(root: &std::path::Path, law: &str) -> Self {
+        std::fs::write(root.join(CONFIG_FILE), law).unwrap();
+        let dir = SafeDir::open_root(root).unwrap();
+        let config = LawConfig::default();
+        let new = Tree::from([(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: lenrek::kernel::hash_blob(law.as_bytes()),
+                exec: false,
+            },
+        )]);
+        Self::prepare(
+            &dir,
+            &dir,
+            &Tree::new(),
+            (&Tree::new(), &config),
+            (&new, &config),
+        )
+        .unwrap()
+    }
+
     pub(super) fn prepare(
         live: &SafeDir,
         shadow: &SafeDir,
@@ -144,7 +166,7 @@ impl AmendReview {
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), WorkspaceError> {
+    pub(crate) fn check(&self) -> Result<(), WorkspaceError> {
         if self.0.failed.load(Ordering::Acquire) {
             return Err(WorkspaceError::Rejected(
                 "incomplete /amend review; stage again".into(),

@@ -19,6 +19,8 @@ use super::highlight::diff_line_style;
 use super::sanitize::{sanitize_visible, sanitize_visible_single_line};
 use super::theme::Theme;
 use super::transcript::TranscriptState;
+use super::{ActiveModal, ExecutionMode, WorkspaceState};
+use crate::engine::StatusSnapshot;
 
 /// Minimum width for wide 2-column split Approval Workspace; `< 110` switches to tabbed layout.
 pub const WIDE_APPROVAL_MIN_WIDTH: u16 = 110;
@@ -457,6 +459,7 @@ pub struct ApprovalWorkspace {
     pub diff_h_scroll: usize,
     probe_scroll: ReviewScroll,
     pub governed: bool,
+    inspect_only: bool,
     pub wide_focus: WideFocus,
     pub active_tab: ApprovalTab,
     pub confirm_arm: Option<String>,
@@ -476,6 +479,7 @@ impl ApprovalWorkspace {
             diff_h_scroll: 0,
             probe_scroll: ReviewScroll::default(),
             governed: true,
+            inspect_only: false,
             wide_focus: WideFocus::Diff,
             active_tab: ApprovalTab::Files,
             confirm_arm: None,
@@ -537,7 +541,14 @@ impl ApprovalWorkspace {
 
     #[must_use]
     pub fn is_admissible(&self) -> bool {
-        self.proposal.staged.as_ref().is_none_or(|s| s.admissible)
+        !self.inspect_only
+            && self.proposal.staged.as_ref().is_some_and(|s| {
+                s.admissible
+                    && s.proposal_id == self.proposal.proposal_id
+                    && s.energy_before == self.proposal.energy_before
+                    && s.energy_after == self.proposal.energy_after
+                    && s.needs_confirm == self.proposal.needs_confirm
+            })
     }
 
     fn current_diff_lines(&self) -> &[String] {
@@ -587,9 +598,11 @@ impl ApprovalWorkspace {
                 });
         }
 
-        if let Some(reason) = &self.confirm_arm {
+        if self.confirm_arm.is_some() {
             match key.code {
-                KeyCode::Char('y' | 'a') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'a') | KeyCode::Enter
+                    if self.is_admissible() && !self.is_dry_run() =>
+                {
                     self.confirm_arm = None;
                     return ApprovalAction::ProposalDecision {
                         confirm_id: self.proposal.confirm_id,
@@ -598,7 +611,6 @@ impl ApprovalWorkspace {
                     };
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
-                    let _ = reason;
                     self.confirm_arm = None;
                     return ApprovalAction::None;
                 }
@@ -785,7 +797,11 @@ impl ApprovalWorkspace {
             },
         ));
         heading.push(Span::styled(
-            format!("  {} files", self.files.len()),
+            format!(
+                "  {} file{}",
+                self.files.len(),
+                if self.files.len() == 1 { "" } else { "s" }
+            ),
             theme.assistant_body,
         ));
         let detail = if let Some(err) = self
@@ -926,10 +942,10 @@ impl ApprovalWorkspace {
 
     fn render_diff_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme, border_style: Style) {
         let title = self.files.get(self.selected_file).map_or_else(
-            || " Diff ".to_string(),
+            || " Bounded preview ".to_string(),
             |f| {
                 format!(
-                    " {} {} (h={}) ",
+                    " Bounded preview {} {} (h={}) ",
                     f.layer.badge(),
                     f.path,
                     self.diff_h_scroll
@@ -1057,16 +1073,16 @@ impl ApprovalWorkspace {
         }
 
         let action = if self.confirm_arm.is_some() {
-            "[y/Enter] Apply now  [Esc] Back"
+            "[a/y/Enter] Apply now  [n/Esc] Back"
         } else if self.is_dry_run() || !self.is_admissible() {
-            "[d] Keep in W′  [r] Reject"
+            "d/Esc Defer · r Reject"
         } else {
-            "[a] Apply  [d] Keep in W′  [r] Reject"
+            "a/y Apply · d/Esc Defer · r Reject"
         };
         let navigation = if area.width < 70 {
-            "Tab pane · j/k scroll · h/l pan · v view"
+            "Defer/reject keep W′ · Tab pane · v view"
         } else {
-            "Tab pane · j/k scroll · h/l pan · { } hunk · v pager"
+            "Defer/reject keep W′ · Tab pane · j/k scroll · h/l pan · v pager"
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -1188,8 +1204,11 @@ impl ReviewScroll {
             .saturating_sub(1)
             .saturating_add_signed(self.step.get())
             .min(starts.len().saturating_sub(2));
-        self.step.set(0);
-        self.anchor.set(starts[top]);
+        // Keep the original source offset while rewrapping. Replacing it with
+        // the start of each new visual row would creep upwards on every resize.
+        if self.step.replace(0) != 0 || self.anchor.get() == usize::MAX {
+            self.anchor.set(starts[top]);
+        }
         let mut rows = vec![Line::default(); usize::from(area.height)];
         let mut row = top;
         let mut pos = 0;
@@ -1233,6 +1252,7 @@ fn decision_rect(area: Rect) -> Rect {
 #[derive(Debug, Clone)]
 pub struct LawAuthModal {
     pub view: LawAuthView,
+    allowed: bool,
     scroll: ReviewScroll,
 }
 
@@ -1240,6 +1260,10 @@ impl LawAuthModal {
     #[must_use]
     pub fn new(view: LawAuthView) -> Self {
         Self {
+            allowed: view
+                .detail
+                .as_ref()
+                .is_some_and(|d| !d.law_hash.is_empty() && d.law_hash == view.law_hash),
             view,
             scroll: ReviewScroll::default(),
         }
@@ -1250,7 +1274,7 @@ impl LawAuthModal {
             return ApprovalAction::None;
         }
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::LawDecision {
+            KeyCode::Char('y') | KeyCode::Enter if self.allowed => ApprovalAction::LawDecision {
                 confirm_id: self.view.confirm_id,
                 approved: true,
             },
@@ -1286,8 +1310,15 @@ impl LawAuthModal {
         self.scroll.draw(frame, rows[0], lines);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::styled("This law · checks only · no live edits", theme.notice),
-                Line::styled("[y] Run checks  [n] Decline  j/k read", theme.footer_hint),
+                Line::styled("This law · this run · no publication", theme.notice),
+                Line::styled(
+                    if self.allowed {
+                        "y/Enter checks · n/Esc deny · j/k read"
+                    } else {
+                        "Invalid scope · n/Esc deny"
+                    },
+                    theme.footer_hint,
+                ),
             ]),
             rows[1],
         );
@@ -1408,6 +1439,7 @@ fn build_law_preview_lines(
 #[derive(Debug, Clone)]
 pub struct CommandApprovalModal {
     pub req: CommandApprovalRequest,
+    allowed: bool,
     scroll: ReviewScroll,
 }
 
@@ -1416,6 +1448,7 @@ impl CommandApprovalModal {
     pub fn new(req: CommandApprovalRequest) -> Self {
         Self {
             req,
+            allowed: true,
             scroll: ReviewScroll::default(),
         }
     }
@@ -1425,12 +1458,14 @@ impl CommandApprovalModal {
             return ApprovalAction::None;
         }
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::CommandDecision {
-                op_id: self.req.op_id,
-                approved: true,
-                approve_for_session: false,
-            },
-            KeyCode::Char('a') => ApprovalAction::CommandDecision {
+            KeyCode::Char('y') | KeyCode::Enter if self.allowed => {
+                ApprovalAction::CommandDecision {
+                    op_id: self.req.op_id,
+                    approved: true,
+                    approve_for_session: false,
+                }
+            }
+            KeyCode::Char('a') if self.allowed => ApprovalAction::CommandDecision {
                 op_id: self.req.op_id,
                 approved: true,
                 approve_for_session: true,
@@ -1495,7 +1530,17 @@ impl CommandApprovalModal {
                 Span::styled(sanitize_visible_single_line(cwd), theme.assistant_body),
             ]));
         }
-        lines.insert(0, Line::styled("Command:", theme.tool_header));
+        lines.insert(
+            0,
+            Line::styled(
+                if self.req.actor_sandbox_mode == ActorSandboxMode::Host {
+                    "HOST access · /permissions revoke"
+                } else {
+                    "Command in W′ · /permissions revoke"
+                },
+                theme.tool_header,
+            ),
+        );
         for (idx, line) in sanitize_visible(&self.req.command).split('\n').enumerate() {
             lines.insert(1 + idx, Line::styled(line.to_owned(), theme.notice));
         }
@@ -1503,8 +1548,22 @@ impl CommandApprovalModal {
         self.scroll.draw(frame, rows[0], lines);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::styled("[y/Enter] Run once  [n] Deny", theme.footer_hint),
-                Line::styled("[a] Approve for session  j/k read", theme.notice),
+                Line::styled(
+                    if self.allowed {
+                        "[y/Enter] Run once  [n/Esc] Deny"
+                    } else {
+                        "Scope changed · [n/Esc] Deny"
+                    },
+                    theme.footer_hint,
+                ),
+                Line::styled(
+                    if self.allowed {
+                        "[a] Approve for session  j/k read"
+                    } else {
+                        "j/k read"
+                    },
+                    theme.notice,
+                ),
             ]),
             rows[1],
         );
@@ -1520,6 +1579,8 @@ pub struct AmendConfirmModal {
     pub editing_message: bool,
     scroll: ReviewScroll,
     page: usize,
+    anchors: std::collections::BTreeMap<usize, usize>,
+    allowed: bool,
     range: Result<String, String>,
 }
 
@@ -1529,13 +1590,29 @@ impl AmendConfirmModal {
         let mut message = Composer::new();
         message.insert_str("amend law");
         Self {
-            staged,
             message,
             editing_message: false,
             scroll: ReviewScroll::default(),
             page: 0,
+            anchors: Default::default(),
+            allowed: staged
+                .review
+                .as_ref()
+                .is_some_and(|review| review.pages() > 0)
+                && !staged.law_preview.law_hash.is_empty(),
+            staged,
             range: Ok(String::new()),
         }
+    }
+
+    fn review_ready(&self) -> bool {
+        self.allowed
+            && self.range.is_ok()
+            && self
+                .staged
+                .review
+                .as_ref()
+                .is_some_and(|review| review.check().is_ok())
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
@@ -1573,6 +1650,7 @@ impl AmendConfirmModal {
                 if let Some(review) = &self.staged.review
                     && self.range.is_ok()
                 {
+                    self.anchors.insert(self.page, self.scroll.anchor.get());
                     self.page = match key.code {
                         KeyCode::Home => 0,
                         KeyCode::Tab | KeyCode::BackTab => {
@@ -1583,6 +1661,9 @@ impl AmendConfirmModal {
                         _ => (self.page + 1).min(review.pages()),
                     };
                     self.scroll = ReviewScroll::default();
+                    self.scroll
+                        .anchor
+                        .set(*self.anchors.get(&self.page).unwrap_or(&0));
                     self.range = if self.page == 0 {
                         Ok(String::new())
                     } else {
@@ -1594,7 +1675,7 @@ impl AmendConfirmModal {
                 }
                 ApprovalAction::None
             }
-            KeyCode::Char('y') | KeyCode::Enter if self.range.is_ok() => {
+            KeyCode::Char('y') | KeyCode::Enter if self.review_ready() => {
                 let msg = self.message.text().trim().to_string();
                 let final_msg = if msg.is_empty() {
                     "amend law".to_string()
@@ -1680,7 +1761,7 @@ impl AmendConfirmModal {
             }
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                "Protected changes · use Left/Right for full old/new ranges",
+                "Full protected review · ←→ old/new",
                 theme.md_h3,
             )));
             for l in sanitize_visible(&self.staged.protected_diff_preview).lines() {
@@ -1722,12 +1803,12 @@ impl AmendConfirmModal {
             )),
             Line::from("←→ page · Tab side · Home/End · j/k"),
             Line::from(Span::styled(
-                if self.range.is_err() {
-                    "Stale review · Esc cancel and restage"
-                } else if self.editing_message {
+                if self.editing_message {
                     "Enter/Esc finish editing"
+                } else if !self.review_ready() {
+                    "Stale review · Esc cancel and restage"
                 } else {
-                    "y trust, probe & apply law · n cancel"
+                    "y/Enter probe & apply law · n/Esc stop"
                 },
                 theme.footer_hint,
             )),
@@ -1736,53 +1817,103 @@ impl AmendConfirmModal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevertChoice {
+    Blocked,
+    Parent,
+    Undo,
+    Overwrite,
+}
+
+impl RevertChoice {
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Blocked => ("Invalid or stale plan · inspect again", "[n/Esc] Cancel"),
+            Self::Parent => (
+                "Restore immediate parent on disk",
+                "[y/Enter] Revert  [n/Esc] Cancel",
+            ),
+            Self::Undo => (
+                "Undo last live change on disk",
+                "[y/Enter] Undo  [n/Esc] Cancel",
+            ),
+            Self::Overwrite => (
+                "Overwrite changed live files on disk",
+                "[f] OVERWRITE DRIFT  [n/Esc] Cancel",
+            ),
+        }
+    }
+}
 /// `/revert` confirmation modal showing target head, diff preview, and CAS drift warnings.
 #[derive(Debug, Clone)]
 pub struct RevertConfirmModal {
     pub view: RevertView,
+    workspace: WorkspaceState,
+    head: Option<String>,
     scroll: ReviewScroll,
 }
 
 impl RevertConfirmModal {
     #[must_use]
-    pub fn new(view: RevertView) -> Self {
+    pub fn new(view: RevertView, workspace: WorkspaceState, head: Option<String>) -> Self {
         Self {
+            workspace,
+            head,
             view,
             scroll: ReviewScroll::default(),
         }
     }
 
-    #[must_use]
-    pub fn has_cas_drift(&self) -> bool {
-        self.view
-            .detail
-            .as_ref()
-            .is_some_and(|d| !d.cas_drifted_paths.is_empty())
+    fn choice(&self) -> RevertChoice {
+        use RevertChoice::*;
+        let Some(plan) = &self.view.detail else {
+            return Blocked;
+        };
+        if plan.expected_head.is_empty()
+            || plan.expected_head != self.view.expected_head
+            || plan.preview != self.view.preview
+            || self.head.as_ref().is_some_and(|h| h != &plan.expected_head)
+            || plan
+                .parent_head
+                .as_ref()
+                .is_some_and(|p| p.is_empty() || p == &plan.expected_head)
+        {
+            return Blocked;
+        }
+        let clean = plan.cas_drifted_paths.is_empty();
+        match (self.workspace, plan.step_kind.as_str()) {
+            (WorkspaceState::Governed, "world" | "law")
+                if clean && plan.parent_head.is_some() && self.head.is_some() =>
+            {
+                Parent
+            }
+            // An Unmanaged workspace reopened in a new process may have no cached undo ID.
+            (WorkspaceState::Unmanaged, "unmanaged") if clean => Undo,
+            (WorkspaceState::Unmanaged, "unmanaged")
+                if plan.cas_drifted_paths.iter().all(|p| !p.is_empty()) =>
+            {
+                Overwrite
+            }
+            _ => Blocked,
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
         if self.scroll.navigate(key.code) {
             return ApprovalAction::None;
         }
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Enter if !self.has_cas_drift() => {
-                ApprovalAction::RevertDecision {
-                    confirm_id: self.view.confirm_id,
-                    approved: true,
-                    force: false,
-                }
+        let (approved, force) = match (self.choice(), key.code) {
+            (RevertChoice::Parent | RevertChoice::Undo, KeyCode::Char('y') | KeyCode::Enter) => {
+                (true, false)
             }
-            KeyCode::Char('f') => ApprovalAction::RevertDecision {
-                confirm_id: self.view.confirm_id,
-                approved: true,
-                force: true,
-            },
-            KeyCode::Char('n') | KeyCode::Esc => ApprovalAction::RevertDecision {
-                confirm_id: self.view.confirm_id,
-                approved: false,
-                force: false,
-            },
-            _ => ApprovalAction::None,
+            (RevertChoice::Overwrite, KeyCode::Char('f')) => (true, true),
+            (_, KeyCode::Char('n') | KeyCode::Esc) => (false, false),
+            _ => return ApprovalAction::None,
+        };
+        ApprovalAction::RevertDecision {
+            confirm_id: self.view.confirm_id,
+            approved,
+            force,
         }
     }
 
@@ -1801,13 +1932,38 @@ impl RevertConfirmModal {
         frame.render_widget(block, popup);
 
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
-        let mut lines = vec![Line::from(vec![
+        let mut lines = Vec::new();
+        if self.choice() == RevertChoice::Parent
+            && let Some(parent) = self
+                .view
+                .detail
+                .as_ref()
+                .and_then(|d| d.parent_head.as_ref())
+        {
+            lines.push(Line::styled(
+                format!(
+                    "Immediate parent {}",
+                    sanitize_visible_single_line(parent)
+                        .chars()
+                        .take(12)
+                        .collect::<String>()
+                ),
+                theme.notice,
+            ));
+        }
+        if let Some(summary) = self.view.preview.lines().next() {
+            lines.push(Line::styled(
+                sanitize_visible_single_line(summary).replace("(1 files)", "(1 file)"),
+                theme.tool_header,
+            ));
+        }
+        lines.push(Line::from(vec![
             Span::styled("current HEAD: ", theme.muted),
             Span::styled(
                 sanitize_visible_single_line(&self.view.expected_head),
                 theme.assistant_body,
             ),
-        ])];
+        ]));
         if let Some(detail) = &self.view.detail {
             if let Some(parent) = &detail.parent_head {
                 lines.push(Line::from(vec![
@@ -1838,27 +1994,13 @@ impl RevertConfirmModal {
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled("Revert Preview:", theme.md_h3)));
-        for l in sanitize_visible(&self.view.preview).lines() {
+        for l in sanitize_visible(&self.view.preview).lines().skip(1) {
             lines.push(Line::from(Span::styled(l.to_string(), theme.diff_context)));
         }
 
         self.scroll.draw(frame, rows[0], lines);
 
-        let scope = if self
-            .view
-            .detail
-            .as_ref()
-            .is_some_and(|d| d.parent_head.is_some())
-        {
-            "Restore immediate parent on disk"
-        } else {
-            "Undo last live change on disk"
-        };
-        let hint = if self.has_cas_drift() {
-            "[f] OVERWRITE DRIFT  [n] Cancel"
-        } else {
-            "[y] Revert  [f] Force  [n] Cancel"
-        };
+        let (scope, hint) = self.choice().labels();
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(scope, theme.notice),
@@ -1912,6 +2054,97 @@ fn skip_display_cols(s: &str, skip_cols: usize) -> String {
         skipped += UnicodeWidthStr::width(ch).max(1);
     }
     String::new()
+}
+
+/// Only a complete paint can issue this receipt. Identity and policy must still
+/// match when a key arrives, even when the next question fits the same frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Receipt {
+    size: (u16, u16),
+    state: DecisionState,
+    workspace: WorkspaceState,
+    mode: ExecutionMode,
+    sandbox: ActorSandboxMode,
+    head: Option<String>,
+    law: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecisionState {
+    Command(OpId),
+    Law(ConfirmId, OpId),
+    Revert(ConfirmId, OpId, RevertChoice),
+    Proposal(ConfirmId, ProposalId, bool, bool),
+    Amendment(ProposalId, usize, bool),
+}
+
+impl ActiveModal {
+    pub(super) fn receipt(&self, size: (u16, u16), status: &StatusSnapshot) -> Receipt {
+        let state = match self {
+            Self::CommandApproval(m) => DecisionState::Command(m.req.op_id),
+            Self::LawAuth(m) => DecisionState::Law(m.view.confirm_id, m.view.op_id),
+            Self::RevertConfirm(m) => {
+                DecisionState::Revert(m.view.confirm_id, m.view.op_id, m.choice())
+            }
+            Self::Approval(m) => DecisionState::Proposal(
+                m.proposal.confirm_id,
+                m.proposal.proposal_id,
+                m.confirm_arm.is_some(),
+                m.rejection_input.is_some(),
+            ),
+            Self::AmendConfirm(m) => {
+                DecisionState::Amendment(m.staged.proposal_id, m.page, m.editing_message)
+            }
+        };
+        Receipt {
+            size,
+            state,
+            workspace: status.workspace_state,
+            mode: status.execution_mode,
+            sandbox: status.actor_sandbox_mode,
+            head: status.head_hash.clone(),
+            law: status.law_hash.clone(),
+        }
+    }
+    pub(super) fn restrict_to(&mut self, status: &StatusSnapshot) {
+        let publish = matches!(
+            status.execution_mode,
+            ExecutionMode::Ask | ExecutionMode::Auto
+        );
+        match self {
+            Self::CommandApproval(m) => {
+                m.allowed &= status.execution_mode == ExecutionMode::Ask
+                    && status.actor_sandbox_mode == m.req.actor_sandbox_mode
+                    && !m.req.call_id.is_empty()
+                    && !m.req.command.trim().is_empty()
+            }
+            Self::LawAuth(m) => {
+                m.allowed &= status.workspace_state == WorkspaceState::Governed
+                    && status.execution_mode != ExecutionMode::ReadOnly
+                    && status.law_hash.as_ref() == Some(&m.view.law_hash)
+            }
+            Self::RevertConfirm(m) => {
+                m.workspace = status.workspace_state;
+                m.head.clone_from(&status.head_hash);
+            }
+            Self::Approval(m) => {
+                m.inspect_only |= !publish
+                    || !matches!(
+                        status.workspace_state,
+                        WorkspaceState::Governed | WorkspaceState::Unmanaged
+                    )
+                    || m.governed != status.workspace_state.is_governed();
+                if !m.is_admissible() || m.is_dry_run() {
+                    m.confirm_arm = None;
+                }
+            }
+            Self::AmendConfirm(m) => {
+                m.allowed &= publish
+                    && status.workspace_state == WorkspaceState::Governed
+                    && m.staged.law_preview.head_hash == status.head_hash
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2124,21 +2357,34 @@ mod tests {
         assert!(law_text.contains("DANGER rw_allow"));
         assert!(law_text.contains("^[[2J"));
 
-        let rev_modal = RevertConfirmModal::new(RevertView {
-            confirm_id: ConfirmId::new(9),
-            op_id: OpId::new(10),
-            expected_head: "abc".to_string(),
-            preview: "revert".to_string(),
-            detail: Some(RevertStageOutput {
+        let rev_modal = RevertConfirmModal::new(
+            RevertView {
+                confirm_id: ConfirmId::new(9),
+                op_id: OpId::new(10),
                 expected_head: "abc".to_string(),
-                parent_head: Some("000".to_string()),
                 preview: "revert".to_string(),
-                step_kind: "world".to_string(),
-                cas_drifted_paths: vec!["src/drifted.rs".to_string()],
-            }),
-        });
+                detail: Some(RevertStageOutput {
+                    expected_head: "abc".to_string(),
+                    parent_head: Some("000".to_string()),
+                    preview: "revert".to_string(),
+                    step_kind: "world".to_string(),
+                    cas_drifted_paths: vec!["src/drifted.rs".to_string()],
+                }),
+            },
+            WorkspaceState::Governed,
+            Some("abc".into()),
+        );
         let mut rev_mut = rev_modal;
-        // Normal 'y' blocked when CAS drifted, 'f' force-approves
+        assert_eq!(
+            rev_mut.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            ApprovalAction::None
+        );
+        rev_mut.workspace = WorkspaceState::Unmanaged;
+        assert_eq!(
+            rev_mut.handle_key(KeyEvent::from(KeyCode::Char('f'))),
+            ApprovalAction::None
+        );
+        rev_mut.view.detail.as_mut().unwrap().step_kind = "unmanaged".into();
         assert_eq!(
             rev_mut.handle_key(KeyEvent::from(KeyCode::Char('y'))),
             ApprovalAction::None
@@ -2330,5 +2576,359 @@ mod tests {
         assert_eq!(sections.len(), 2, "sections={sections:?}");
         assert_eq!(sections[0].0, "empty.txt");
         assert_eq!(sections[1].0, "gone.txt");
+    }
+    use crate::ui::tui::{TuiAction, UiCommand, UiEvent, render_app_to_string, tests::make_app};
+
+    #[test]
+    fn unmanaged_two_live_steps_reinspect_after_late_drift() {
+        use crate::workspace::{
+            StageGovernanceOutcome, ToolContext, UnmanagedStorageRoots, UnmanagedWorkspace,
+            Workspace, WorkspaceConfig, WorkspaceError,
+        };
+        use std::fs;
+        let tmp = crate::private_tempdir();
+        let root = tmp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("value");
+        fs::write(&file, "initial").unwrap();
+        let mut ws = UnmanagedWorkspace::open(
+            &root,
+            WorkspaceConfig {
+                execution_mode: ExecutionMode::Ask,
+                unmanaged_roots: Some(UnmanagedStorageRoots {
+                    xdg_cache_home: Some(tmp.path().join("cache")),
+                    xdg_data_home: Some(tmp.path().join("data")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut app = make_app(true);
+        app.status.workspace_state = WorkspaceState::Unmanaged;
+        let request = |plan: RevertStageOutput| {
+            UiEvent::RevertApprovalRequested(RevertView {
+                confirm_id: ConfirmId::new(8),
+                op_id: OpId::new(22),
+                preview: plan.preview.clone(),
+                expected_head: plan.expected_head.clone(),
+                detail: Some(plan),
+            })
+        };
+        for (i, value) in ["one", "two"].into_iter().enumerate() {
+            let args = serde_json::json!({"path":"value","content":value});
+            assert!(
+                ws.execute_tool(
+                    "write_file",
+                    &args.to_string(),
+                    &ToolContext {
+                        turn_id: len_core::TurnId::new(i as u64 + 1),
+                        ..Default::default()
+                    }
+                )
+                .ok
+            );
+            let StageGovernanceOutcome::ProposalStaged(proposal) = ws
+                .stage_governance(len_core::GovernanceKind::TurnEnd)
+                .unwrap()
+            else {
+                panic!("no proposal")
+            };
+            let head = ws
+                .commit_proposal(proposal.proposal_id, "edit")
+                .unwrap()
+                .head_hash;
+            let plan = ws.stage_revert().unwrap();
+            assert_eq!(plan.parent_head.is_some(), i == 1);
+            app.status.head_hash = Some(head.clone());
+            app.handle_ui_event(request(plan));
+            let screen = render_app_to_string(&mut app, 40, 10);
+            assert!(
+                screen.contains("Undo last live change") && !screen.contains("[f]"),
+                "{screen}"
+            );
+            assert!(
+                app.handle_key(KeyCode::Char('f').into(), (40, 10))
+                    .is_empty()
+            );
+            assert!(matches!(
+                app.handle_key(KeyCode::Char('y').into(), (40, 10))
+                    .as_slice(),
+                [TuiAction::SendCommand(UiCommand::RevertDecision {
+                    approved: true,
+                    force: false,
+                    ..
+                })]
+            ));
+            if i == 1 {
+                fs::write(&file, "late drift").unwrap();
+                assert!(matches!(
+                    ws.commit_revert(&head, false),
+                    Err(WorkspaceError::CasConflict(_))
+                ));
+                assert_eq!(fs::read_to_string(&file).unwrap(), "late drift");
+                app.handle_ui_event(request(ws.stage_revert().unwrap()));
+                let screen = render_app_to_string(&mut app, 120, 35);
+                assert!(
+                    screen.contains("[f] OVERWRITE DRIFT") && screen.contains("value"),
+                    "{screen}"
+                );
+                assert!(app.handle_key(KeyCode::Enter.into(), (120, 35)).is_empty());
+                assert!(matches!(
+                    app.handle_key(KeyCode::Char('f').into(), (120, 35))
+                        .as_slice(),
+                    [TuiAction::SendCommand(UiCommand::RevertDecision {
+                        approved: true,
+                        force: true,
+                        ..
+                    })]
+                ));
+                ws.commit_revert(&head, true).unwrap();
+                assert_eq!(fs::read_to_string(&file).unwrap(), "one");
+            }
+        }
+        let prior = ws.stage_revert().unwrap();
+        ws.commit_revert(&prior.expected_head, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "initial");
+    }
+
+    #[test]
+    fn governed_revert_requires_matching_step_workspace_head_and_visible_choice() {
+        for kind in ["law", "world"] {
+            let mut app = make_app(true);
+            let view = RevertView {
+                confirm_id: ConfirmId::new(3),
+                op_id: OpId::new(8),
+                expected_head: "abcdef123456".into(),
+                preview: "1 file".into(),
+                detail: Some(RevertStageOutput {
+                    expected_head: "abcdef123456".into(),
+                    parent_head: Some("1234567890abcdef".into()),
+                    preview: "1 file".into(),
+                    step_kind: kind.into(),
+                    cas_drifted_paths: vec![],
+                }),
+            };
+            for size in [(40, 10), (120, 35)] {
+                app.handle_ui_event(UiEvent::RevertApprovalRequested(view.clone()));
+                let screen = render_app_to_string(&mut app, size.0, size.1);
+                assert!(
+                    screen.contains("1234567890ab")
+                        && screen.contains("1 file")
+                        && !screen.contains("[f]"),
+                    "{screen}"
+                );
+                assert!(app.handle_key(KeyCode::Char('f').into(), size).is_empty());
+                app.status.head_hash = Some("other".into());
+                assert!(app.handle_key(KeyCode::Enter.into(), size).is_empty());
+                assert!(!render_app_to_string(&mut app, size.0, size.1).contains("[y/Enter]"));
+                assert!(app.handle_key(KeyCode::Enter.into(), size).is_empty());
+                app.status.head_hash = Some(view.expected_head.clone());
+                app.handle_ui_event(UiEvent::RevertApprovalRequested(view.clone()));
+                assert!(app.handle_key(KeyCode::Enter.into(), size).is_empty());
+                render_app_to_string(&mut app, size.0, size.1);
+                assert!(matches!(
+                    app.handle_key(KeyCode::Enter.into(), size).as_slice(),
+                    [TuiAction::SendCommand(UiCommand::RevertDecision {
+                        approved: true,
+                        force: false,
+                        ..
+                    })]
+                ));
+            }
+            app.handle_ui_event(UiEvent::RevertApprovalRequested(RevertView {
+                detail: None,
+                ..view
+            }));
+            render_app_to_string(&mut app, 40, 10);
+            for key in ['y', 'f'] {
+                assert!(
+                    app.handle_key(KeyCode::Char(key).into(), (40, 10))
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_review_threshold_preserves_focus_and_requires_fresh_armed_press() {
+        let mut app = make_app(true);
+        let mut proposal = sample_proposal(
+            ["a", "b"]
+                .map(|path| DiffEntryPreview {
+                    path: path.into(),
+                    kind: "modified".into(),
+                    layer: "world".into(),
+                })
+                .to_vec(),
+            0,
+            0,
+            true,
+        );
+        proposal.staged.as_mut().unwrap().probes[0].tail =
+            format!("{}\nfinal check", "line\n".repeat(100));
+        app.handle_ui_event(UiEvent::ProposalApprovalRequested(proposal.clone()));
+        render_app_to_string(&mut app, 109, 24);
+        for code in [
+            KeyCode::Down,
+            KeyCode::Char('2'),
+            KeyCode::Right,
+            KeyCode::Char('3'),
+            KeyCode::End,
+        ] {
+            assert!(app.handle_key(code.into(), (109, 24)).is_empty());
+        }
+        for width in [109, 110, 109] {
+            let screen = render_app_to_string(&mut app, width, 24);
+            assert!(screen.contains("final check"), "{screen}");
+            let Some(ActiveModal::Approval(ws)) = &app.active_modal else {
+                panic!()
+            };
+            assert_eq!((ws.selected_file, ws.diff_h_scroll), (1, 4));
+        }
+        let yes = KeyEvent::from(KeyCode::Char('y'));
+        assert!(app.handle_key(yes, (109, 24)).is_empty());
+        assert!(app.handle_key(yes, (109, 24)).is_empty());
+        assert!(render_app_to_string(&mut app, 40, 10).contains("Apply now"));
+        assert!(app.handle_paste("y").is_empty());
+        assert!(
+            app.handle_key(
+                KeyEvent {
+                    kind: crossterm::event::KeyEventKind::Repeat,
+                    ..yes
+                },
+                (40, 10)
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            app.handle_key(yes, (40, 10)).as_slice(),
+            [TuiAction::SendCommand(UiCommand::ProposalDecision {
+                decision: ProposalUserDecision::Approve,
+                ..
+            })]
+        ));
+        for mode in [ExecutionMode::ReadOnly, ExecutionMode::Shadow] {
+            app.status.execution_mode = mode;
+            app.handle_ui_event(UiEvent::ProposalApprovalRequested(proposal.clone()));
+            assert!(!render_app_to_string(&mut app, 40, 10).contains("Apply"));
+            assert!(app.handle_key(yes, (40, 10)).is_empty());
+        }
+    }
+
+    #[test]
+    fn current_law_requires_visible_matching_scope_and_no_command_grant() {
+        let mut app = make_app(true);
+        app.status.session_commands_approved = true;
+        let hash = app.status.law_hash.clone().unwrap();
+        let view = LawAuthView {
+            confirm_id: ConfirmId::new(34),
+            op_id: OpId::new(11),
+            shadow_id: ShadowId::new(1),
+            law_hash: hash.clone(),
+            formatted_summary: String::new(),
+            detail: Some(LawAuthPreview {
+                law_hash: hash,
+                world_hash: "world".into(),
+                head_hash: app.status.head_hash.clone(),
+                read_allow: vec!["input".into()],
+                rw_allow: vec!["output".into()],
+                env_allow: vec!["PATH".into()],
+                invariants: vec![InvariantPreview {
+                    name: "check".into(),
+                    weight: 1,
+                    cmd: vec![
+                        "run".into(),
+                        "界".repeat(200),
+                        "\x1b[31m\u{202e}SENTINEL".into(),
+                    ],
+                }],
+                formatted_summary: String::new(),
+            }),
+        };
+        let yes = KeyEvent::from(KeyCode::Char('y'));
+        for detail in [
+            None,
+            view.detail.clone().map(|mut d| {
+                d.law_hash = "other".into();
+                d
+            }),
+        ] {
+            app.handle_ui_event(UiEvent::LawApprovalRequested(LawAuthView {
+                detail,
+                ..view.clone()
+            }));
+            let screen = render_app_to_string(&mut app, 40, 10);
+            assert!(screen.contains("Invalid scope"), "{screen}");
+            assert!(app.handle_key(yes, (40, 10)).is_empty());
+        }
+        app.handle_ui_event(UiEvent::LawApprovalRequested(view.clone()));
+        let screen = render_app_to_string(&mut app, 40, 10);
+        assert!(
+            screen.contains("no publication") && screen.contains("y/Enter checks"),
+            "{screen}"
+        );
+        app.handle_key(KeyCode::End.into(), (40, 10));
+        let tail = render_app_to_string(&mut app, 40, 10);
+        assert!(
+            tail.contains("SENTINEL") && !tail.contains(['\x1b', '\u{202e}']),
+            "{tail}"
+        );
+        app.handle_ui_event(UiEvent::LawApprovalRequested(LawAuthView {
+            confirm_id: ConfirmId::new(35),
+            ..view
+        }));
+        assert!(app.handle_key(yes, (40, 10)).is_empty());
+        render_app_to_string(&mut app, 40, 10);
+        assert!(
+            app.handle_key(KeyCode::Char('a').into(), (40, 10))
+                .is_empty()
+        );
+        assert_eq!(
+            app.handle_key(yes, (40, 10)),
+            vec![TuiAction::SendCommand(UiCommand::LawApprovalDecision {
+                confirm_id: ConfirmId::new(35),
+                approved: true
+            })]
+        );
+    }
+
+    #[test]
+    fn command_disallows_sandbox_mismatch_and_stale_operation() {
+        let mut app = make_app(true);
+        let req = CommandApprovalRequest {
+            op_id: OpId::new(9),
+            call_id: "call".into(),
+            command: "echo ok".into(),
+            cwd: None,
+            timeout_secs: None,
+            actor_sandbox_mode: ActorSandboxMode::Host,
+            raw_arguments: String::new(),
+        };
+        app.handle_ui_event(UiEvent::CommandApprovalRequested(req.clone()));
+        assert!(!render_app_to_string(&mut app, 40, 10).contains("Run once"));
+        for key in ['a', 'y'] {
+            assert!(
+                app.handle_key(KeyCode::Char(key).into(), (40, 10))
+                    .is_empty()
+            );
+        }
+        app.status.actor_sandbox_mode = ActorSandboxMode::Host;
+        app.handle_ui_event(UiEvent::CommandApprovalRequested(req));
+        render_app_to_string(&mut app, 40, 10);
+        let Some(ActiveModal::CommandApproval(m)) = &mut app.active_modal else {
+            panic!()
+        };
+        m.req.op_id = OpId::new(10);
+        assert!(app.handle_key(KeyCode::Enter.into(), (40, 10)).is_empty());
+        render_app_to_string(&mut app, 40, 10);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter.into(), (40, 10)),
+            vec![TuiAction::SendCommand(UiCommand::CommandApprovalDecision {
+                op_id: OpId::new(10),
+                approved: true,
+                approve_for_session: false
+            })]
+        );
     }
 }

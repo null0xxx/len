@@ -477,6 +477,7 @@ pub enum UiEvent {
         delta: StreamDelta,
     },
     ToolStarted {
+        round_index: usize,
         op_id: OpId,
         turn_id: TurnId,
         call_id: String,

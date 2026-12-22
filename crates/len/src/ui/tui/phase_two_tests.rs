@@ -114,6 +114,7 @@ fn permission_queries_report_effective_mode_and_only_idle_ask_dispatches_revoke(
 fn hidden_or_repeated_command_consent_requires_a_fresh_press_on_a_visible_decision() {
     let mut app = make_app(true);
     app.composer.set_text("draft");
+    app.status.actor_sandbox_mode = ActorSandboxMode::Host;
     let req = CommandApprovalRequest {
         op_id: OpId::new(21),
         call_id: "tool-1".into(),

@@ -215,6 +215,24 @@ impl IncrementalMarkdownCache {
         }
     }
 
+    pub(super) fn code_count(&self) -> usize {
+        fn count(block: &MdBlock) -> usize {
+            match block {
+                MdBlock::CodeBlock { .. } => 1,
+                MdBlock::BlockQuote { blocks, .. } => blocks.iter().map(count).sum(),
+                MdBlock::List { items, .. } => {
+                    items.iter().flat_map(|i| &i.blocks).map(count).sum()
+                }
+                _ => 0,
+            }
+        }
+        self.committed_blocks
+            .iter()
+            .chain(&self.active_blocks)
+            .map(count)
+            .sum()
+    }
+
     /// Extract all code blocks in document order with 1-based indices.
     #[must_use]
     pub fn code_blocks(&self) -> Vec<CodeBlockExtract> {
@@ -278,12 +296,12 @@ impl IncrementalMarkdownCache {
             }
         }
 
-        let mut prev_off = 0usize;
+        // One logical byte stream for scrolling and copying. Soft wraps
+        // consume no bytes and gutters never participate in the offset.
+        let mut offset = 0;
         for line in &mut out {
-            if line.byte_offset < prev_off {
-                line.byte_offset = prev_off;
-            }
-            prev_off = line.byte_offset;
+            line.byte_offset = offset;
+            offset += line.copyable_text.len() + usize::from(line.hard_break);
         }
         out
     }
@@ -341,7 +359,7 @@ fn committable_prefix_len(tail: &str, parsed: &[ParsedTopBlock]) -> usize {
     for i in 0..parsed.len() - 1 {
         let end = parsed[i].range.end;
         let next_start = parsed[i + 1].range.start;
-        let span_start = end.saturating_sub(1).min(last_start);
+        let span_start = tail.floor_char_boundary(end.saturating_sub(1).min(last_start));
         if end <= next_start
             && next_start <= last_start
             && (tail[span_start..last_start].contains("\n\n")
@@ -1457,6 +1475,8 @@ fn wrap_styled_runs(
                         out,
                     );
                     if token.chars().all(char::is_whitespace) {
+                        // Preserve the source separator for copy and reflow.
+                        out.last_mut().unwrap().copyable_text.push_str(token);
                         continue;
                     }
                 }
