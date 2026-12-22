@@ -7,7 +7,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::highlight::{HighlightLineState, Language, highlight_line};
 use super::sanitize::{sanitize_strip_ansi, sanitize_visible_single_line};
@@ -1646,9 +1646,7 @@ pub fn wrap_plain_text(
             continue;
         }
         for g in raw_line.graphemes(true) {
-            let gw = UnicodeWidthChar::width(g.chars().next().unwrap_or(' '))
-                .unwrap_or(1)
-                .max(1);
+            let gw = UnicodeWidthStr::width(g).max(1);
             if cur_w > 0 && cur_w + gw > content_w {
                 let p = if line_idx == 0 {
                     first_prefix
@@ -1693,6 +1691,7 @@ pub fn wrap_plain_text(
     }
 
     // Ensure copyable_text is populated on wrapped lines too
+    let mut offset = byte_offset;
     for line in &mut out {
         if line.copyable_text.is_empty() && line.line.spans.len() > 1 {
             line.copyable_text = line.line.spans[1..]
@@ -1700,6 +1699,8 @@ pub fn wrap_plain_text(
                 .map(|s| s.content.as_ref())
                 .collect();
         }
+        line.byte_offset = offset;
+        offset = offset.saturating_add(line.copyable_text.len() + usize::from(line.hard_break));
     }
     out
 }

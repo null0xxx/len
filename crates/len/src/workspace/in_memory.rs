@@ -1206,6 +1206,29 @@ impl Workspace for InMemoryWorkspace {
         res.unwrap_or_else(|e| ToolResult::from_error(&e, self.active_shadow_id))
     }
 
+    fn check_invariants(
+        &mut self,
+        raw: &str,
+        _ctx: &ToolContext<'_>,
+        consent: Option<&LawAuthPreview>,
+    ) -> Result<ToolResult, WorkspaceError> {
+        serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+            .map_err(|e| WorkspaceError::InvalidArguments(e.to_string()))?;
+        if let Some(shown) = consent {
+            if shown.head_hash != self.head_hash || shown.law_hash != "mem-law-hash" {
+                return Err(WorkspaceError::BaselineDrifted(
+                    "project changed during check authorization".into(),
+                ));
+            }
+            self.law_authorized = true;
+        }
+        self.exec_check_invariants()
+    }
+
+    fn clear_law_authorization(&mut self) {
+        self.law_authorized = false;
+    }
+
     fn rollback_turn(&mut self, turn_id: TurnId) -> Result<(), WorkspaceError> {
         let Some(cp) = self.turn_checkpoints.remove(&turn_id) else {
             return Ok(());
@@ -1497,6 +1520,7 @@ impl Workspace for InMemoryWorkspace {
             .unwrap_or("")
             .to_string();
         Ok(AmendStageOutput {
+            review: None,
             proposal_id: pid,
             law_toml_content: toml_text,
             protected_diff_preview: format!("{} law/protected change(s)", changes.len()),

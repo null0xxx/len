@@ -141,6 +141,10 @@ pub struct Cli {
     #[arg(long = "include", global = true, value_name = "PATH")]
     pub include: Vec<PathBuf>,
 
+    /// Allow shell commands for this fresh confined Ask session. Keep final review.
+    #[arg(long, global = true)]
+    pub approve_commands: bool,
+
     #[arg(long = "trust-law", global = true)]
     pub trust_law: bool,
 
@@ -565,6 +569,17 @@ async fn run_cli_with_update_transport<T: ReleaseTransport + Send + Sync + 'stat
 ) -> CliExit {
     let format = cli.output_format();
 
+    if cli.approve_commands && cli.command.is_some() {
+        return CliExit::Code(emit_cli_error(
+            format,
+            "invalid_arguments",
+            "--approve-commands requires a fresh interactive Ask session",
+            EXIT_USAGE,
+            false,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        ));
+    }
     if !cli.include.is_empty() && cli.command.is_some() {
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
@@ -821,7 +836,33 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
     let stdout_is_tty = io::stdout().is_terminal();
     let stderr_is_tty = io::stderr().is_terminal();
 
-    let driver_config = match build_driver_config(&cli, &runtime) {
+    let target = select_launch_target(
+        cli.prompt.is_some(),
+        cli.prompt_file.is_some(),
+        stdin_is_tty,
+        stdout_is_tty,
+        cli.no_stdin,
+        format,
+    );
+    if cli.approve_commands
+        && (target != LaunchTarget::Tui
+            || cli.resume.is_some()
+            || cli.continue_session
+            || runtime.config.execution_mode != ExecutionMode::Ask
+            || runtime.config.sandbox.mode != ActorSandboxMode::Confined
+            || !runtime.config.tools.enabled)
+    {
+        return ExitCode::from(emit_cli_error(
+            format,
+            "invalid_arguments",
+            "--approve-commands requires a fresh interactive Ask session with tools enabled and confined sandbox",
+            EXIT_USAGE,
+            false,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        ));
+    }
+    let mut driver_config = match build_driver_config(&cli, &runtime) {
         Ok(dc) => dc,
         Err((exit, code, msg)) => {
             let mut stdout = io::stdout().lock();
@@ -838,14 +879,7 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
         }
     };
 
-    match select_launch_target(
-        cli.prompt.is_some(),
-        cli.prompt_file.is_some(),
-        stdin_is_tty,
-        stdout_is_tty,
-        cli.no_stdin,
-        format,
-    ) {
+    match target {
         LaunchTarget::ConflictingFlags => {
             let mut stdout = io::stdout().lock();
             let mut stderr = io::stderr().lock();
@@ -893,6 +927,9 @@ async fn run_default_launch(cli: Cli, runtime: RuntimeConfig) -> ExitCode {
                     &mut stderr,
                 ));
             }
+            // Interactive probes always require the current law preview.
+            driver_config.trust_law = false;
+            driver_config.approve_commands = cli.approve_commands;
             return match run_tui(runtime, driver_config).await {
                 Ok(code) => code,
                 Err(err) => {

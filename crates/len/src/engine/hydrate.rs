@@ -467,6 +467,7 @@ pub(super) fn replay_single_turn(engine: &mut Engine, turn: &Turn) {
             let staged_eff = engine.step(
                 ts_end,
                 CoreInput::ProposalStaged {
+                    inspect_only: false,
                     op_id: stage_op,
                     proposal_id: pid,
                     preview: String::new(),

@@ -5,6 +5,8 @@
 pub mod actor;
 pub mod governed;
 mod in_memory;
+mod review;
+pub use review::AmendReview;
 pub mod tools;
 pub mod unmanaged;
 
@@ -452,6 +454,8 @@ pub enum StageGovernanceOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmendStageOutput {
+    #[serde(skip)]
+    pub review: Option<AmendReview>,
     pub proposal_id: ProposalId,
     pub law_toml_content: String,
     pub protected_diff_preview: String,
@@ -705,6 +709,18 @@ pub trait Workspace: Send {
         raw_arguments: &str,
         ctx: &ToolContext<'_>,
     ) -> ToolResult;
+
+    /// A direct probe may need a law preview without creating a proposal or W′.
+    fn check_invariants(
+        &mut self,
+        raw: &str,
+        ctx: &ToolContext<'_>,
+        _consent: Option<&LawAuthPreview>,
+    ) -> Result<ToolResult, WorkspaceError> {
+        Ok(self.execute_tool("check_invariants", raw, ctx))
+    }
+
+    fn clear_law_authorization(&mut self) {}
 
     fn rollback_turn(&mut self, turn_id: TurnId) -> Result<(), WorkspaceError>;
 

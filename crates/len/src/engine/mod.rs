@@ -37,6 +37,7 @@ pub use driver::{EngineDriver, SessionDriver};
 /// Configuration options controlling `EngineDriver` startup and runtime behavior.
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
+    pub approve_commands: bool,
     pub trust_law: bool,
     pub ephemeral: bool,
     pub resume_session_id: Option<String>,
@@ -52,6 +53,7 @@ pub struct DriverConfig {
 impl Default for DriverConfig {
     fn default() -> Self {
         Self {
+            approve_commands: false,
             trust_law: false,
             ephemeral: false,
             resume_session_id: None,
@@ -304,6 +306,7 @@ pub fn store_paths_from_runtime(runtime: &RuntimeConfig) -> StorePaths {
 /// Frontend snapshot of current engine, provider, context, and workspace governance status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
+    pub session_commands_approved: bool,
     pub session_id: String,
     pub session_seq: u64,
     pub phase: EnginePhase,
@@ -381,6 +384,7 @@ pub struct CommandApprovalRequest {
 /// Commands accepted by [`EngineDriver`] from TUI and headless CLI frontends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
+    RevokeCommandApproval,
     SubmitPrompt {
         prompt: String,
     },

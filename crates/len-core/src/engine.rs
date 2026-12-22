@@ -42,6 +42,8 @@ pub enum GovernanceStage {
     },
     Probing,
     AwaitingProposalDecision {
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        inspect_only: bool,
         proposal_id: ProposalId,
         confirm_id: ConfirmId,
     },
@@ -121,6 +123,8 @@ pub enum CoreInput {
         approved: bool,
     },
     ProposalStaged {
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        inspect_only: bool,
         op_id: OpId,
         proposal_id: ProposalId,
         preview: String,
@@ -518,13 +522,11 @@ impl Engine {
         }
     }
 
-    /// Replace the active [`CorePolicy`] while [`EnginePhase::Idle`], updating the cached
-    /// `session_tools` projection to match `policy`. No-op if the engine is not `Idle`.
+    /// Change runtime policy while idle. Only a new session can change the tool prefix.
     pub fn set_policy_while_idle(&mut self, policy: CorePolicy) {
         if self.phase != EnginePhase::Idle {
             return;
         }
-        self.session_tools = session_tool_schemas(&policy);
         self.policy = policy;
     }
 
@@ -641,6 +643,7 @@ impl Engine {
                 self.handle_law_approval_decision(now_ms, confirm_id, approved, &mut effects);
             }
             CoreInput::ProposalStaged {
+                inspect_only,
                 op_id,
                 proposal_id,
                 preview,
@@ -649,6 +652,7 @@ impl Engine {
                 needs_confirm,
             } => {
                 self.handle_proposal_staged(
+                    inspect_only,
                     op_id,
                     proposal_id,
                     preview,
@@ -1499,6 +1503,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn handle_proposal_staged(
         &mut self,
+        inspect_only: bool,
         op_id: OpId,
         proposal_id: ProposalId,
         preview: String,
@@ -1515,7 +1520,8 @@ impl Engine {
             _ => return,
         };
 
-        let auto_admit = self.policy.execution_mode == ExecutionMode::Auto
+        let auto_admit = !inspect_only
+            && self.policy.execution_mode == ExecutionMode::Auto
             && !needs_confirm
             && (!self.policy.workspace_state.is_governed() || energy_after < energy_before);
 
@@ -1541,6 +1547,7 @@ impl Engine {
         self.phase = EnginePhase::AwaitingGovernance {
             op_id,
             stage: GovernanceStage::AwaitingProposalDecision {
+                inspect_only,
                 proposal_id,
                 confirm_id,
             },
@@ -1569,10 +1576,16 @@ impl Engine {
                 stage:
                     GovernanceStage::AwaitingProposalDecision {
                         proposal_id,
+                        inspect_only,
                         confirm_id: expected_confirm,
                     },
                 ..
-            } if *expected_confirm == confirm_id => *proposal_id,
+            } if *expected_confirm == confirm_id => {
+                if *inspect_only && decision == ProposalUserDecision::Approve {
+                    return;
+                }
+                *proposal_id
+            }
             _ => return,
         };
 
@@ -1982,6 +1995,7 @@ impl Engine {
             effects.push(CoreEffect::DiscardShadow { shadow_id });
         }
         self.window = ContextWindow::new();
+        self.session_tools = session_tool_schemas(&self.policy);
         self.calibration = TokenCalibration::default();
         self.doom.reset_session();
         self.used_call_ids.clear();
@@ -2175,6 +2189,67 @@ mod tests {
                 _ => None,
             })
             .expect("expected ExecuteTool")
+    }
+
+    #[test]
+    fn rejected_and_shadow_previews_cannot_emit_commit() {
+        for mode in [
+            ExecutionMode::Auto,
+            ExecutionMode::Ask,
+            ExecutionMode::Shadow,
+            ExecutionMode::ReadOnly,
+        ] {
+            let mut engine = Engine::new(CorePolicy {
+                execution_mode: mode,
+                ..Default::default()
+            });
+            let op_id = engine.alloc_op();
+            engine.phase = EnginePhase::AwaitingGovernance {
+                op_id,
+                stage: GovernanceStage::Staging,
+            };
+            let effects = engine.step(
+                1,
+                CoreInput::ProposalStaged {
+                    op_id,
+                    inspect_only: true,
+                    proposal_id: ProposalId::new(4),
+                    preview: String::new(),
+                    energy_before: 10,
+                    energy_after: 1,
+                    needs_confirm: false,
+                },
+            );
+            let [CoreEffect::RequestProposalApproval { confirm_id, .. }] = effects.as_slice()
+            else {
+                panic!("expected inspection: {effects:?}")
+            };
+            assert!(
+                engine
+                    .step(
+                        2,
+                        CoreInput::ProposalDecision {
+                            confirm_id: *confirm_id,
+                            decision: ProposalUserDecision::Approve,
+                            feedback: None
+                        }
+                    )
+                    .is_empty()
+            );
+            assert!(
+                engine
+                    .step(
+                        3,
+                        CoreInput::ProposalDecision {
+                            confirm_id: *confirm_id,
+                            decision: ProposalUserDecision::Defer,
+                            feedback: None
+                        }
+                    )
+                    .iter()
+                    .any(|e| matches!(e, CoreEffect::DiscardProposal { .. }))
+            );
+        }
     }
 
     #[test]
@@ -2794,6 +2869,7 @@ mod tests {
         let e7 = engine.step(
             7,
             CoreInput::ProposalStaged {
+                inspect_only: false,
                 op_id: probe_op,
                 proposal_id: ProposalId::new(9),
                 preview: "1 file modified".to_string(),
@@ -3051,6 +3127,7 @@ mod tests {
         let e5 = engine.step(
             5,
             CoreInput::ProposalStaged {
+                inspect_only: false,
                 op_id: stage_op,
                 proposal_id: ProposalId::new(11),
                 preview: "0 -> 0".to_string(),
@@ -3737,6 +3814,7 @@ mod tests {
         let _e5 = engine.step(
             5,
             CoreInput::ProposalStaged {
+                inspect_only: false,
                 op_id: stage_op,
                 proposal_id: ProposalId::new(7),
                 preview: "1 change".to_string(),

@@ -84,6 +84,16 @@ Full normative clauses live in [`LAW.md`](LAW.md):
   - `ask` *(default)*: gates `run_command` and opens the Approval Workspace; headless CLI fails closed with exit `3` (`approval_required`).
   - `auto`: auto-approves confined `run_command`; in `Unmanaged` applies atomically with XDG undo; in `Governed` auto-commits only when `after.energy < before.energy` (`0 -> 0` requires human `Confirmation::ZeroToZero` in TUI and fails closed with exit `3` in headless CLI).
 
+### Automatic tools with final review
+
+Start a fresh interactive session with `len --mode ask --actor-sandbox confined --approve-commands`. This lets every model-requested shell command run inside the confined sandbox for this session, including commands you have not seen. Edits stay in the shadow until you approve publication. The option is unavailable for resumed sessions, non-interactive prompts, disabled tools, other modes or other sandbox tiers.
+
+Use `/permissions` to see the scope. Use `/permissions revoke` while idle to restore command prompts. Starting another session, leaving Ask or increasing sandbox access clears the grant. Auto and Shadow already run commands without prompting. Switch to Ask to request prompts.
+
+The first direct project check or staged change that needs probes requests authorization for the current Law. Review all commands and host allowlists. The terminal always requests this decision even when given the headless `--trust-law` flag. A command grant never approves a project check, a zero-to-zero transition, an amendment or a revert. A changed Law requires fresh consent.
+
+Use `Ctrl+T` to toggle tool output and `Ctrl+End` to return to the latest event. Changing execution mode keeps the current session tool list fixed. To expose additional tools after starting in read-only mode, start a new session after switching mode.
+
 ### Workspace Tools
 
 1. `list_dir`
@@ -278,6 +288,7 @@ len replay /path/to/flight-replay.jsonl
 
 ### Slash Commands
 
+- `/permissions [revoke]` — Inspect or revoke this session’s command grant
 - `/help` — Show keybindings and slash commands
 - `/commit [msg]` — Stage and commit active shadow changes
 - `/discard` — Discard active shadow changes without mutating disk
@@ -304,7 +315,7 @@ len replay /path/to/flight-replay.jsonl
   - `v`: View full sanitized diff in `$PAGER`
   - `j` / `k` / `h` / `l` / `{` / `}` / `Tab`: Navigate files, scroll diff, jump hunks, switch panes/tabs
 - **Law Authorization Modal (Per-Invocation)**: Displays `law_hash`, `world_hash`, `[[invariant]]` commands, `read_allow`, danger-highlighted `rw_allow`, and `env_allow` before minting `AuthorizedLaw` (`y`/`Enter` authorize, `n`/`Esc` decline).
-- **`/amend` Pre-Probe Modal**: Displays full sanitized `lenrek.toml` + protected diff strictly before `authorize_law_amend` and probe execution.
+- **`/amend` Pre-Probe Modal**: Review the old and new configuration and every changed side before authorization. Use Tab and Shift+Tab to switch sides, PageUp and PageDown to navigate content, Home for the index and End for the final page. Non-text files or a failed read block authorization. Each page rechecks the source, so large files may take longer.
 - **`CommandApprovalModal` (`run_command` in `ask` mode)**: Displays command, sanitized `cwd`, timeout, and sandbox tier (rendering a danger-highlighted `HOST (no Landlock)` warning alongside the masthead `[HOST]` badge in `host` tier): `y`/`Enter` approve once, `a` (`[a] Approve for session`, cleared on sandbox escalation or `/new`), `n`/`Esc` deny.
 
 ### Turn Metrics Footer

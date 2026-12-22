@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::markdown::{
     CodeBlockExtract, IncrementalMarkdownCache, PlainWrapStyle, RenderedMdLine, wrap_plain_text,
@@ -136,17 +136,11 @@ impl TranscriptBlock {
         }
     }
 
-    fn ensure_wrapped(
-        &mut self,
-        width: u16,
-        theme: &Theme,
-        show_thinking: bool,
-        expand_tools: bool,
-    ) {
+    fn ensure_wrapped(&mut self, width: u16, theme: &Theme, show_thinking: bool) {
         if !self.dirty && self.cached_width == width {
             return;
         }
-        let lines = render_payload(&mut self.payload, width, theme, show_thinking, expand_tools);
+        let lines = render_payload(&mut self.payload, width, theme, show_thinking);
         self.cached_lines = lines;
         self.cached_width = width;
         self.estimated_lines = self.cached_lines.len();
@@ -191,7 +185,6 @@ fn render_payload(
     width: u16,
     theme: &Theme,
     show_thinking: bool,
-    expand_tools: bool,
 ) -> Vec<RenderedMdLine> {
     let w = usize::from(width.max(12));
     let mut lines = match payload {
@@ -268,13 +261,14 @@ fn render_payload(
             expanded,
             ..
         } => {
-            let show_body = *expanded || expand_tools;
+            let show_body = *expanded;
             let (badge, badge_style) = match status {
-                ToolStatus::Pending => ("○", theme.muted),
-                ToolStatus::Running => ("◐", theme.tool_header),
+                ToolStatus::Pending => ("○ queued", theme.tool_header),
+                ToolStatus::Running => ("◐ running", theme.tool_header),
                 ToolStatus::Succeeded => ("✓", theme.tool_success),
-                ToolStatus::Failed | ToolStatus::Rejected => ("✗", theme.tool_error),
-                ToolStatus::Cancelled => ("⊘", theme.tool_cancelled),
+                ToolStatus::Failed => ("✗ failed", theme.tool_error),
+                ToolStatus::Rejected => ("✗ denied", theme.tool_error),
+                ToolStatus::Cancelled => ("⊘ cancelled", theme.tool_cancelled),
             };
             let clean_name = sanitize_visible_single_line(name);
             let clean_args = sanitize_visible_single_line(args_summary);
@@ -284,8 +278,9 @@ fn render_payload(
             } else {
                 format!("{clean_name} {clean_args}{dur_str}")
             };
-            let truncated_args =
-                truncate_cols(&clean_args, w.saturating_sub(clean_name.len() + 14));
+            let gutter_cols = UnicodeWidthStr::width(badge) + 1;
+            let fixed = gutter_cols + UnicodeWidthStr::width(clean_name.as_str()) + dur_str.len();
+            let truncated_args = truncate_cols(&clean_args, w.saturating_sub(fixed + 1));
             let mut lines = vec![RenderedMdLine {
                 line: Line::from(vec![
                     Span::styled(format!("{badge} "), badge_style),
@@ -302,7 +297,7 @@ fn render_payload(
                     },
                 ]),
                 copyable_text: header_copy,
-                gutter_cols: 2,
+                gutter_cols: gutter_cols as u16,
                 hard_break: true,
                 byte_offset: 0,
                 copy_badge: None,
@@ -312,9 +307,28 @@ fn render_payload(
                 if let Some(full) = body
                     && !full.trim().is_empty()
                 {
-                    let sgr_lines = sgr_to_ratatui_lines(full, theme.muted);
-                    for (idx, l) in sgr_lines.into_iter().take(200).enumerate() {
+                    let sgr_lines = sgr_to_ratatui_lines(full, theme.assistant_body);
+                    let truncated = sgr_lines.len() > 200;
+                    let mut offset = 1;
+                    for l in sgr_lines.into_iter().take(200) {
                         let copy_t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                        let start = offset;
+                        offset += copy_t.len() + 1;
+                        if l.width() + 4 > w {
+                            lines.extend(wrap_plain_text(
+                                &copy_t,
+                                w,
+                                PlainWrapStyle {
+                                    first_prefix: "  │ ",
+                                    cont_prefix: "  │ ",
+                                    prefix_style: theme.md_code_border,
+                                    body_style: theme.assistant_body,
+                                    gutter_cols: 4,
+                                    byte_offset: start,
+                                },
+                            ));
+                            continue;
+                        }
                         let mut spans =
                             vec![Span::styled("  │ ".to_string(), theme.md_code_border)];
                         spans.extend(l.spans);
@@ -323,9 +337,14 @@ fn render_payload(
                             copyable_text: copy_t,
                             gutter_cols: 4,
                             hard_break: true,
-                            byte_offset: idx + 1,
+                            byte_offset: start,
                             copy_badge: None,
                         });
+                    }
+                    if truncated {
+                        let mut hint = blank_line(offset);
+                        hint.line = Line::styled("  … Ctrl+P for full transcript", theme.notice);
+                        lines.push(hint);
                     }
                 } else if let Some(prev) = preview {
                     let clean_prev = sanitize_strip_ansi(prev);
@@ -343,6 +362,7 @@ fn render_payload(
                     ));
                 }
             } else if let Some(prev) = preview
+                && *status != ToolStatus::Succeeded
                 && !prev.trim().is_empty()
             {
                 let clean_prev = sanitize_visible_single_line(prev);
@@ -422,7 +442,7 @@ fn blank_line(byte_offset: usize) -> RenderedMdLine {
     }
 }
 
-fn truncate_cols(s: &str, max_cols: usize) -> String {
+pub(super) fn truncate_cols(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
@@ -572,6 +592,46 @@ impl TranscriptState {
         });
     }
 
+    /// Toggle only the tool group being read. Keep the wire transcript, scroll
+    /// anchor and the initial preference for future turns untouched.
+    pub fn toggle_tools(&mut self) {
+        let anchor = match self.scroll_anchor {
+            ScrollAnchor::Pinned { block_id, .. } => {
+                self.blocks.partition_point(|b| b.id < block_id)
+            }
+            ScrollAnchor::Bottom => self.blocks.len().saturating_sub(1),
+        };
+        let Some((target, open)) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                if let BlockPayload::ToolCall {
+                    turn_id, expanded, ..
+                } = b.payload
+                {
+                    Some((idx.abs_diff(anchor), turn_id, !expanded))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(distance, ..)| *distance)
+            .map(|(_, turn, open)| (turn, open))
+        else {
+            return;
+        };
+        for block in &mut self.blocks {
+            if let BlockPayload::ToolCall {
+                turn_id, expanded, ..
+            } = &mut block.payload
+                && *turn_id == target
+            {
+                *expanded = open;
+                block.dirty = true;
+            }
+        }
+    }
+
     pub fn push_tool_started(
         &mut self,
         turn_id: TurnId,
@@ -582,6 +642,19 @@ impl TranscriptState {
         // Seal any open assistant markdown block before tool output.
         self.finalize_turn_markdown(turn_id);
         let summary = summarize_tool_args(raw_arguments);
+        let expanded = self
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block.payload {
+                BlockPayload::ToolCall {
+                    turn_id: tid,
+                    expanded,
+                    ..
+                } if tid == turn_id => Some(expanded),
+                _ => None,
+            })
+            .unwrap_or(self.expand_tools);
         self.push_block(BlockPayload::ToolCall {
             turn_id,
             call_id: call_id.to_string(),
@@ -591,7 +664,7 @@ impl TranscriptState {
             preview: None,
             body: None,
             duration_ms: None,
-            expanded: self.expand_tools,
+            expanded,
         });
     }
 
@@ -599,7 +672,7 @@ impl TranscriptState {
         &mut self,
         turn_id: TurnId,
         call_id: &str,
-        ok: bool,
+        outcome: ToolStatus,
         preview: Option<String>,
         body: Option<String>,
         duration_ms: u64,
@@ -617,11 +690,7 @@ impl TranscriptState {
                 && *tid == turn_id
                 && cid == call_id
             {
-                *status = if ok {
-                    ToolStatus::Succeeded
-                } else {
-                    ToolStatus::Failed
-                };
+                *status = outcome;
                 *prev_slot = preview;
                 *body_slot = body;
                 *dur_slot = Some(duration_ms);
@@ -790,7 +859,11 @@ impl TranscriptState {
                         call_id: rec.invocation.call_id.clone(),
                         name: rec.invocation.name.clone(),
                         args_summary: rec.args_summary.clone(),
-                        status: rec.status,
+                        status: if rec.error_code.as_deref() == Some("approval_denied") {
+                            ToolStatus::Rejected
+                        } else {
+                            rec.status
+                        },
                         preview: rec.preview.clone(),
                         body: rec.output_for_api.clone(),
                         duration_ms: rec.duration_ms,
@@ -848,6 +921,42 @@ impl TranscriptState {
     /// off-screen dirty blocks so resize stays responsive even on huge transcripts.
     pub fn ensure_wrapped_for_viewport(&mut self, width: u16, viewport_h: usize, theme: &Theme) {
         let width = width.max(12);
+        // Selection coordinates are visual rows. Project endpoints through
+        // the text's display columns before replacing the old wrapped lines.
+        if self.last_width != width
+            && let Some(sel) = &mut self.selection
+        {
+            let offsets = [sel.anchor, sel.head].map(|coord| {
+                self.blocks.get(coord.block_idx).map(|block| {
+                    coord.col
+                        + block
+                            .cached_lines
+                            .iter()
+                            .take(coord.line_idx)
+                            .map(|l| {
+                                UnicodeWidthStr::width(l.copyable_text.as_str())
+                                    + usize::from(l.hard_break)
+                            })
+                            .sum::<usize>()
+                })
+            });
+            for (coord, offset) in [&mut sel.anchor, &mut sel.head].into_iter().zip(offsets) {
+                let Some(mut remaining) = offset else {
+                    continue;
+                };
+                let block = &mut self.blocks[coord.block_idx];
+                block.ensure_wrapped(width, theme, self.show_thinking);
+                for (idx, line) in block.cached_lines.iter().enumerate() {
+                    let cols = UnicodeWidthStr::width(line.copyable_text.as_str());
+                    coord.line_idx = idx;
+                    coord.col = remaining.min(cols);
+                    if remaining <= cols {
+                        break;
+                    }
+                    remaining -= cols + usize::from(line.hard_break);
+                }
+            }
+        }
         if self.last_width != width {
             self.last_width = width;
             for b in &mut self.blocks {
@@ -876,14 +985,14 @@ impl TranscriptState {
         let start = anchor_block_idx.saturating_sub(win_blocks);
         let end = (anchor_block_idx + win_blocks + 1).min(self.blocks.len());
         for b in &mut self.blocks[start..end] {
-            b.ensure_wrapped(width, theme, self.show_thinking, self.expand_tools);
+            b.ensure_wrapped(width, theme, self.show_thinking);
         }
 
         // Lazily wrap a bounded batch of any remaining off-screen dirty blocks.
         let mut lazy_done = 0usize;
         for b in &mut self.blocks {
             if b.dirty {
-                b.ensure_wrapped(width, theme, self.show_thinking, self.expand_tools);
+                b.ensure_wrapped(width, theme, self.show_thinking);
                 lazy_done += 1;
                 if lazy_done >= LAZY_REWRAP_BUDGET {
                     break;
@@ -905,7 +1014,7 @@ impl TranscriptState {
                 _ => false,
             };
             if needs_rewrap {
-                b.ensure_wrapped(width, theme, self.show_thinking, self.expand_tools);
+                b.ensure_wrapped(width, theme, self.show_thinking);
             }
             if let BlockPayload::AssistantMarkdown { cache, .. } = &b.payload {
                 running_code_base += cache.code_blocks().len();
@@ -924,7 +1033,7 @@ impl TranscriptState {
         let mut i = vis_start;
         while i < self.blocks.len() && covered < viewport_h + 4 {
             if self.blocks[i].dirty {
-                self.blocks[i].ensure_wrapped(width, theme, self.show_thinking, self.expand_tools);
+                self.blocks[i].ensure_wrapped(width, theme, self.show_thinking);
             }
             covered += self.blocks[i].line_count();
             i += 1;
@@ -955,7 +1064,15 @@ impl TranscriptState {
                     let pos = block
                         .cached_lines
                         .partition_point(|l| l.byte_offset < byte_offset);
-                    pos.min(block.cached_lines.len().saturating_sub(1))
+                    if block
+                        .cached_lines
+                        .get(pos)
+                        .is_some_and(|l| l.byte_offset == byte_offset)
+                    {
+                        pos
+                    } else {
+                        pos.saturating_sub(1)
+                    }
                 } else {
                     0
                 };
@@ -1001,7 +1118,7 @@ impl TranscriptState {
             if !self.blocks[b_idx].dirty {
                 break;
             }
-            self.blocks[b_idx].ensure_wrapped(width, theme, self.show_thinking, self.expand_tools);
+            self.blocks[b_idx].ensure_wrapped(width, theme, self.show_thinking);
             self.rebuild_offsets_only();
             target = target.min(self.total_lines().saturating_sub(viewport_h));
         }
@@ -1021,9 +1138,7 @@ impl TranscriptState {
     pub fn scroll_to_top(&mut self, area: Rect, theme: &Theme) {
         let viewport_h = usize::from(area.height.max(1));
         self.ensure_wrapped_for_viewport(area.width, viewport_h, theme);
-        if let Some(first) = self.blocks.first()
-            && self.total_lines() > viewport_h
-        {
+        if let Some(first) = self.blocks.first() {
             self.scroll_anchor = ScrollAnchor::Pinned {
                 block_id: first.id,
                 byte_offset: 0,
@@ -1390,12 +1505,7 @@ fn slice_by_display_cols(s: &str, col_start: usize, col_end: usize) -> String {
     let mut out = String::new();
     let mut col = 0usize;
     for g in s.graphemes(true) {
-        let gw = g
-            .chars()
-            .next()
-            .and_then(UnicodeWidthChar::width)
-            .unwrap_or(1)
-            .max(1);
+        let gw = UnicodeWidthStr::width(g).max(1);
         let next_col = col + gw;
         if next_col > col_start && col < col_end {
             out.push_str(g);
@@ -1692,7 +1802,14 @@ mod tests {
         let tid = TurnId::new(1);
         ts.push_user_prompt(tid, "run it");
         ts.push_tool_started(tid, "call_done", "read_file", "{\"path\":\"a.rs\"}");
-        ts.finish_tool_call(tid, "call_done", true, Some("ok".to_string()), None, 5);
+        ts.finish_tool_call(
+            tid,
+            "call_done",
+            ToolStatus::Succeeded,
+            Some("ok".to_string()),
+            None,
+            5,
+        );
         ts.push_tool_started(
             tid,
             "call_cancelled",

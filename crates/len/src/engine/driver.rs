@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use len_core::{
-    ActorSandboxMode, CoreEffect, CoreInput, CorePolicy, Engine, EnginePhase, ExecutionMode,
-    GovernanceKind, GovernanceStage, OpId, ProposalId, ProposalUserDecision, ShadowId, Timings,
-    Turn, TurnId, is_tool_permitted, session_tool_schemas,
+    ActorSandboxMode, ConfirmId, CoreEffect, CoreInput, CorePolicy, Engine, EnginePhase,
+    ExecutionMode, GovernanceKind, GovernanceStage, OpId, ProposalId, ProposalUserDecision,
+    ShadowId, Timings, Turn, TurnId, is_tool_permitted, session_tool_schemas,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -160,6 +160,7 @@ enum TaskEvent {
         raw_arguments: String,
         turn_id: TurnId,
         already_approved: bool,
+        law_preview: Option<Box<LawAuthPreview>>,
         ws: Box<dyn Workspace>,
         inspection: WorkspaceInspection,
         result: ToolResult,
@@ -216,7 +217,13 @@ struct InFlightOp {
     join: JoinHandle<()>,
 }
 
-struct PendingCommandApproval {
+enum ToolGrant {
+    Ordinary,
+    Command,
+    Probe(Box<LawAuthPreview>),
+}
+
+struct PendingTool {
     op_id: OpId,
     call_id: String,
     name: String,
@@ -292,7 +299,9 @@ pub struct EngineDriver {
     active_amend_op: Option<(CancelSignal, JoinHandle<()>)>,
     active_probe_op: Option<(CancelSignal, JoinHandle<()>)>,
     active_props_op: Option<JoinHandle<()>>,
-    pending_command_approval: Option<PendingCommandApproval>,
+    pending_command_approval: Option<PendingTool>,
+    pending_check: Option<(ConfirmId, PendingTool, Box<LawAuthPreview>)>,
+    next_check_id: u64,
     pending_law_preview: Option<LawAuthPreview>,
     pending_staged_proposal: Option<StagedProposal>,
     pending_revert: Option<RevertStageOutput>,
@@ -534,12 +543,17 @@ impl EngineDriver {
         let (cmd_tx, cmd_rx) = mpsc::channel(cmd_cap);
         let (event_tx, event_rx) = mpsc::channel(ev_cap);
 
+        let session_commands_approved = driver_config.approve_commands
+            && current_execution_mode == ExecutionMode::Ask
+            && current_actor_sandbox_mode == ActorSandboxMode::Confined
+            && policy.tools_enabled
+            && driver_config.resume_session_id.is_none();
         Ok(Self {
             driver_config,
             base_policy: policy,
             current_execution_mode,
             current_actor_sandbox_mode,
-            session_commands_approved: false,
+            session_commands_approved,
             last_turn_timings: None,
             last_turn_wall_ms: 0,
             engine,
@@ -570,6 +584,8 @@ impl EngineDriver {
             active_probe_op: None,
             active_props_op: None,
             pending_command_approval: None,
+            pending_check: None,
+            next_check_id: u64::MAX,
             pending_law_preview: None,
             pending_staged_proposal: None,
             pending_revert: None,
@@ -668,6 +684,7 @@ impl EngineDriver {
     #[must_use]
     pub fn status_snapshot(&self) -> StatusSnapshot {
         StatusSnapshot {
+            session_commands_approved: self.session_commands_approved,
             session_id: self.session_id.clone(),
             session_seq: self.engine.session_seq(),
             phase: self.engine.phase().clone(),
@@ -959,6 +976,10 @@ impl EngineDriver {
 
     fn clear_pending_state(&mut self) {
         self.pending_command_approval = None;
+        self.pending_check = None;
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.clear_law_authorization();
+        }
         self.pending_law_preview = None;
         self.pending_staged_proposal = None;
         self.pending_revert = None;
@@ -1038,6 +1059,26 @@ impl EngineDriver {
                 self.drive_core_input(CoreInput::SubmitUserPrompt { prompt }, event_tx)
                     .await?;
             }
+            UiCommand::RevokeCommandApproval => {
+                if self
+                    .require_idle("cannot revoke while an operation is active", event_tx)
+                    .await
+                {
+                    if self.current_execution_mode == ExecutionMode::Ask {
+                        self.session_commands_approved = false;
+                        self.emit_event(event_tx, UiEvent::StatusUpdated(self.status_snapshot()))
+                            .await;
+                        self.emit_notice(
+                            event_tx,
+                            "Command approval revoked. The next command will ask.",
+                        )
+                        .await;
+                    } else {
+                        self.emit_notice(event_tx, "Use /mode ask to request command approval.")
+                            .await;
+                    }
+                }
+            }
             UiCommand::CommandApprovalDecision {
                 op_id,
                 approved,
@@ -1059,6 +1100,45 @@ impl EngineDriver {
                     .ensure_workspace_ready("cannot decide law approval while busy", event_tx)
                     .await
                 {
+                    return Ok(());
+                }
+                if let Some((expected, _, _)) = &self.pending_check {
+                    if *expected != confirm_id {
+                        return Ok(());
+                    }
+                    let (_, pending, preview) = self.pending_check.take().expect("checked above");
+                    if !matches!(self.engine.phase(),EnginePhase::ExecutingTools{active_op:Some(id),..} if *id==pending.op_id)
+                    {
+                        return Ok(());
+                    }
+                    if approved
+                        && is_tool_permitted(&self.effective_policy(), &pending.name).is_ok()
+                    {
+                        self.spawn_execute_tool(
+                            pending.op_id,
+                            pending.call_id,
+                            pending.name,
+                            pending.raw_arguments,
+                            pending.turn_id,
+                            ToolGrant::Probe(preview),
+                        )?;
+                    } else {
+                        let result = ToolResult::from_error(
+                            &WorkspaceError::LawAuthDeclined("project checks declined".into()),
+                            self.engine.active_shadow(),
+                        );
+                        let input = self
+                            .emit_synthetic_tool_result(
+                                pending.op_id,
+                                pending.turn_id,
+                                pending.call_id,
+                                pending.name,
+                                result,
+                                event_tx,
+                            )
+                            .await;
+                        self.drive_core_input(input, event_tx).await?;
+                    }
                     return Ok(());
                 }
                 self.pending_law_preview = None;
@@ -1438,6 +1518,7 @@ impl EngineDriver {
                 raw_arguments,
                 turn_id,
                 already_approved,
+                law_preview,
                 ws,
                 inspection,
                 result,
@@ -1461,6 +1542,34 @@ impl EngineDriver {
                     return Ok(());
                 }
 
+                if let Some(preview) = law_preview {
+                    let confirm_id = ConfirmId::new(self.next_check_id);
+                    self.next_check_id = self.next_check_id.checked_sub(1).ok_or_else(|| {
+                        EngineError::InvalidState("check identifier exhausted".into())
+                    })?;
+                    let view = LawAuthView {
+                        confirm_id,
+                        op_id,
+                        shadow_id: self.engine.active_shadow().unwrap_or_default(),
+                        law_hash: preview.law_hash.clone(),
+                        formatted_summary: preview.formatted_summary.clone(),
+                        detail: Some((*preview).clone()),
+                    };
+                    self.pending_check = Some((
+                        confirm_id,
+                        PendingTool {
+                            op_id,
+                            call_id,
+                            name,
+                            raw_arguments,
+                            turn_id,
+                        },
+                        preview,
+                    ));
+                    self.emit_event(event_tx, UiEvent::LawApprovalRequested(view))
+                        .await;
+                    return Ok(());
+                }
                 if !already_approved
                     && name == "run_command"
                     && !result.ok
@@ -1468,7 +1577,7 @@ impl EngineDriver {
                 {
                     let (command, cwd, timeout_secs) =
                         parse_command_approval_fields(&raw_arguments);
-                    self.pending_command_approval = Some(PendingCommandApproval {
+                    self.pending_command_approval = Some(PendingTool {
                         op_id,
                         call_id: call_id.clone(),
                         name,
@@ -1895,10 +2004,12 @@ impl EngineDriver {
         let preview = staged.preview.clone();
         let energy_before = staged.energy_before;
         let energy_after = staged.energy_after;
+        let inspect_only = staged.dry_run_only || !staged.admissible;
         let needs_confirm = staged.needs_confirm;
         self.pending_staged_proposal = Some(staged);
         self.drive_core_input(
             CoreInput::ProposalStaged {
+                inspect_only,
                 op_id,
                 proposal_id: pid,
                 preview,
@@ -2024,11 +2135,10 @@ impl EngineDriver {
                 op_id,
                 round: _,
                 messages,
-                tools: _,
+                tools,
                 max_tokens_override,
             } => {
-                let effective_tools = session_tool_schemas(&self.effective_policy());
-                self.spawn_completion(op_id, messages, effective_tools, max_tokens_override, false);
+                self.spawn_completion(op_id, messages, tools, max_tokens_override, false);
             }
             CoreEffect::ExecuteTool {
                 op_id,
@@ -2050,7 +2160,19 @@ impl EngineDriver {
                 )
                 .await;
                 let effective_policy = self.effective_policy();
-                if let Err(err_code) = is_tool_permitted(&effective_policy, &name) {
+                let allowed = is_tool_permitted(&effective_policy, &name).and_then(|kind| {
+                    if self
+                        .engine
+                        .active_tool_schemas()
+                        .iter()
+                        .any(|s| s["function"]["name"].as_str() == Some(name.as_str()))
+                    {
+                        Ok(kind)
+                    } else {
+                        Err("tool_not_in_session")
+                    }
+                });
+                if let Err(err_code) = allowed {
                     let result = blocked_tool_result(&name, err_code);
                     let input = self
                         .emit_synthetic_tool_result(op_id, turn_id, call_id, name, result, event_tx)
@@ -2060,7 +2182,12 @@ impl EngineDriver {
                 }
                 let approved = self.current_execution_mode == ExecutionMode::Auto
                     || (name == "run_command" && self.session_commands_approved);
-                self.spawn_execute_tool(op_id, call_id, name, raw_arguments, turn_id, approved)?;
+                let grant = if approved && name == "run_command" {
+                    ToolGrant::Command
+                } else {
+                    ToolGrant::Ordinary
+                };
+                self.spawn_execute_tool(op_id, call_id, name, raw_arguments, turn_id, grant)?;
             }
             CoreEffect::StageGovernance {
                 op_id,
@@ -2141,20 +2268,6 @@ impl EngineDriver {
                     followups.push_back(CoreInput::ProposalDecision {
                         confirm_id,
                         decision,
-                        feedback: None,
-                    });
-                    return Ok(());
-                }
-
-                // If runtime mode switched Ask -> Auto mid-session, honor Auto admission when allowed.
-                let auto_admit_override = self.current_execution_mode == ExecutionMode::Auto
-                    && !needs_confirm
-                    && (!self.inspection.state.is_governed() || energy_after < energy_before);
-                if auto_admit_override {
-                    self.pending_staged_proposal = None;
-                    followups.push_back(CoreInput::ProposalDecision {
-                        confirm_id,
-                        decision: ProposalUserDecision::Approve,
                         feedback: None,
                     });
                     return Ok(());
@@ -2292,6 +2405,15 @@ impl EngineDriver {
                 self.spawn_completion(op_id, messages, Vec::new(), Some(1024), true);
             }
             CoreEffect::CancelOp { op_id } => {
+                if self
+                    .pending_check
+                    .as_ref()
+                    .is_some_and(|(_, tool, _)| tool.op_id == op_id)
+                {
+                    self.pending_check = None;
+                    followups.push_back(CoreInput::OpReaped { op_id });
+                    return Ok(());
+                }
                 if let Some(pending) = self.pending_command_approval.take()
                     && pending.op_id == op_id
                 {
@@ -2485,6 +2607,7 @@ impl EngineDriver {
         let pid = ProposalId::new(NOOP_PROPOSAL_ID);
         self.noop_governance = Some(NoopGovernance::AmendDefer { proposal_id: pid });
         CoreInput::ProposalStaged {
+            inspect_only: false,
             op_id,
             proposal_id: pid,
             preview: String::new(),
@@ -2501,6 +2624,7 @@ impl EngineDriver {
             kind,
         });
         CoreInput::ProposalStaged {
+            inspect_only: false,
             op_id,
             proposal_id: pid,
             preview: String::new(),
@@ -2640,19 +2764,37 @@ impl EngineDriver {
         name: String,
         raw_arguments: String,
         turn_id: TurnId,
-        command_approved: bool,
+        grant: ToolGrant,
     ) -> Result<(), EngineError> {
         self.spawn_workspace_op(op_id, move |mut ws, cancel| {
             let started = Instant::now();
-            let result = ws.execute_tool(
-                &name,
-                &raw_arguments,
-                &ToolContext {
-                    turn_id,
-                    command_approved,
-                    cancel_fd: Some(cancel.borrowed_fd()),
-                },
-            );
+            let command_approved = matches!(grant, ToolGrant::Command);
+            let ctx = ToolContext {
+                turn_id,
+                command_approved,
+                cancel_fd: Some(cancel.borrowed_fd()),
+            };
+            let mut law_preview = None;
+            let result = if name == "check_invariants" {
+                let consent = match &grant {
+                    ToolGrant::Probe(preview) => Some(preview.as_ref()),
+                    _ => None,
+                };
+                match ws.check_invariants(&raw_arguments, &ctx, consent) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        let result = ToolResult::from_error(&err, ws.active_shadow_id());
+                        if let WorkspaceError::LawAuthorizationRequired { preview, .. } = err
+                            && consent.is_none()
+                        {
+                            law_preview = Some(preview);
+                        }
+                        result
+                    }
+                }
+            } else {
+                ws.execute_tool(&name, &raw_arguments, &ctx)
+            };
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let inspection = ws.inspection();
             TaskEvent::ToolExecuted {
@@ -2662,6 +2804,7 @@ impl EngineDriver {
                 raw_arguments,
                 turn_id,
                 already_approved: command_approved,
+                law_preview,
                 ws,
                 inspection,
                 result,
@@ -2722,7 +2865,7 @@ impl EngineDriver {
                     pending.name,
                     pending.raw_arguments,
                     pending.turn_id,
-                    true,
+                    ToolGrant::Command,
                 )?;
             }
         } else {
@@ -3085,11 +3228,22 @@ impl EngineDriver {
         self.current_execution_mode = mode;
         self.base_policy.execution_mode = mode;
 
-        // Rebuild len-core Engine uniformly across empty/non-empty sessions from effective
-        // base_policy whenever no uncommitted shadow is active, preserving session_seq.
-        if self.engine.active_shadow().is_none() {
-            let updated_policy = self.effective_policy();
-            self.rebuild_engine_preserving_history(&updated_policy);
+        if mode != ExecutionMode::Ask {
+            self.session_commands_approved = false;
+        }
+        // With deferred work, ReadOnly is enforced before dispatch by the host.
+        // Retain the original tool records for the explicit rejection and rollback.
+        if mode != ExecutionMode::ReadOnly || self.engine.active_shadow().is_none() {
+            self.engine.set_policy_while_idle(self.effective_policy());
+        }
+        if mode != ExecutionMode::ReadOnly
+            && self.engine.active_tool_schemas() != session_tool_schemas(&self.effective_policy())
+        {
+            self.emit_notice(
+                event_tx,
+                "Start /new to use additional tools. This session keeps its original tool list.",
+            )
+            .await;
         }
 
         let status = self.status_snapshot();

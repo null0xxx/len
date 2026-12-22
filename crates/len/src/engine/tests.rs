@@ -5320,3 +5320,190 @@ async fn turn_finished_propagates_latest_timings_and_accumulated_wall_ms() {
     assert_eq!(wall_ms, 65);
     assert_eq!(timings, Some(round2_timings));
 }
+
+fn scripted_tool_turns(calls: &[(&str, serde_json::Value)]) -> Arc<ReplayMockProvider> {
+    let mut provider = ReplayMockProvider::new("interactive-policy");
+    for (id, (tool, args)) in calls.iter().enumerate() {
+        provider = provider
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: tool_outcome(vec![ApiToolCall {
+                    id: format!("tool_{id}"),
+                    kind: "function".into(),
+                    function: ApiFunctionCall {
+                        name: tool.to_string(),
+                        arguments: args.to_string(),
+                    },
+                }]),
+            })
+            .push_turn(ReplayTurn::DeltasAndOutcome {
+                deltas: vec![],
+                outcome: stop_outcome("done"),
+            });
+    }
+    Arc::new(provider)
+}
+
+#[tokio::test]
+async fn pending_shadow_switches_to_auto_without_changing_wire_prefix() {
+    let provider = scripted_tool_turns(&[
+        ("write_file", json!({"path":"one","content":"first"})),
+        ("write_file", json!({"path":"two","content":"second"})),
+        ("list_dir", json!({})),
+    ]);
+    let ws = SpyWorkspace::new(InMemoryWorkspace::new(
+        WorkspaceState::Unmanaged,
+        ExecutionMode::Shadow,
+    ));
+    let commits = ws.commit_proposal_calls.clone();
+    let stages = ws.stage_governance_calls.clone();
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Shadow, WorkspaceState::Unmanaged),
+        provider.clone(),
+        Box::new(ws),
+        Arc::new(EphemeralStore::new()),
+        None,
+        DriverConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+    for (i, mode) in [
+        ExecutionMode::Shadow,
+        ExecutionMode::Auto,
+        ExecutionMode::ReadOnly,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session.send(UiCommand::SetMode { mode }).await.unwrap();
+        recv_until(&mut session, |ev| matches!(ev, UiEvent::ModeChanged { .. })).await;
+        if i == 1 {
+            assert_eq!(commits.load(Ordering::SeqCst), 0);
+        }
+        session
+            .send(UiCommand::SubmitPrompt {
+                prompt: format!("turn {i}"),
+            })
+            .await
+            .unwrap();
+        let ev = recv_until(&mut session, |e| matches!(e, UiEvent::TurnFinished { .. })).await;
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e,UiEvent::ToolFinished{result,..} if result.ok)),
+            "{ev:?}"
+        );
+        assert_eq!(stages.load(Ordering::SeqCst), usize::from(i > 0));
+        assert_eq!(commits.load(Ordering::SeqCst), usize::from(i > 0));
+    }
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 6);
+    assert!(!reqs[0].tools.is_empty());
+    for req in &reqs[1..] {
+        assert_eq!(req.tools, reqs[0].tools);
+        assert_eq!(req.messages.first(), reqs[0].messages.first());
+    }
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_grant_and_direct_probe_consent_have_distinct_lifetimes() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probes = calls.clone();
+    let mut ws = InMemoryWorkspace::new(WorkspaceState::Governed, ExecutionMode::Ask);
+    ws.set_trust_law(false);
+    ws.set_probe_handler(move |_| {
+        probes.fetch_add(1, Ordering::SeqCst);
+        Ok((0, vec![]))
+    });
+    let provider = scripted_tool_turns(&[
+        ("check_invariants", json!({})),
+        ("check_invariants", json!({})),
+        ("check_invariants", json!({})),
+        ("run_command", json!({"command":"true"})),
+    ]);
+    let driver = EngineDriver::with_adapters(
+        test_policy(ExecutionMode::Ask, WorkspaceState::Governed),
+        provider,
+        Box::new(ws),
+        Arc::new(EphemeralStore::new()),
+        None,
+        DriverConfig {
+            approve_commands: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut session = SessionDriver::start(driver);
+    assert!(fetch_status(&mut session).await.session_commands_approved);
+    let mut declined = None;
+    for i in 0..3 {
+        session
+            .send(UiCommand::SubmitPrompt {
+                prompt: format!("check {i}"),
+            })
+            .await
+            .unwrap();
+        if i < 2 {
+            let events = recv_until(&mut session, |ev| {
+                matches!(ev, UiEvent::LawApprovalRequested(_))
+            })
+            .await;
+            let Some(UiEvent::LawApprovalRequested(view)) = events.last() else {
+                unreachable!()
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if let Some(stale) = declined {
+                assert_ne!(view.confirm_id, stale);
+                session
+                    .send(UiCommand::LawApprovalDecision {
+                        confirm_id: stale,
+                        approved: true,
+                    })
+                    .await
+                    .unwrap();
+                fetch_status(&mut session).await;
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            }
+            declined = Some(view.confirm_id);
+            session
+                .send(UiCommand::LawApprovalDecision {
+                    confirm_id: view.confirm_id,
+                    approved: i == 1,
+                })
+                .await
+                .unwrap();
+        }
+        let ev = recv_until(&mut session, |ev| {
+            matches!(ev, UiEvent::TurnFinished { .. })
+        })
+        .await;
+        assert!(!ev.iter().any(|ev| matches!(
+            ev,
+            UiEvent::ProposalApprovalRequested(_) | UiEvent::LawApprovalRequested(_)
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), i);
+    }
+    session
+        .send(UiCommand::RevokeCommandApproval)
+        .await
+        .unwrap();
+    recv_until(
+        &mut session,
+        |ev| matches!(ev,UiEvent::StatusUpdated(snapshot) if !snapshot.session_commands_approved),
+    )
+    .await;
+    session
+        .send(UiCommand::SubmitPrompt {
+            prompt: "run".into(),
+        })
+        .await
+        .unwrap();
+    recv_until(&mut session, |ev| {
+        matches!(ev, UiEvent::CommandApprovalRequested(_))
+    })
+    .await;
+    session.cancel();
+    session.shutdown().await.unwrap();
+}

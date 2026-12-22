@@ -105,6 +105,11 @@ const SLASH_COMMANDS: &[SlashDef] = &[
         description: "Switch workspace execution mode",
     },
     SlashDef {
+        name: "/permissions",
+        usage: "/permissions [revoke]",
+        description: "Inspect or revoke session command approval",
+    },
+    SlashDef {
         name: "/sandbox",
         usage: "/sandbox [confined|networked|host]",
         description: "Inspect or switch actor command sandbox tier",
@@ -228,6 +233,7 @@ pub struct TuiApp {
     pub transcript: TranscriptState,
     pub composer: Composer,
     pub active_modal: Option<ActiveModal>,
+    visible_decision: Option<(u16, u16)>,
     pub overlay: Option<Overlay>,
     pub completion: Option<CompletionPopup>,
     pub mouse_enabled: bool,
@@ -258,6 +264,7 @@ impl TuiApp {
             transcript: TranscriptState::new(show_thinking, expand_tools),
             composer: Composer::new(),
             active_modal: None,
+            visible_decision: None,
             overlay: None,
             completion: None,
             mouse_enabled,
@@ -399,6 +406,7 @@ impl TuiApp {
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::CommandApprovalRequested(req) => {
+                self.visible_decision = None;
                 self.active_modal = Some(ActiveModal::CommandApproval(Box::new(
                     CommandApprovalModal::new(req),
                 )));
@@ -416,7 +424,13 @@ impl TuiApp {
                 self.transcript.finish_tool_call(
                     turn_id,
                     &call_id,
-                    result.ok,
+                    if result.ok {
+                        len_core::ToolStatus::Succeeded
+                    } else if result.error_code.as_deref() == Some("approval_denied") {
+                        len_core::ToolStatus::Rejected
+                    } else {
+                        len_core::ToolStatus::Failed
+                    },
                     result.preview,
                     Some(result.output_for_api),
                     duration_ms,
@@ -424,13 +438,15 @@ impl TuiApp {
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::LawApprovalRequested(view) => {
+                self.visible_decision = None;
                 self.active_modal = Some(ActiveModal::LawAuth(Box::new(LawAuthModal::new(view))));
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::ProposalApprovalRequested(view) => {
-                self.active_modal = Some(ActiveModal::Approval(Box::new(ApprovalWorkspace::new(
-                    view,
-                ))));
+                self.visible_decision = None;
+                let mut ws = ApprovalWorkspace::new(view);
+                ws.governed = self.status.workspace_state.is_governed();
+                self.active_modal = Some(ActiveModal::Approval(Box::new(ws)));
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::ProposalCommitted {
@@ -466,6 +482,7 @@ impl TuiApp {
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::AmendStaged(staged) => {
+                self.visible_decision = None;
                 self.active_modal = Some(ActiveModal::AmendConfirm(Box::new(
                     AmendConfirmModal::new(staged),
                 )));
@@ -481,6 +498,7 @@ impl TuiApp {
                 (RedrawUrgency::Immediate, Vec::new())
             }
             UiEvent::RevertApprovalRequested(view) => {
+                self.visible_decision = None;
                 self.active_modal = Some(ActiveModal::RevertConfirm(Box::new(
                     RevertConfirmModal::new(view),
                 )));
@@ -786,13 +804,44 @@ impl TuiApp {
 
         // Active modal gets priority after global escape/ctrl+c
         if let Some(modal) = &mut self.active_modal {
+            // A resize, a new question or a second confirmation must be painted
+            // before a fresh key can accept it. Esc and Ctrl+C remain available.
+            if term_size.0 < 40 || term_size.1 < 10 || self.visible_decision != Some(term_size) {
+                self.visible_decision = None;
+                return Vec::new();
+            }
+            if key.kind != KeyEventKind::Press
+                && !matches!(
+                    key.code,
+                    KeyCode::Down
+                        | KeyCode::Up
+                        | KeyCode::PageDown
+                        | KeyCode::PageUp
+                        | KeyCode::Char('j' | 'k')
+                )
+            {
+                return Vec::new();
+            }
             let action = match modal {
                 ActiveModal::Approval(ws) => {
-                    ws.handle_key(key, term_size.0 >= approval::WIDE_APPROVAL_MIN_WIDTH)
+                    let armed = ws.confirm_arm.is_some();
+                    let action =
+                        ws.handle_key(key, term_size.0 >= approval::WIDE_APPROVAL_MIN_WIDTH);
+                    if armed != ws.confirm_arm.is_some() {
+                        self.visible_decision = None;
+                    }
+                    action
                 }
                 ActiveModal::LawAuth(m) => m.handle_key(key),
                 ActiveModal::CommandApproval(m) => m.handle_key(key),
-                ActiveModal::AmendConfirm(m) => m.handle_key(key),
+                ActiveModal::AmendConfirm(m) => {
+                    let editing = m.editing_message;
+                    let action = m.handle_key(key);
+                    if editing != m.editing_message {
+                        self.visible_decision = None;
+                    }
+                    action
+                }
                 ActiveModal::RevertConfirm(m) => m.handle_key(key),
             };
             return self.translate_modal_action(action);
@@ -854,6 +903,10 @@ impl TuiApp {
         };
         let page_step = isize::try_from(scroll_area.height.saturating_sub(2).max(1)).unwrap_or(10);
         match key.code {
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.transcript.toggle_tools();
+                return Vec::new();
+            }
             KeyCode::PageUp => {
                 self.transcript
                     .scroll_lines(-page_step, scroll_area, &self.theme);
@@ -1502,6 +1555,19 @@ impl TuiApp {
                     Vec::new()
                 }
             },
+            "permissions" => {
+                let notice = match (self.status.execution_mode, arg) {
+                    (_, other) if !matches!(other, "" | "revoke") => "Use /permissions [revoke]".to_string(),
+                    (ExecutionMode::Ask, "revoke") if self.is_busy() => "Wait until idle to revoke command approval.".to_string(),
+                    (ExecutionMode::Ask, "revoke") => return vec![TuiAction::SendCommand(UiCommand::RevokeCommandApproval)],
+                    (ExecutionMode::Ask, _) if self.status.session_commands_approved => "Commands allowed this session. /permissions revoke restores prompts. Project checks and live changes need separate approval.".to_string(),
+                    (ExecutionMode::Ask, _) => "Ask prompts for commands. No session approval.".to_string(),
+                    (ExecutionMode::ReadOnly, _) => "Read-only disables commands. Use /mode ask for prompts.".to_string(),
+                    (mode, _) => format!("{} runs commands automatically. Use /mode ask for prompts.",mode.as_str()),
+                };
+                self.transcript.push_notice(&notice, false);
+                Vec::new()
+            }
             "sessions" => {
                 let mut ov = SessionsOverlay {
                     loading: true,
@@ -1664,12 +1730,32 @@ impl TuiApp {
     /// Render complete TUI frame (adaptive down to `40x12`, full approval canvas when active).
     pub fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.visible_decision = None;
+        if self.active_modal.is_some() {
+            if area.width < 40 || area.height < 10 {
+                frame.render_widget(
+                    Paragraph::new("Resize to 40×10 for review. Esc cancels.")
+                        .wrap(Wrap { trim: true })
+                        .style(self.theme.notice),
+                    area,
+                );
+                return;
+            }
+            self.visible_decision = Some((area.width, area.height));
+        }
         if area.width < 10 || area.height < 5 {
             return;
         }
 
+        // Leave policy visible above every decision whenever there is room.
+        let mut decision_area = area;
+        if self.active_modal.is_some() && area.height > 10 {
+            decision_area.y += 1;
+            decision_area.height -= 1;
+        }
         if let Some(ActiveModal::Approval(ws)) = &self.active_modal {
-            ws.render(frame, area, &self.theme, &mut self.transcript);
+            self.render_masthead(frame, Rect::new(area.x, area.y, area.width, 1));
+            ws.render(frame, decision_area, &self.theme, &mut self.transcript);
             return;
         }
 
@@ -1683,7 +1769,7 @@ impl TuiApp {
             .clamp(1, max_composer_lines) as u16;
         let composer_h = composer_inner_h + 2;
         let header_h = if area.height <= 12 { 1 } else { 2 };
-        let footer_h = if area.height <= 12 { 1 } else { 2 };
+        let footer_h = if area.height < 10 { 1 } else { 2 };
 
         let chunks = Layout::vertical([
             Constraint::Length(header_h),
@@ -1721,10 +1807,10 @@ impl TuiApp {
         if let Some(modal) = &self.active_modal {
             match modal {
                 ActiveModal::Approval(_) => {}
-                ActiveModal::LawAuth(m) => m.render(frame, area, &self.theme),
-                ActiveModal::CommandApproval(m) => m.render(frame, area, &self.theme),
-                ActiveModal::AmendConfirm(m) => m.render(frame, area, &self.theme),
-                ActiveModal::RevertConfirm(m) => m.render(frame, area, &self.theme),
+                ActiveModal::LawAuth(m) => m.render(frame, decision_area, &self.theme),
+                ActiveModal::CommandApproval(m) => m.render(frame, decision_area, &self.theme),
+                ActiveModal::AmendConfirm(m) => m.render(frame, decision_area, &self.theme),
+                ActiveModal::RevertConfirm(m) => m.render(frame, decision_area, &self.theme),
             }
         }
     }
@@ -1778,47 +1864,54 @@ impl TuiApp {
             ExecutionMode::Auto => self.theme.mode_auto,
         };
 
-        let conn_span = if self.status.server_online {
-            let m = self
-                .status
-                .model
-                .as_deref()
-                .map(sanitize_visible_single_line)
-                .unwrap_or_else(|| "auto".to_string());
-            Span::styled(format!(" ● {m} "), self.theme.badge_online)
-        } else {
-            Span::styled(" ○ Offline ", self.theme.badge_offline)
-        };
-
         let sandbox_span = match self.status.actor_sandbox_mode {
-            ActorSandboxMode::Confined => Span::styled(" [confined] ", self.theme.header_meta),
-            ActorSandboxMode::Networked => Span::styled(" [networked] ", self.theme.notice),
-            ActorSandboxMode::Host => Span::styled(" [HOST] ", self.theme.danger_badge),
+            ActorSandboxMode::Confined => Span::styled(" [confined]", self.theme.assistant_body),
+            ActorSandboxMode::Networked => Span::styled(" [networked]", self.theme.notice),
+            ActorSandboxMode::Host => Span::styled(" [HOST]", self.theme.danger_badge),
         };
-
         let mut row1 = vec![
             Span::styled(" len ", self.theme.header_title),
-            conn_span,
             Span::styled(
-                format!(" [{}] ", self.status.execution_mode.as_str()),
+                format!("[{}]", self.status.execution_mode.as_str()),
                 mode_style,
             ),
             sandbox_span,
-            Span::styled(format!(" [{ws_badge}] "), ws_style),
         ];
-        if area.width >= 60 {
-            row1.push(Span::styled(format!(" {ws_name} "), self.theme.header_meta));
-        }
-        if let Some(sh) = &self.status.active_shadow
-            && sh.changed_files > 0
-        {
-            row1.push(Span::styled(
-                format!(" ● shadow: {} files ", sh.changed_files),
-                self.theme.badge_shadow,
-            ));
-        }
         if self.status.amend_mode {
-            row1.push(Span::styled(" [AMEND] ", self.theme.badge_amend));
+            row1.push(Span::styled(" [AMEND]", self.theme.badge_amend));
+        }
+        if (area.height >= 2 || self.active_modal.is_some()) && area.width >= 60 {
+            if !self.status.server_online {
+                row1.push(Span::styled(" Offline", self.theme.badge_offline));
+            }
+            row1.push(Span::styled(format!("  {ws_badge}"), ws_style));
+            let remaining =
+                usize::from(area.width).saturating_sub(row1.iter().map(Span::width).sum());
+            if remaining > 6 {
+                let model = self.status.server_online.then(|| {
+                    sanitize_visible_single_line(self.status.model.as_deref().unwrap_or("auto"))
+                });
+                let name_width = if model.is_some() {
+                    remaining / 2
+                } else {
+                    remaining
+                };
+                row1.push(Span::styled(
+                    format!("  {}", transcript::truncate_cols(&ws_name, name_width - 2)),
+                    self.theme.header_meta,
+                ));
+                if let Some(model) = model {
+                    let free =
+                        usize::from(area.width).saturating_sub(row1.iter().map(Span::width).sum());
+                    row1.push(Span::styled(
+                        format!(
+                            " · {}",
+                            transcript::truncate_cols(&model, free.saturating_sub(3))
+                        ),
+                        self.theme.badge_online,
+                    ));
+                }
+            }
         }
 
         let mut lines = vec![Line::from(row1)];
@@ -1851,7 +1944,9 @@ impl TuiApp {
             } else {
                 0
             };
-            let row2 = if !self.status.server_online {
+            let row2 = if area.width < 60 {
+                format!(" {phase_str} · ctx {pct}%")
+            } else if !self.status.server_online {
                 format!(
                     " {phase_str} · ctx {}/{} ({pct}%) · offline: start local server or /reconnect",
                     self.status.estimated_prompt_tokens, self.status.effective_budget
@@ -1924,24 +2019,65 @@ impl TuiApp {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let compact = area.width < 60 || frame.area().height <= 12;
         let mut lines = Vec::new();
-        if let Some((msg, ts)) = &self.last_status_flash
+        let mut state = Vec::new();
+        if compact {
+            if !self.status.server_online {
+                state.push(Span::styled(" Offline", self.theme.badge_offline));
+            }
+            state.push(Span::styled(
+                match self.status.workspace_state {
+                    WorkspaceState::GovernedUninitialized => " Gov(uninit)".to_string(),
+                    state => format!(" {}", state.as_str()),
+                },
+                self.theme.assistant_body,
+            ));
+        }
+        if let Some(sh) = &self.status.active_shadow
+            && sh.changed_files > 0
+        {
+            state.push(Span::styled(
+                format!(" W′ {}", sh.changed_files),
+                self.theme.badge_shadow,
+            ));
+        }
+        if self.status.session_commands_approved {
+            state.push(Span::styled(
+                if compact {
+                    " Cmd:session"
+                } else {
+                    " Commands allowed this session · /permissions revoke"
+                },
+                self.theme.notice,
+            ));
+        }
+        if !state.is_empty() {
+            lines.push(Line::from(state));
+        }
+        let hint = if self.transcript.scroll_anchor != transcript::ScrollAnchor::Bottom {
+            " Ctrl+End latest · Ctrl+T tool output".to_string()
+        } else if let Some((msg, ts)) = &self.last_status_flash
             && ts.elapsed() < Duration::from_secs(6)
         {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", sanitize_visible_single_line(msg)),
-                self.theme.notice,
-            )));
+            format!(" {}", sanitize_visible_single_line(msg))
+        } else if compact {
+            format!(
+                " {} · Ctrl+T tools · Esc cancel",
+                if self.is_busy() {
+                    "Working"
+                } else {
+                    "Enter send"
+                }
+            )
         } else {
-            let mouse_label = if self.mouse_enabled { "on" } else { "off" };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    " Enter send · Ctrl+J/Alt+Enter/\\ newline · Ctrl+E $EDITOR · Ctrl+P $PAGER · Alt+M mouse:{mouse_label} · Esc cancel"
-                ),
-                self.theme.footer_hint,
-            )));
-        }
-        if area.height >= 2 {
+            format!(
+                " Enter send · Ctrl+T tools · Ctrl+J newline · Esc cancel · /help · Alt+M mouse:{}",
+                if self.mouse_enabled { "on" } else { "off" }
+            )
+        };
+        lines.push(Line::from(Span::styled(hint, self.theme.footer_hint)));
+        if area.height >= 2 && lines.len() < 2 {
             let mut timing_parts = Vec::new();
             if let Some(ref t) = self.last_timings {
                 if let Some(tps) = t.predicted_per_second {
@@ -2046,7 +2182,8 @@ impl TuiApp {
             Line::from(" Ctrl+J / Alt+Enter  Insert newline (also Shift+Enter or \\+Enter)"),
             Line::from(" Ctrl+E / Ctrl+P     Open $EDITOR on draft / $PAGER on transcript"),
             Line::from(" Alt+M               Toggle mouse capture (never ?1003h)"),
-            Line::from(" PageUp / PageDown   Scroll transcript"),
+            Line::from(" Ctrl+T              Toggle tool output"),
+            Line::from(" PageUp / PageDown   Scroll transcript · Ctrl+End latest"),
             Line::from(
                 " Esc                 Dismiss popup -> input -> overlay/modal -> selection -> cancel",
             ),
@@ -2473,7 +2610,7 @@ pub async fn run_tui(
                         let size = terminal
                             .size()
                             .map(|s| (s.width, s.height))
-                            .unwrap_or((80, 24));
+                            .unwrap_or((0, 0));
                         let mut pending_actions = dispatch_term_event(&mut app, ev, size);
                         scheduler.request(RedrawUrgency::Immediate);
 
@@ -2599,7 +2736,11 @@ fn dispatch_term_event(app: &mut TuiApp, ev: Event, size: (u16, u16)) -> Vec<Tui
         Event::Key(key) => app.handle_key(key, size),
         Event::Mouse(mouse) => app.handle_mouse(mouse, size),
         Event::Paste(raw) => app.handle_paste(&raw),
-        Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => Vec::new(),
+        Event::Resize(_, _) => {
+            app.visible_decision = None;
+            Vec::new()
+        }
+        Event::FocusGained | Event::FocusLost => Vec::new(),
     }
 }
 
@@ -2703,6 +2844,9 @@ pub(crate) fn render_app_to_string(app: &mut TuiApp, width: u16, height: u16) ->
 }
 
 #[cfg(test)]
+mod phase_two_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{CommandApprovalRequest, LawAuthView, ProposalView, RevertView};
@@ -2713,6 +2857,7 @@ mod tests {
 
     fn sample_status(online: bool) -> StatusSnapshot {
         StatusSnapshot {
+            session_commands_approved: false,
             session_id: "01JTESTSESSION000000000001".to_string(),
             session_seq: 1,
             phase: EnginePhase::Idle,
@@ -2742,7 +2887,7 @@ mod tests {
         }
     }
 
-    fn make_app(online: bool) -> TuiApp {
+    pub(super) fn make_app(online: bool) -> TuiApp {
         TuiApp::new(
             sample_status(online),
             Theme::build(ColorDepth::TrueColor, ThemePolarity::Dark),
@@ -2952,6 +3097,7 @@ mod tests {
     fn amend_pre_probe_modal_law_modal_and_command_modal_render_and_dispatch() {
         let mut app = make_app(true);
         app.handle_ui_event(UiEvent::AmendStaged(crate::workspace::AmendStageOutput {
+            review: None,
             proposal_id: ProposalId::new(7),
             law_toml_content: "[law]\nprotect = [\"LAW.md\"]\n".to_string(),
             protected_diff_preview: "+new line\n".to_string(),
@@ -3011,6 +3157,7 @@ mod tests {
             formatted_summary: "summary".to_string(),
             detail: None,
         }));
+        render_app_to_string(&mut app, 90, 24);
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Char('n')), (90, 24)),
             vec![TuiAction::SendCommand(UiCommand::LawApprovalDecision {
@@ -3026,6 +3173,7 @@ mod tests {
             preview: "revert".to_string(),
             detail: None,
         }));
+        render_app_to_string(&mut app, 90, 24);
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Char('y')), (90, 24)),
             vec![TuiAction::SendCommand(UiCommand::RevertDecision {
@@ -3210,7 +3358,7 @@ mod tests {
         app.transcript.finish_tool_call(
             tid,
             "call_1",
-            true,
+            len_core::ToolStatus::Succeeded,
             Some("ok".to_string()),
             Some("\x1b[32mgreen-out\x1b[0m".to_string()),
             4,
@@ -3466,6 +3614,7 @@ mod tests {
     fn amend_confirm_modal_m_then_esc_exits_editing_without_cancelling_modal() {
         let mut app = make_app(true);
         app.handle_ui_event(UiEvent::AmendStaged(crate::workspace::AmendStageOutput {
+            review: None,
             proposal_id: ProposalId::new(11),
             law_toml_content: "[law]\nprotect = [\"LAW.md\"]\n".to_string(),
             protected_diff_preview: "+x\n".to_string(),
@@ -3482,6 +3631,7 @@ mod tests {
             delta_count: 1,
         }));
 
+        render_app_to_string(&mut app, 100, 30);
         // Enter commit-message edit mode with 'm' and append text
         assert!(
             app.handle_key(KeyEvent::from(KeyCode::Char('m')), (100, 30))
@@ -3491,6 +3641,7 @@ mod tests {
             app.active_modal,
             Some(ActiveModal::AmendConfirm(ref m)) if m.editing_message
         ));
+        render_app_to_string(&mut app, 100, 30);
         assert!(
             app.handle_key(KeyEvent::from(KeyCode::Char('!')), (100, 30))
                 .is_empty()
@@ -3751,6 +3902,7 @@ mod tests {
 
         // 2. AmendConfirm edits message only when editing_message == true.
         let mut am = AmendConfirmModal::new(crate::workspace::AmendStageOutput {
+            review: None,
             proposal_id: ProposalId::new(2),
             law_toml_content: String::new(),
             protected_diff_preview: String::new(),

@@ -1319,7 +1319,16 @@ fn read_blob_capped(
         BlobSource::Dir(d) => d.read_file_capped(rel, MAX_DIFF_FILE_BYTES),
         BlobSource::Cas(c) => c.read_file_capped(sha256, MAX_DIFF_FILE_BYTES),
     };
-    res.map(|(opt, _)| opt).map_err(map_lenrek_error)
+    let (bytes, _) = res.map_err(map_lenrek_error)?;
+    if matches!(src, BlobSource::Cas(_))
+        && let Some(content) = &bytes
+        && lenrek::kernel::hash_blob(content) != sha256
+    {
+        return Err(WorkspaceError::LiveDiverged(
+            "preview object changed".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn format_delta_summary(

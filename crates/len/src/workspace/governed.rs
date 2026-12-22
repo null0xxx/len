@@ -17,33 +17,33 @@ use len_core::{
     ActorSandboxMode, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
 };
 use lenrek::fs::{
-    BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, UnignoredPutMode, lock_shared_existing,
-    materialize_tree_nosync, preflight_delta_disk,
+    BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, UnignoredPutMode, materialize_tree_nosync,
 };
 use lenrek::kernel::{
     AdmittedStep, AuthorizedLaw, CONFIG_FILE, CollapseMode, Delta, DeltaEntry, Entry, LawConfig,
-    LawSpec, LenrekError, Metrics, ProofNode, STORE_DIR, StepKind, Tree, VerifiedBaseline,
-    WorldOutcome, admit_law_step, admit_world_step, authorize_law_amend, authorize_world_law,
-    check_law_orthogonality, check_world_orthogonality, diff, hash_blob, hash_law, hash_world,
-    invert, is_ignored, is_protected, matches_prefix, project, reject_actor_newly_unignored,
-    verify_newly_unignored_sources,
+    LawSpec, LenrekError, Metrics, STORE_DIR, StepKind, Tree, VerifiedBaseline, WorldEligibility,
+    WorldOutcome, admit_law_step, admit_world_step, assess_world_step, authorize_law_amend,
+    authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
+    hash_law, hash_world, is_ignored, is_protected, matches_prefix, project,
+    reject_actor_newly_unignored, verify_newly_unignored_sources,
 };
 use lenrek::sandbox::{TempDirGuard, new_run_tmp, new_work_shadow};
 use lenrek::store::{
-    commit_admitted, load_verified_baseline, load_verified_snapshot, parse_law_toml, revert_head,
+    RevertOutcome, commit_admitted, load_verified_baseline, parse_law_toml, plan_revert,
+    revert_expected,
 };
 use serde_json::{Value, json};
 
 use super::actor::{ActorCommandRunner, LenrekActorRunner};
 use super::tools::{
     ActorRunTarget, apply_delta_safe, build_actor_command_request, build_unified_diff_preview,
-    build_unified_diff_preview_with, clean_denied_paths_in_shadow, compute_tree_fingerprint,
-    confined_output_to_tool_result, delete_file_safe, edit_file_safe_parsed, format_delta_summary,
-    format_shadow_diff_result, glob_safe, grep_safe_with_limit, list_dir_safe_with_limit,
-    no_active_shadow_diff_result, parse_edit_args, parse_run_command_preflight,
-    probe_outcomes_to_preview, probe_safe_dir_file_meta, read_file_safe_with_limit,
-    resolve_run_command_approval_and_timeout, restore_tree_from_checkpoint, run_probes_confined,
-    select_stage_location, store_checkpoint_blobs, write_file_safe,
+    clean_denied_paths_in_shadow, compute_tree_fingerprint, confined_output_to_tool_result,
+    delete_file_safe, edit_file_safe_parsed, format_delta_summary, format_shadow_diff_result,
+    glob_safe, grep_safe_with_limit, list_dir_safe_with_limit, no_active_shadow_diff_result,
+    parse_edit_args, parse_run_command_preflight, probe_outcomes_to_preview,
+    probe_safe_dir_file_meta, read_file_safe_with_limit, resolve_run_command_approval_and_timeout,
+    restore_tree_from_checkpoint, run_probes_confined, select_stage_location,
+    store_checkpoint_blobs, write_file_safe,
 };
 use super::{
     AmendStageOutput, CommitOutcome, InvariantPreview, LawAuthPreview, ReadSet,
@@ -87,12 +87,12 @@ struct StagedWorldProposal {
     baseline: VerifiedBaseline,
     u2: Tree,
     metrics: Metrics,
-    energy_before: u64,
-    energy_after: u64,
+    eligibility: Option<WorldEligibility>,
     changed_files: usize,
 }
 
 struct StagedAmendProposal {
+    review: super::AmendReview,
     id: ProposalId,
     base: VerifiedBaseline,
     cfg2_hash: String,
@@ -683,25 +683,17 @@ impl GovernedWorkspace {
         let e_before = base.head().after.energy;
         let e_after = rep.metrics.energy;
 
-        let dry_check = admit_world_step(
-            &base,
-            &u2,
-            &auth,
-            rep.metrics.clone(),
-            CollapseMode::Never,
-            || Ok(false),
-            None,
-        );
-        let (admissible, admissibility_error) = match dry_check {
-            Ok(WorldOutcome::DryRun { .. }) => (true, None),
-            Ok(WorldOutcome::Admitted(_)) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
-        };
-
-        let needs_confirm = match self.config.execution_mode {
-            ExecutionMode::Ask | ExecutionMode::Shadow | ExecutionMode::ReadOnly => true,
-            ExecutionMode::Auto => !admissible || (e_before == 0 && e_after == 0),
-        };
+        let (eligibility, admissibility_error) =
+            match assess_world_step(&base, &u2, &auth, &rep.metrics) {
+                Ok(kind) => (Some(kind), None),
+                Err(LenrekError::Rejected(reason)) => {
+                    (None, Some(LenrekError::Rejected(reason).to_string()))
+                }
+                Err(other) => return Err(map_lenrek_error(other)),
+            };
+        let admissible = eligibility.is_some();
+        let needs_confirm = self.config.execution_mode != ExecutionMode::Auto
+            || eligibility != Some(WorldEligibility::StrictImprovement);
 
         let pid = ProposalId::new(self.next_proposal_id);
         self.next_proposal_id += 1;
@@ -719,8 +711,7 @@ impl GovernedWorkspace {
             baseline: base,
             u2,
             metrics: rep.metrics,
-            energy_before: e_before,
-            energy_after: e_after,
+            eligibility,
             changed_files,
         });
 
@@ -768,6 +759,7 @@ impl GovernedWorkspace {
     fn exec_check_invariants_impl(
         &mut self,
         ctx: &ToolContext<'_>,
+        consent: Option<&LawAuthPreview>,
     ) -> Result<ToolResult, WorkspaceError> {
         if self.config.execution_mode == ExecutionMode::ReadOnly {
             return Err(WorkspaceError::ReadOnlyMode);
@@ -781,6 +773,25 @@ impl GovernedWorkspace {
             return Err(WorkspaceError::CasConflict(
                 "repository HEAD changed since shadow creation".to_string(),
             ));
+        }
+        if let Some(shown) = consent {
+            let current = self.build_law_auth_preview(
+                ready.base.law_hash(),
+                ready.base.world_hash(),
+                Some(&ready.base.head().node_hash),
+                &ready.live_law,
+            );
+            if shown != &current {
+                return Err(WorkspaceError::BaselineDrifted(
+                    "project changed during check authorization".into(),
+                ));
+            }
+            self.auth_cache = Some(CachedAuth {
+                law_hash: ready.base.law_hash().to_string(),
+                cfg_sha256: ready.cfg_sha.clone(),
+                auth: authorize_world_law(&ready.base, &ready.live_law, true)
+                    .map_err(map_lenrek_error)?,
+            });
         }
         let auth = self.get_or_mint_auth(&ready.base, &ready.live_law, &ready.cfg_sha)?;
         let has_store = self.config.execution_mode != ExecutionMode::Shadow;
@@ -1154,13 +1165,27 @@ impl Workspace for GovernedWorkspace {
             "write_file" => self.exec_write_file_impl(&args, ctx.turn_id),
             "edit_file" => self.exec_edit_file_impl(&args, ctx.turn_id),
             "delete_file" => self.exec_delete_file_impl(&args, ctx.turn_id),
-            "check_invariants" => self.exec_check_invariants_impl(ctx),
+            "check_invariants" => self.exec_check_invariants_impl(ctx, None),
             "run_command" => self.exec_run_command_impl(&args, ctx),
             other => Err(WorkspaceError::InvalidArguments(format!(
                 "unknown tool `{other}`"
             ))),
         };
         res.unwrap_or_else(|e| ToolResult::from_error(&e, self.active_shadow_id()))
+    }
+
+    fn check_invariants(
+        &mut self,
+        raw: &str,
+        ctx: &ToolContext<'_>,
+        consent: Option<&LawAuthPreview>,
+    ) -> Result<ToolResult, WorkspaceError> {
+        parse_tool_args(raw)?;
+        self.exec_check_invariants_impl(ctx, consent)
+    }
+
+    fn clear_law_authorization(&mut self) {
+        self.auth_cache = None;
     }
 
     fn rollback_turn(&mut self, turn_id: TurnId) -> Result<(), WorkspaceError> {
@@ -1407,18 +1432,11 @@ impl Workspace for GovernedWorkspace {
             .as_ref()
             .ok_or_else(|| WorkspaceError::Rejected("no active shadow".to_string()))?;
 
-        let collapse_mode = match self.config.execution_mode {
-            ExecutionMode::Auto => {
-                if staged.energy_after < staged.energy_before {
-                    CollapseMode::Auto
-                } else {
-                    // On 0 -> 0 (or non-decreasing), human Confirmation::ZeroToZero was required
-                    // prior to CommitProposal; `Ask` + `|| Ok(true)` records Confirmation::ZeroToZero.
-                    CollapseMode::Ask
-                }
-            }
-            ExecutionMode::Ask => CollapseMode::Ask,
-            ExecutionMode::Shadow | ExecutionMode::ReadOnly => CollapseMode::Never,
+        let collapse_mode = match (self.config.execution_mode, staged.eligibility) {
+            (_, None) => return Err(WorkspaceError::Rejected("inadmissible WorldStep".into())),
+            (ExecutionMode::Auto, Some(WorldEligibility::StrictImprovement)) => CollapseMode::Auto,
+            (ExecutionMode::Auto | ExecutionMode::Ask, _) => CollapseMode::Ask,
+            (ExecutionMode::ReadOnly | ExecutionMode::Shadow, _) => CollapseMode::Never,
         };
 
         let outcome = admit_world_step(
@@ -1534,12 +1552,21 @@ impl Workspace for GovernedWorkspace {
         if !self.amend_mode {
             return Err(WorkspaceError::Rejected("not in /amend mode".to_string()));
         }
+        self.staged_amend = None;
         let ready = self.require_ready_governed()?;
         let sh = self
             .active_shadow
             .as_ref()
             .ok_or_else(|| WorkspaceError::Rejected("no /amend edits in shadow".to_string()))?;
 
+        if ready.base.head().node_hash != sh.base_head_hash
+            || ready.base.world_hash() != sh.base_world_hash
+            || ready.base.law_hash() != sh.base_law_hash
+        {
+            return Err(WorkspaceError::BaselineDrifted(
+                "shadow predates current HEAD".into(),
+            ));
+        }
         let cfg2_bytes = sh
             .dir
             .read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)
@@ -1596,21 +1623,14 @@ impl Workspace for GovernedWorkspace {
             hash_world(&w2_t).map_err(map_lenrek_error)?,
             hash_law(&p2_t).map_err(map_lenrek_error)?,
         );
-        let ws_src = BlobSource::Dir(&ready.ws_dir);
-        let sh_src = BlobSource::Dir(&sh.dir);
-        let (protected_diff_preview, _) = build_unified_diff_preview_with(
-            &delta,
-            &BlobSource::Cas(&ready.objs),
-            |p| {
-                if newly_unignored.contains_key(p) {
-                    &ws_src
-                } else {
-                    &sh_src
-                }
-            },
-            Some(&ready.base.law().law),
-            Some(&spec2.law),
+        let review = super::AmendReview::prepare(
+            &ready.ws_dir,
+            &sh.dir,
+            &newly_unignored,
+            (ready.base.tree(), &ready.base.law().law),
+            (&u2, &spec2.law),
         )?;
+        let protected_diff_preview = review.index();
         let law_preview =
             self.build_law_auth_preview(&l2_h, &w2_h, Some(&ready.base.head().node_hash), &spec2);
         let delta_count = delta.len();
@@ -1618,6 +1638,7 @@ impl Workspace for GovernedWorkspace {
         self.next_proposal_id += 1;
 
         self.staged_amend = Some(StagedAmendProposal {
+            review: review.clone(),
             id: pid,
             base: ready.base,
             cfg2_hash,
@@ -1628,6 +1649,7 @@ impl Workspace for GovernedWorkspace {
         });
 
         Ok(AmendStageOutput {
+            review: Some(review),
             proposal_id: pid,
             law_toml_content: cfg2_str.to_string(),
             protected_diff_preview,
@@ -1651,34 +1673,21 @@ impl Workspace for GovernedWorkspace {
                 "commit_amend forbidden in shadow mode".to_string(),
             ));
         }
-        let (auth, exp_head, exp_world, exp_law_hash, exp_law_cfg) = {
-            let staged = self
-                .staged_amend
-                .as_ref()
-                .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
-            if staged.id != proposal_id {
-                return Err(WorkspaceError::ProposalNotFound(proposal_id));
-            }
-            if !approved {
-                return Err(WorkspaceError::LawAuthDeclined(
-                    "user declined /amend confirmation".to_string(),
-                ));
-            }
-            // Authorize strictly AFTER user confirmation, then re-verify baseline & candidate invariants.
-            let auth = authorize_law_amend(&staged.spec2, true).map_err(map_lenrek_error)?;
-            (
-                auth,
-                staged.base.head().node_hash.clone(),
-                staged.base.world_hash().to_string(),
-                staged.base.law_hash().to_string(),
-                staged.base.law().clone(),
-            )
-        };
-        let ready = self.require_ready_governed()?;
         let staged = self
             .staged_amend
-            .as_ref()
+            .take_if(|p| p.id == proposal_id)
             .ok_or(WorkspaceError::ProposalNotFound(proposal_id))?;
+        if !approved {
+            return Err(WorkspaceError::LawAuthDeclined(
+                "user declined /amend confirmation".to_string(),
+            ));
+        }
+        staged.review.check()?;
+        let exp_head = staged.base.head().node_hash.clone();
+        let exp_world = staged.base.world_hash().to_string();
+        let exp_law_hash = staged.base.law_hash().to_string();
+        let exp_law_cfg = staged.base.law().clone();
+        let ready = self.require_ready_governed()?;
         if ready.base.head().node_hash != exp_head
             || ready.base.world_hash() != exp_world
             || ready.base.law_hash() != exp_law_hash
@@ -1730,6 +1739,9 @@ impl Workspace for GovernedWorkspace {
             ));
         }
 
+        // No authority exists until review, approval and fresh source checks agree.
+        let auth = authorize_law_amend(&staged.spec2, true).map_err(map_lenrek_error)?;
+
         if !staged.newly_unignored.is_empty() {
             materialize_tree_nosync(
                 &BlobSource::Dir(&ready.ws_dir),
@@ -1760,6 +1772,16 @@ impl Workspace for GovernedWorkspace {
             };
 
         let commit_res = (|| -> Result<AdmittedStep, WorkspaceError> {
+            if sh
+                .dir
+                .scan_tree(&staged.spec2.law)
+                .map_err(map_lenrek_error)?
+                != staged.u2
+            {
+                return Err(WorkspaceError::BaselineDrifted(
+                    "candidate changed before probes".into(),
+                ));
+            }
             let rep = run_probes_confined(
                 &self.canon_root,
                 &BlobSource::Dir(&sh.dir),
@@ -1821,58 +1843,15 @@ impl Workspace for GovernedWorkspace {
 
     fn stage_revert(&mut self) -> Result<RevertStageOutput, WorkspaceError> {
         self.ensure_governed_files_present()?;
-        let (ws_dir, objs, _nodes, _chain, verified) = load_verified_snapshot(&self.canon_root)
-            .map_err(|e| match e {
-                LenrekError::LiveDiverged { .. } | LenrekError::Tampered(_) => map_lenrek_error(e),
-                other => WorkspaceError::LiveDiverged(other.to_string()),
-            })?;
-        let store = ws_dir.open_subdir(STORE_DIR).map_err(map_lenrek_error)?;
-        let _shared = lock_shared_existing(&store, "LOCK").map_err(map_lenrek_error)?;
-        let base = verified.baseline();
-        let head: &ProofNode = base.head();
-        if head.kind == StepKind::Genesis {
-            return Err(WorkspaceError::Rejected(
-                "cannot revert Genesis node".to_string(),
-            ));
-        }
-
-        let inv = invert(&head.delta);
-        let prev_tree = lenrek::kernel::apply(base.tree(), &inv).map_err(map_lenrek_error)?;
-        let prev_law = if head.kind == StepKind::Law {
-            let Some(Entry::File { sha256, .. }) = prev_tree.get(CONFIG_FILE) else {
-                return Err(WorkspaceError::LiveDiverged(
-                    "missing parent lenrek.toml in proof chain".to_string(),
-                ));
-            };
-            let raw = objs
-                .read_file_bytes_limited(sha256, MAX_CONFIG_BYTES)
-                .map_err(map_lenrek_error)?;
-            let s = std::str::from_utf8(&raw).map_err(|_| {
-                WorkspaceError::InvalidLawConfig("bad parent lenrek.toml".to_string())
-            })?;
-            let spec = parse_law_toml(s).map_err(map_lenrek_error)?;
-            if spec.law != base.law().law {
-                let under_parent = ws_dir.scan_tree(&spec.law).map_err(map_lenrek_error)?;
-                for (k, v) in &under_parent {
-                    if prev_tree.get(k) != Some(v) && is_ignored(&base.law().law, k) {
-                        return Err(WorkspaceError::Rejected(format!(
-                            "reverting LawStep would overwrite or expose currently-ignored file `{k}`"
-                        )));
-                    }
-                }
-            }
-            spec.law
-        } else {
-            base.law().law.clone()
-        };
-
-        preflight_delta_disk(&ws_dir, &inv, Some(&prev_law)).map_err(map_lenrek_error)?;
+        let plan = plan_revert(&self.canon_root).map_err(map_lenrek_error)?;
+        let head = &plan.head;
+        let objects = BlobSource::Cas(&plan.objects);
         let (udiff, _) = build_unified_diff_preview(
-            &inv,
-            &BlobSource::Cas(&objs),
-            &BlobSource::Cas(&objs),
-            Some(&base.law().law),
-            Some(&prev_law),
+            &plan.inverse,
+            &objects,
+            &objects,
+            Some(&plan.source_law),
+            Some(&plan.target_law),
         )?;
         let step_kind = match head.kind {
             StepKind::Genesis => "genesis",
@@ -1883,7 +1862,7 @@ impl Workspace for GovernedWorkspace {
 
         Ok(RevertStageOutput {
             expected_head: head.node_hash.clone(),
-            parent_head: head.parent.clone(),
+            parent_head: Some(plan.parent),
             preview: format!(
                 "revert {step_kind} {} ({} files)\n{udiff}",
                 &head.node_hash[..12.min(head.node_hash.len())],
@@ -1900,15 +1879,17 @@ impl Workspace for GovernedWorkspace {
         _force: bool,
     ) -> Result<RevertCommitOutcome, WorkspaceError> {
         let _ = self.require_ready_governed()?;
-        let reverted = revert_head(&self.canon_root, false, |head, _, _| {
-            head.node_hash == expected_head
-        })
-        .map_err(|e| match e {
-            LenrekError::Rejected(m) if m.contains("declined") => WorkspaceError::CasConflict(
-                format!("HEAD changed before revert (expected {expected_head})"),
-            ),
-            other => map_lenrek_error(other),
-        })?;
+        let reverted = match revert_expected(&self.canon_root, expected_head, |_, _, _| true)
+            .map_err(map_lenrek_error)?
+        {
+            RevertOutcome::Reverted(head) => head,
+            RevertOutcome::Stale(reason) => {
+                return Err(WorkspaceError::CasConflict(reason.to_string()));
+            }
+            RevertOutcome::Declined => {
+                return Err(WorkspaceError::Rejected("revert declined".into()));
+            }
+        };
 
         self.active_shadow = None;
         self.staged_proposal = None;
@@ -1929,7 +1910,7 @@ impl Workspace for GovernedWorkspace {
 mod tests {
     use super::*;
     use lenrek::kernel::admit_genesis;
-    use lenrek::store::scan_workspace;
+    use lenrek::store::{load_verified_snapshot, scan_workspace};
     use tempfile::TempDir;
 
     fn sample_law_toml_with_tests(cmd: &str) -> String {
@@ -2363,6 +2344,65 @@ mod tests {
     }
 
     #[test]
+    fn governed_amend_review_refuses_binary_and_consumes_stale_approval() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(root, &sample_law_toml_with_tests("[\"true\"]"), true);
+        let head = fs::read(root.join(".lenrek/HEAD")).unwrap();
+        let mut ws = GovernedWorkspace::open(root, test_cfg(ExecutionMode::Ask)).unwrap();
+        ws.enter_amend_mode().unwrap();
+        assert!(
+            ws.execute_tool(
+                "write_file",
+                r#"{"path":"tests/check.rs","content":"changed"}"#,
+                &ToolContext::default()
+            )
+            .ok
+        );
+        let shadow = ws.active_shadow.as_ref().unwrap().path.clone();
+        let file = shadow.join("tests/check.rs");
+        fs::write(&file, b"binary\0").unwrap();
+        assert!(matches!(
+            ws.stage_amend(),
+            Err(WorkspaceError::BinaryOrInvalidUtf8(_))
+        ));
+        fs::write(&file, "changed").unwrap();
+        fs::write(shadow.join("tests/empty"), "").unwrap();
+        let staged = ws.stage_amend().unwrap();
+        let review = staged.review.unwrap();
+        assert!(review.page(0).unwrap().contains("OLD Law lenrek.toml"));
+        assert!(review.page(4).unwrap().contains("absent"));
+        assert!(
+            review
+                .page(5)
+                .unwrap()
+                .contains("file -x | bytes [0,0) of 0")
+        );
+        fs::write(&file, "drift").unwrap();
+        assert!(review.page(3).is_err());
+        fs::write(&file, "changed").unwrap();
+        assert!(matches!(
+            ws.commit_amend(staged.proposal_id, true, "invalid", None),
+            Err(WorkspaceError::Rejected(_))
+        ));
+        let fresh = ws.stage_amend().unwrap();
+        fs::write(&file, "changed twice").unwrap();
+        assert!(matches!(
+            ws.commit_amend(fresh.proposal_id, true, "drift", None),
+            Err(WorkspaceError::BaselineDrifted(_))
+        ));
+        let fresh = ws.stage_amend().unwrap();
+        fs::write(root.join("tests/check.rs"), "changed live").unwrap();
+        assert!(matches!(
+            ws.commit_amend(fresh.proposal_id, true, "drift", None),
+            Err(WorkspaceError::LiveDiverged(_))
+        ));
+        assert_eq!(fs::read(root.join(".lenrek/HEAD")).unwrap(), head);
+        assert_eq!(fs::read_to_string(file).unwrap(), "changed twice");
+        assert!(ws.is_amend_mode());
+    }
+
+    #[test]
     fn governed_amend_enforces_inverted_write_mask_and_confirm_before_probe() {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
@@ -2421,6 +2461,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(declined, WorkspaceError::LawAuthDeclined(_)));
 
+        assert!(matches!(
+            ws.commit_amend(staged.proposal_id, true, "stale", None),
+            Err(WorkspaceError::ProposalNotFound(_))
+        ));
+        let staged = ws.stage_amend().unwrap();
         // Approving commits LawStep cleanly and verifies offline proof chain
         let committed = ws
             .commit_amend(staged.proposal_id, true, "amend tests", None)
@@ -2718,6 +2763,10 @@ mod tests {
 
         let staged1 = ws.stage_amend().unwrap();
         assert!(staged1.protected_diff_preview.contains("extra/data.txt"));
+        let review = staged1.review.as_ref().unwrap();
+        assert!(review.page(1).unwrap().contains("unignored-later"));
+        assert!(review.page(2).unwrap().contains("extra"));
+        assert!(!review.page(3).unwrap().contains("extra"));
         // W' must NOT have materialized extra/data.txt during stage_amend
         assert!(
             !ws.active_shadow

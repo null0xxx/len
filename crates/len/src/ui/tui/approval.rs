@@ -9,6 +9,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::engine::{CommandApprovalRequest, LawAuthView, ProposalView, RevertView};
@@ -65,6 +66,7 @@ pub enum WideFocus {
     Files,
     #[default]
     Diff,
+    Probes,
 }
 
 /// `W ⊥ L` layer classification ordered strictly `[LAW] < [PROTECTED] < [WORLD]`.
@@ -453,7 +455,8 @@ pub struct ApprovalWorkspace {
     pub selected_file: usize,
     pub diff_v_scroll: usize,
     pub diff_h_scroll: usize,
-    pub probe_v_scroll: usize,
+    probe_scroll: ReviewScroll,
+    pub governed: bool,
     pub wide_focus: WideFocus,
     pub active_tab: ApprovalTab,
     pub confirm_arm: Option<String>,
@@ -471,7 +474,8 @@ impl ApprovalWorkspace {
             selected_file: 0,
             diff_v_scroll: 0,
             diff_h_scroll: 0,
-            probe_v_scroll: 0,
+            probe_scroll: ReviewScroll::default(),
+            governed: true,
             wide_focus: WideFocus::Diff,
             active_tab: ApprovalTab::Files,
             confirm_arm: None,
@@ -513,11 +517,12 @@ impl ApprovalWorkspace {
         if self.proposal.energy_after > 0 {
             return Some(format!("energy > 0 (E={})", self.proposal.energy_after));
         }
-        if self.proposal.energy_before == 0
+        if self.governed
+            && self.proposal.energy_before == 0
             && self.proposal.energy_after == 0
             && self.proposal.needs_confirm
         {
-            return Some("0 -> 0 governed transition".to_string());
+            return Some("0 → 0 needs human confirmation".to_string());
         }
         None
     }
@@ -603,15 +608,24 @@ impl ApprovalWorkspace {
             }
         }
 
+        if ((is_wide && self.wide_focus == WideFocus::Probes)
+            || (!is_wide && self.active_tab == ApprovalTab::Probes))
+            && self.probe_scroll.navigate(key.code)
+        {
+            return ApprovalAction::None;
+        }
         match key.code {
             KeyCode::Char('1') => {
                 self.active_tab = ApprovalTab::Files;
+                self.wide_focus = WideFocus::Files;
             }
             KeyCode::Char('2') => {
                 self.active_tab = ApprovalTab::Diff;
+                self.wide_focus = WideFocus::Diff;
             }
             KeyCode::Char('3') => {
                 self.active_tab = ApprovalTab::Probes;
+                self.wide_focus = WideFocus::Probes;
             }
             KeyCode::Char('4') => {
                 self.active_tab = ApprovalTab::Transcript;
@@ -620,10 +634,21 @@ impl ApprovalWorkspace {
                 if is_wide {
                     self.wide_focus = match self.wide_focus {
                         WideFocus::Files => WideFocus::Diff,
-                        WideFocus::Diff => WideFocus::Files,
+                        WideFocus::Diff => WideFocus::Probes,
+                        WideFocus::Probes => WideFocus::Files,
+                    };
+                    self.active_tab = match self.wide_focus {
+                        WideFocus::Files => ApprovalTab::Files,
+                        WideFocus::Diff => ApprovalTab::Diff,
+                        WideFocus::Probes => ApprovalTab::Probes,
                     };
                 } else {
                     self.active_tab = self.active_tab.next();
+                    self.wide_focus = match self.active_tab {
+                        ApprovalTab::Files => WideFocus::Files,
+                        ApprovalTab::Probes => WideFocus::Probes,
+                        _ => WideFocus::Diff,
+                    };
                 }
             }
             KeyCode::Char('a' | 'y') => {
@@ -670,8 +695,6 @@ impl ApprovalWorkspace {
                         self.diff_v_scroll = 0;
                         self.diff_h_scroll = 0;
                     }
-                } else if !is_wide && self.active_tab == ApprovalTab::Probes {
-                    self.probe_v_scroll = self.probe_v_scroll.saturating_add(1);
                 } else {
                     let max_v = self.current_diff_line_count().saturating_sub(1);
                     self.diff_v_scroll = (self.diff_v_scroll + 1).min(max_v);
@@ -686,8 +709,6 @@ impl ApprovalWorkspace {
                         self.diff_v_scroll = 0;
                         self.diff_h_scroll = 0;
                     }
-                } else if !is_wide && self.active_tab == ApprovalTab::Probes {
-                    self.probe_v_scroll = self.probe_v_scroll.saturating_sub(1);
                 } else {
                     self.diff_v_scroll = self.diff_v_scroll.saturating_sub(1);
                 }
@@ -727,15 +748,11 @@ impl ApprovalWorkspace {
         .split(area);
 
         self.render_header(frame, outer[0], theme);
-        if let Some(reason) = &self.confirm_arm {
-            let warn = Paragraph::new(Line::from(vec![
-                Span::styled(" ⚠ CONFIRM REQUIRED ", theme.danger_badge),
-                Span::styled(
-                    format!(" ({reason}) — press 'y' / Enter to commit, 'Esc' to disarm"),
-                    theme.notice,
-                ),
-            ]));
-            frame.render_widget(warn, outer[1]);
+        if self.confirm_arm.is_some() {
+            frame.render_widget(
+                Paragraph::new(" Confirm live change · Esc to disarm").style(theme.danger_badge),
+                outer[1],
+            );
         }
 
         if area.width >= WIDE_APPROVAL_MIN_WIDTH {
@@ -748,50 +765,60 @@ impl ApprovalWorkspace {
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let mut spans = vec![
-            Span::styled(" Approval Workspace ", theme.header_title),
-            Span::styled(
+        let scope = if !self.is_admissible() {
+            "INADMISSIBLE · inspect only"
+        } else if self.is_dry_run() {
+            "SHADOW DRY-RUN · inspect only"
+        } else {
+            "Apply W′ to live files?"
+        };
+        let mut heading = Vec::new();
+        if area.width >= 70 {
+            heading.push(Span::styled(" Approval Workspace  ", theme.header_title));
+        }
+        heading.push(Span::styled(
+            scope,
+            if self.is_admissible() {
+                theme.notice
+            } else {
+                theme.danger_badge
+            },
+        ));
+        heading.push(Span::styled(
+            format!("  {} files", self.files.len()),
+            theme.assistant_body,
+        ));
+        let detail = if let Some(err) = self
+            .proposal
+            .staged
+            .as_ref()
+            .and_then(|s| s.admissibility_error.as_ref())
+        {
+            Line::styled(sanitize_visible_single_line(err), theme.error)
+        } else if let Some(reason) = self.extra_confirm_reason() {
+            Line::styled(reason, theme.protected_badge)
+        } else if self.governed {
+            Line::styled(
                 format!(
-                    " E: {} -> {} ",
+                    "Energy {} → {} · [3] checks",
                     self.proposal.energy_before, self.proposal.energy_after
                 ),
-                if self.proposal.energy_after == 0 {
-                    theme.tool_success
-                } else {
-                    theme.notice
-                },
-            ),
-            Span::styled(format!(" {} file(s) ", self.files.len()), theme.header_meta),
-        ];
-        if self.is_dry_run() {
-            spans.push(Span::styled(" [SHADOW DRY-RUN] ", theme.mode_shadow));
-        }
-        if !self.is_admissible() {
-            spans.push(Span::styled(" [INADMISSIBLE] ", theme.danger_badge));
-        }
-        if let Some(reason) = self.extra_confirm_reason() {
-            spans.push(Span::styled(format!(" [{reason}] "), theme.protected_badge));
-        }
-        let mut lines = vec![Line::from(spans)];
-        if let Some(staged) = &self.proposal.staged
-            && let Some(err) = &staged.admissibility_error
-        {
-            lines.push(Line::from(Span::styled(
-                sanitize_visible_single_line(err),
-                theme.error,
-            )));
+                theme.assistant_body,
+            )
         } else {
-            lines.push(Line::from(Span::styled(
-                "Review W ⊥ L files, -U3 diff, and probe outcomes before admitting.",
-                theme.muted,
-            )));
-        }
+            Line::styled("Unmanaged · local undo", theme.assistant_body)
+        };
+        let lines = vec![Line::from(heading), detail];
         frame.render_widget(Paragraph::new(lines).style(theme.header_bg), area);
     }
 
     fn render_wide(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let cols = Layout::horizontal([Constraint::Length(38), Constraint::Min(40)]).split(area);
-        let right = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(cols[1]);
+        let right = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length((area.height / 2).min(8)),
+        ])
+        .split(cols[1]);
 
         let rail_border = if self.wide_focus == WideFocus::Files {
             theme.composer_focused
@@ -824,7 +851,14 @@ impl ApprovalWorkspace {
             } else {
                 theme.muted
             };
-            tab_spans.push(Span::styled(format!(" [{}] ", tab.label()), style));
+            tab_spans.push(Span::styled(
+                format!(
+                    "{}{} ",
+                    if tab == self.active_tab { ">" } else { "" },
+                    tab.label()
+                ),
+                style,
+            ));
         }
         frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[0]);
 
@@ -937,7 +971,11 @@ impl ApprovalWorkspace {
     fn render_probes_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(theme.modal_border)
+            .border_style(if self.wide_focus == WideFocus::Probes {
+                theme.composer_focused
+            } else {
+                theme.modal_border
+            })
             .title(" Probes ");
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -947,6 +985,9 @@ impl ApprovalWorkspace {
 
         let mut lines = Vec::new();
         if let Some(staged) = &self.proposal.staged {
+            if let Some(err) = &staged.admissibility_error {
+                lines.push(Line::styled(sanitize_visible_single_line(err), theme.error));
+            }
             if staged.probes.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "No governed probes recorded (unmanaged or dry-run).",
@@ -973,7 +1014,7 @@ impl ApprovalWorkspace {
                         ),
                     ]));
                     if !p.tail.trim().is_empty() {
-                        for tl in sanitize_visible(&p.tail).lines().take(3) {
+                        for tl in sanitize_visible(&p.tail).lines() {
                             lines.push(Line::from(Span::styled(format!("  {tl}"), theme.muted)));
                         }
                     }
@@ -989,8 +1030,7 @@ impl ApprovalWorkspace {
             )));
         }
 
-        let scroll = self.probe_v_scroll.min(lines.len().saturating_sub(1)) as u16;
-        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+        self.probe_scroll.draw(frame, inner, lines);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -998,7 +1038,7 @@ impl ApprovalWorkspace {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(theme.composer_focused)
-                .title(" Reject with Feedback (Enter submit · Esc back) ");
+                .title(" Reject · Enter send · Esc back ");
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let laid = composer.layout(usize::from(inner.width.max(4)));
@@ -1016,17 +1056,23 @@ impl ApprovalWorkspace {
             return;
         }
 
-        let approve_hint = if self.is_dry_run() || !self.is_admissible() {
-            "[shadow/inadmissible]"
+        let action = if self.confirm_arm.is_some() {
+            "[y/Enter] Apply now  [Esc] Back"
+        } else if self.is_dry_run() || !self.is_admissible() {
+            "[d] Keep in W′  [r] Reject"
         } else {
-            "[a/y] Approve"
+            "[a] Apply  [d] Keep in W′  [r] Reject"
         };
-        let hint = format!(
-            "{approve_hint} · [d/Esc] Defer · [r] Reject+Feedback · [h/l] HScroll · [{{ / }}] Hunk · [v] Pager · [Tab] Switch"
-        );
+        let navigation = if area.width < 70 {
+            "Tab pane · j/k scroll · h/l pan · v view"
+        } else {
+            "Tab pane · j/k scroll · h/l pan · { } hunk · v pager"
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint, theme.footer_hint)))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(vec![
+                Line::styled(navigation, theme.footer_hint),
+                Line::styled(action, theme.notice),
+            ]),
             area,
         );
     }
@@ -1089,20 +1135,120 @@ fn handle_rejection_composer_key(
     }
 }
 
+// A decision body can exceed u16::MAX wrapped rows. Keep the position
+// in source bytes, so a resize can find the same text and never crop a
+// long argument or discard spaces. Only materialize the visible rows.
+#[derive(Debug, Clone, Default)]
+struct ReviewScroll {
+    anchor: std::cell::Cell<usize>,
+    step: std::cell::Cell<isize>,
+}
+
+impl ReviewScroll {
+    fn navigate(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Home => {
+                self.anchor.set(0);
+                self.step.set(0);
+            }
+            KeyCode::End => {
+                self.anchor.set(usize::MAX);
+                self.step.set(0);
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.step.set(self.step.get().saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.step.set(self.step.get().saturating_sub(1)),
+            KeyCode::PageDown => self.step.set(self.step.get().saturating_add(4)),
+            KeyCode::PageUp => self.step.set(self.step.get().saturating_sub(4)),
+            _ => return false,
+        }
+        true
+    }
+    fn draw(&self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
+        let width = usize::from(area.width);
+        let mut starts = vec![0];
+        let mut pos = 0;
+        for line in &lines {
+            let mut col = 0;
+            for span in &line.spans {
+                for g in span.content.graphemes(true) {
+                    let w = UnicodeWidthStr::width(g);
+                    if col + w > width {
+                        starts.push(pos);
+                        col = 0;
+                    }
+                    pos += g.len();
+                    col += w;
+                }
+            }
+            pos += 1;
+            starts.push(pos);
+        }
+        let top = starts
+            .partition_point(|p| *p <= self.anchor.get())
+            .saturating_sub(1)
+            .saturating_add_signed(self.step.get())
+            .min(starts.len().saturating_sub(2));
+        self.step.set(0);
+        self.anchor.set(starts[top]);
+        let mut rows = vec![Line::default(); usize::from(area.height)];
+        let mut row = top;
+        let mut pos = 0;
+        for line in &lines {
+            for span in &line.spans {
+                let mut text = span.content.as_ref();
+                if pos < starts[top] {
+                    let skip = (starts[top] - pos).min(text.len());
+                    text = &text[skip..];
+                    pos += skip;
+                }
+                while !text.is_empty() && row - top < rows.len() && row + 1 < starts.len() {
+                    if pos >= starts[row + 1] {
+                        row += 1;
+                        continue;
+                    }
+                    let (head, tail) = text.split_at((starts[row + 1] - pos).min(text.len()));
+                    rows[row - top].push_span(Span::styled(head, span.style));
+                    pos += head.len();
+                    text = tail;
+                }
+            }
+            pos += 1;
+            if row - top >= rows.len() {
+                break;
+            }
+        }
+        frame.render_widget(Paragraph::new(rows), area);
+    }
+}
+
+fn decision_rect(area: Rect) -> Rect {
+    if area.width < 60 || area.height < 16 {
+        area
+    } else {
+        centered_modal_rect(area, 86, 80)
+    }
+}
+
 /// Modal prompting strictly per-invocation human Law Authorization before running governed probes.
 #[derive(Debug, Clone)]
 pub struct LawAuthModal {
     pub view: LawAuthView,
-    pub scroll: u16,
+    scroll: ReviewScroll,
 }
 
 impl LawAuthModal {
     #[must_use]
-    pub const fn new(view: LawAuthView) -> Self {
-        Self { view, scroll: 0 }
+    pub fn new(view: LawAuthView) -> Self {
+        Self {
+            view,
+            scroll: ReviewScroll::default(),
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        if self.scroll.navigate(key.code) {
+            return ApprovalAction::None;
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::LawDecision {
                 confirm_id: self.view.confirm_id,
@@ -1112,20 +1258,12 @@ impl LawAuthModal {
                 confirm_id: self.view.confirm_id,
                 approved: false,
             },
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.scroll = self.scroll.saturating_add(1);
-                ApprovalAction::None
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
-                ApprovalAction::None
-            }
             _ => ApprovalAction::None,
         }
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let popup = centered_modal_rect(area, 86, 80);
+        let popup = decision_rect(area);
         if popup.width < 10 || popup.height < 6 {
             return;
         }
@@ -1145,17 +1283,12 @@ impl LawAuthModal {
             &self.view.formatted_summary,
             theme,
         );
+        self.scroll.draw(frame, rows[0], lines);
         frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            rows[0],
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "[y/Enter] Authorize & Run Probes · [n/Esc] Decline · [j/k] Scroll",
-                theme.footer_hint,
-            ))),
+            Paragraph::new(vec![
+                Line::styled("This law · checks only · no live edits", theme.notice),
+                Line::styled("[y] Run checks  [n] Decline  j/k read", theme.footer_hint),
+            ]),
             rows[1],
         );
     }
@@ -1275,15 +1408,22 @@ fn build_law_preview_lines(
 #[derive(Debug, Clone)]
 pub struct CommandApprovalModal {
     pub req: CommandApprovalRequest,
+    scroll: ReviewScroll,
 }
 
 impl CommandApprovalModal {
     #[must_use]
-    pub const fn new(req: CommandApprovalRequest) -> Self {
-        Self { req }
+    pub fn new(req: CommandApprovalRequest) -> Self {
+        Self {
+            req,
+            scroll: ReviewScroll::default(),
+        }
     }
 
-    pub fn handle_key(&self, key: KeyEvent) -> ApprovalAction {
+    pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        if self.scroll.navigate(key.code) {
+            return ApprovalAction::None;
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => ApprovalAction::CommandDecision {
                 op_id: self.req.op_id,
@@ -1305,7 +1445,7 @@ impl CommandApprovalModal {
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let popup = centered_modal_rect(area, 80, 60);
+        let popup = decision_rect(area);
         if popup.width < 10 || popup.height < 6 {
             return;
         }
@@ -1355,20 +1495,19 @@ impl CommandApprovalModal {
                 Span::styled(sanitize_visible_single_line(cwd), theme.assistant_body),
             ]));
         }
-        lines.extend([
-            Line::default(),
-            Line::from(Span::styled("Command:", theme.tool_header)),
-            Line::from(Span::styled(
-                sanitize_visible(&self.req.command),
-                theme.notice,
-            )),
-            Line::default(),
-            Line::from(Span::styled(
-                "[y/Enter] Approve · [a] Approve for session · [n/Esc] Deny",
-                theme.footer_hint,
-            )),
-        ]);
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        lines.insert(0, Line::styled("Command:", theme.tool_header));
+        for (idx, line) in sanitize_visible(&self.req.command).split('\n').enumerate() {
+            lines.insert(1 + idx, Line::styled(line.to_owned(), theme.notice));
+        }
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
+        self.scroll.draw(frame, rows[0], lines);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled("[y/Enter] Run once  [n] Deny", theme.footer_hint),
+                Line::styled("[a] Approve for session  j/k read", theme.notice),
+            ]),
+            rows[1],
+        );
     }
 }
 
@@ -1379,7 +1518,9 @@ pub struct AmendConfirmModal {
     pub staged: AmendStageOutput,
     pub message: Composer,
     pub editing_message: bool,
-    pub scroll: u16,
+    scroll: ReviewScroll,
+    page: usize,
+    range: Result<String, String>,
 }
 
 impl AmendConfirmModal {
@@ -1391,7 +1532,9 @@ impl AmendConfirmModal {
             staged,
             message,
             editing_message: false,
-            scroll: 0,
+            scroll: ReviewScroll::default(),
+            page: 0,
+            range: Ok(String::new()),
         }
     }
 
@@ -1419,7 +1562,39 @@ impl AmendConfirmModal {
         }
 
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
+            KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::Left
+            | KeyCode::Home
+            | KeyCode::End => {
+                if let Some(review) = &self.staged.review
+                    && self.range.is_ok()
+                {
+                    self.page = match key.code {
+                        KeyCode::Home => 0,
+                        KeyCode::Tab | KeyCode::BackTab => {
+                            review.adjacent_side(self.page, key.code == KeyCode::Tab)
+                        }
+                        KeyCode::End => review.pages(),
+                        KeyCode::PageUp | KeyCode::Left => self.page.saturating_sub(1),
+                        _ => (self.page + 1).min(review.pages()),
+                    };
+                    self.scroll = ReviewScroll::default();
+                    self.range = if self.page == 0 {
+                        Ok(String::new())
+                    } else {
+                        review
+                            .page(self.page - 1)
+                            .map(|text| sanitize_visible(&text))
+                            .map_err(|e| e.to_string())
+                    };
+                }
+                ApprovalAction::None
+            }
+            KeyCode::Char('y') | KeyCode::Enter if self.range.is_ok() => {
                 let msg = self.message.text().trim().to_string();
                 let final_msg = if msg.is_empty() {
                     "amend law".to_string()
@@ -1441,20 +1616,19 @@ impl AmendConfirmModal {
                 self.editing_message = true;
                 ApprovalAction::None
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.scroll = self.scroll.saturating_add(1);
+            _ => {
+                self.scroll.navigate(key.code);
                 ApprovalAction::None
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
-                ApprovalAction::None
-            }
-            _ => ApprovalAction::None,
         }
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let popup = centered_modal_rect(area, 92, 88);
+        let popup = if area.width < 60 || area.height < 16 {
+            area
+        } else {
+            centered_modal_rect(area, 92, 88)
+        };
         if popup.width < 10 || popup.height < 6 {
             return;
         }
@@ -1469,66 +1643,92 @@ impl AmendConfirmModal {
 
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).split(inner);
 
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled(" [LAW STEP] ", theme.danger_badge),
-                Span::styled(
-                    format!(
-                        " {} delta entry(ies), new law_hash={}",
-                        self.staged.delta_count,
-                        sanitize_visible_single_line(&self.staged.law_preview.law_hash)
+        if self.page == 0 {
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" [LAW STEP] ", theme.danger_badge),
+                    Span::styled(
+                        format!(
+                            " {} delta entry(ies), new law_hash={}",
+                            self.staged.delta_count,
+                            sanitize_visible_single_line(&self.staged.law_preview.law_hash)
+                        ),
+                        theme.law_badge,
                     ),
-                    theme.law_badge,
+                ]),
+                Line::default(),
+                Line::from(Span::styled("Law Execution Preview:", theme.md_h3)),
+            ];
+            lines.extend(build_law_preview_lines(
+                &self.staged.law_preview.law_hash,
+                Some(&self.staged.law_preview),
+                &self.staged.law_preview.formatted_summary,
+                theme,
+            ));
+            if self.staged.review.is_none() {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    "Candidate lenrek.toml:",
+                    theme.md_h3,
+                )));
+                for l in sanitize_visible(&self.staged.law_toml_content).lines() {
+                    lines.push(Line::from(Span::styled(
+                        l.to_string(),
+                        theme.assistant_body,
+                    )));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Protected changes · use Left/Right for full old/new ranges",
+                theme.md_h3,
+            )));
+            for l in sanitize_visible(&self.staged.protected_diff_preview).lines() {
+                lines.push(Line::from(Span::styled(
+                    l.to_string(),
+                    diff_line_style(l, theme),
+                )));
+            }
+
+            self.scroll.draw(frame, rows[0], lines);
+        } else {
+            match &self.range {
+                Ok(text) => {
+                    self.scroll
+                        .draw(frame, rows[0], text.lines().map(Line::from).collect())
+                }
+                Err(e) => frame.render_widget(
+                    Paragraph::new(sanitize_visible(e))
+                        .style(theme.error)
+                        .wrap(Wrap { trim: false }),
+                    rows[0],
                 ),
-            ]),
-            Line::default(),
-            Line::from(Span::styled("Law Execution Preview:", theme.md_h3)),
-        ];
-        lines.extend(build_law_preview_lines(
-            &self.staged.law_preview.law_hash,
-            Some(&self.staged.law_preview),
-            &self.staged.law_preview.formatted_summary,
-            theme,
-        ));
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Candidate lenrek.toml:",
-            theme.md_h3,
-        )));
-        for l in sanitize_visible(&self.staged.law_toml_content).lines() {
-            lines.push(Line::from(Span::styled(
-                l.to_string(),
-                theme.assistant_body,
-            )));
+            }
         }
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Protected Diff Preview:",
-            theme.md_h3,
-        )));
-        for l in sanitize_visible(&self.staged.protected_diff_preview).lines() {
-            lines.push(Line::from(Span::styled(
-                l.to_string(),
-                diff_line_style(l, theme),
-            )));
-        }
-
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            rows[0],
-        );
-
         let msg_label = if self.editing_message {
             format!("Commit message (editing): {}_ ", self.message.text())
         } else {
-            format!("Commit message [m to edit]: {}", self.message.text())
+            format!(
+                "{} / {} · [m] {}",
+                self.page,
+                self.staged.review.as_ref().map_or(0, |r| r.pages()),
+                self.message.text()
+            )
         };
         let footer = vec![
-            Line::from(Span::styled(msg_label, theme.assistant_body)),
             Line::from(Span::styled(
-                "[y/Enter] Authorize Law & Run Probes · [n/Esc] Cancel · [j/k] Scroll",
+                sanitize_visible_single_line(&msg_label),
+                theme.assistant_body,
+            )),
+            Line::from("←→ page · Tab side · Home/End · j/k"),
+            Line::from(Span::styled(
+                if self.range.is_err() {
+                    "Stale review · Esc cancel and restage"
+                } else if self.editing_message {
+                    "Enter/Esc finish editing"
+                } else {
+                    "y trust, probe & apply law · n cancel"
+                },
                 theme.footer_hint,
             )),
         ];
@@ -1540,13 +1740,16 @@ impl AmendConfirmModal {
 #[derive(Debug, Clone)]
 pub struct RevertConfirmModal {
     pub view: RevertView,
-    pub scroll: u16,
+    scroll: ReviewScroll,
 }
 
 impl RevertConfirmModal {
     #[must_use]
-    pub const fn new(view: RevertView) -> Self {
-        Self { view, scroll: 0 }
+    pub fn new(view: RevertView) -> Self {
+        Self {
+            view,
+            scroll: ReviewScroll::default(),
+        }
     }
 
     #[must_use]
@@ -1558,6 +1761,9 @@ impl RevertConfirmModal {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ApprovalAction {
+        if self.scroll.navigate(key.code) {
+            return ApprovalAction::None;
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter if !self.has_cas_drift() => {
                 ApprovalAction::RevertDecision {
@@ -1576,20 +1782,12 @@ impl RevertConfirmModal {
                 approved: false,
                 force: false,
             },
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.scroll = self.scroll.saturating_add(1);
-                ApprovalAction::None
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
-                ApprovalAction::None
-            }
             _ => ApprovalAction::None,
         }
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let popup = centered_modal_rect(area, 86, 80);
+        let popup = decision_rect(area);
         if popup.width < 10 || popup.height < 6 {
             return;
         }
@@ -1598,13 +1796,13 @@ impl RevertConfirmModal {
             .borders(Borders::ALL)
             .border_style(theme.modal_border)
             .style(theme.modal_bg)
-            .title(" Confirm /revert ");
+            .title(" Confirm /revert · j/k read ");
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
         let mut lines = vec![Line::from(vec![
-            Span::styled("target HEAD: ", theme.muted),
+            Span::styled("current HEAD: ", theme.muted),
             Span::styled(
                 sanitize_visible_single_line(&self.view.expected_head),
                 theme.assistant_body,
@@ -1644,20 +1842,28 @@ impl RevertConfirmModal {
             lines.push(Line::from(Span::styled(l.to_string(), theme.diff_context)));
         }
 
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            rows[0],
-        );
+        self.scroll.draw(frame, rows[0], lines);
 
-        let hint = if self.has_cas_drift() {
-            "[f] Force-Approve (OVERWRITE DRIFT) · [n/Esc] Cancel · [j/k] Scroll"
+        let scope = if self
+            .view
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.parent_head.is_some())
+        {
+            "Restore immediate parent on disk"
         } else {
-            "[y/Enter] Approve Revert · [f] Force · [n/Esc] Cancel · [j/k] Scroll"
+            "Undo last live change on disk"
+        };
+        let hint = if self.has_cas_drift() {
+            "[f] OVERWRITE DRIFT  [n] Cancel"
+        } else {
+            "[y] Revert  [f] Force  [n] Cancel"
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint, theme.footer_hint))),
+            Paragraph::new(vec![
+                Line::styled(scope, theme.notice),
+                Line::styled(hint, theme.danger_badge),
+            ]),
             rows[1],
         );
     }
@@ -1699,11 +1905,11 @@ fn skip_display_cols(s: &str, skip_cols: usize) -> String {
         return s.to_string();
     }
     let mut skipped = 0usize;
-    for (idx, ch) in s.char_indices() {
+    for (idx, ch) in s.grapheme_indices(true) {
         if skipped >= skip_cols {
             return s[idx..].to_string();
         }
-        skipped += UnicodeWidthStr::width(ch.encode_utf8(&mut [0u8; 4])).max(1);
+        skipped += UnicodeWidthStr::width(ch).max(1);
     }
     String::new()
 }
