@@ -322,8 +322,6 @@ pub struct EngineDriver {
     pending_revert: Option<RevertStageOutput>,
     pending_revert_force: bool,
     noop_governance: Option<NoopGovernance>,
-    skip_next_ws_shadow_discard: bool,
-    clear_stale_engine_shadow_on_idle: bool,
     post_reap_actions: Vec<PostReapAction>,
     pending_new_session: bool,
     last_compaction: CompactionPersistCursor,
@@ -606,8 +604,6 @@ impl EngineDriver {
             pending_revert: None,
             pending_revert_force: false,
             noop_governance: None,
-            skip_next_ws_shadow_discard: false,
-            clear_stale_engine_shadow_on_idle: false,
             post_reap_actions: Vec::new(),
             pending_new_session: false,
             last_compaction,
@@ -1001,8 +997,6 @@ impl EngineDriver {
         self.pending_revert_force = false;
         self.noop_governance = None;
         self.pending_new_session = false;
-        self.skip_next_ws_shadow_discard = false;
-        self.clear_stale_engine_shadow_on_idle = false;
         self.session_commands_approved = false;
         self.last_turn_timings = None;
         self.last_turn_wall_ms = 0;
@@ -1391,9 +1385,7 @@ impl EngineDriver {
                 emitted_status = true;
             }
         }
-        if self.clear_stale_engine_shadow_on_idle && self.engine.phase() == &EnginePhase::Idle {
-            self.clear_stale_engine_shadow_on_idle = false;
-            self.clear_engine_shadow_only(event_tx).await?;
+        if self.reconcile_engine_shadow(event_tx).await? {
             emitted_status = false;
         }
         if !emitted_status {
@@ -1762,9 +1754,6 @@ impl EngineDriver {
                             },
                         )
                         .await;
-                        if self.engine.active_shadow().is_some() {
-                            self.clear_stale_engine_shadow_on_idle = true;
-                        }
                     }
                     self.finish_cancelling_op(op_id, event_tx).await?;
                     return Ok(());
@@ -1863,9 +1852,6 @@ impl EngineDriver {
                         let status = self.status_snapshot();
                         self.emit_event(event_tx, UiEvent::RevertCommitted { outcome, status })
                             .await;
-                        if self.engine.active_shadow().is_some() {
-                            self.clear_stale_engine_shadow_on_idle = true;
-                        }
                     }
                     self.finish_cancelling_op(op_id, event_tx).await?;
                     return Ok(());
@@ -1913,9 +1899,7 @@ impl EngineDriver {
                 match result {
                     Ok(outcome) => {
                         self.amend_mode = false;
-                        if self.engine.active_shadow().is_some() {
-                            self.clear_engine_shadow_only(event_tx).await?;
-                        }
+                        self.reconcile_engine_shadow(event_tx).await?;
                         let status = self.status_snapshot();
                         self.emit_event(
                             event_tx,
@@ -2400,10 +2384,6 @@ impl EngineDriver {
                 }
             }
             CoreEffect::DiscardShadow { shadow_id } => {
-                if self.skip_next_ws_shadow_discard {
-                    self.skip_next_ws_shadow_discard = false;
-                    return Ok(());
-                }
                 if self.workspace.is_some() {
                     if self.inspection.active_shadow.as_ref().map(|s| s.shadow_id)
                         == Some(shadow_id)
@@ -2673,19 +2653,18 @@ impl EngineDriver {
         }
     }
 
-    async fn clear_engine_shadow_only(
+    /// Adopt the workspace's view of W′. Results of cancelled work never reach the engine.
+    async fn reconcile_engine_shadow(
         &mut self,
         event_tx: &mpsc::Sender<UiEvent>,
-    ) -> Result<(), EngineError> {
-        if self.engine.phase() != &EnginePhase::Idle || self.engine.active_shadow().is_none() {
-            return Ok(());
+    ) -> Result<bool, EngineError> {
+        let shadow_id = self.inspection.active_shadow.as_ref().map(|s| s.shadow_id);
+        if self.engine.phase() != &EnginePhase::Idle || self.engine.active_shadow() == shadow_id {
+            return Ok(false);
         }
-        self.skip_next_ws_shadow_discard = true;
-        let res = self
-            .drive_core_input(CoreInput::RequestDiscard, event_tx)
-            .await;
-        self.skip_next_ws_shadow_discard = false;
-        res
+        self.drive_core_input(CoreInput::ShadowReconciled { shadow_id }, event_tx)
+            .await?;
+        Ok(true)
     }
 
     fn spawn_completion(
@@ -3099,7 +3078,7 @@ impl EngineDriver {
         match self.run_ws_blocking(|ws| ws.exit_amend_mode()).await {
             Ok(()) => {
                 self.amend_mode = false;
-                self.clear_engine_shadow_only(event_tx).await?;
+                self.reconcile_engine_shadow(event_tx).await?;
                 self.emit_event(
                     event_tx,
                     UiEvent::AmendModeChanged {

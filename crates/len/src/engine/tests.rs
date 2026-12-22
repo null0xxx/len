@@ -2840,6 +2840,85 @@ async fn compaction_without_a_complete_summary_keeps_the_whole_context() {
     }
 }
 
+/// A command that has already written into W′ when the user cancels it.
+#[tokio::test]
+async fn cancelled_command_leaves_a_shadow_the_user_can_discard_or_leave_behind() {
+    for leave_by_new_session in [false, true] {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let mut inner = InMemoryWorkspace::new(WorkspaceState::Unmanaged, ExecutionMode::Auto);
+        inner.seed_live_file("notes.txt", "live\n", false);
+        let signal = Arc::clone(&entered);
+        inner.set_command_handler(move |_, tree| {
+            tree.insert(
+                "partial.txt".to_string(),
+                crate::workspace::InMemoryFile {
+                    bytes: b"half written".to_vec(),
+                    exec: false,
+                    mtime_ns: 2_000_000,
+                },
+            );
+            signal.notify_one();
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(5));
+            Ok((130, String::new()))
+        });
+        let call = |id: &str, name: &str, args: serde_json::Value| ApiToolCall {
+            id: id.to_string(),
+            kind: "function".to_string(),
+            function: ApiFunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        };
+        let driver = EngineDriver::with_adapters(
+            test_policy(ExecutionMode::Auto, WorkspaceState::Unmanaged),
+            Arc::new(ReplayMockProvider::new("sess-orphan").push_turn(
+                ReplayTurn::DeltasAndOutcome {
+                    deltas: vec![],
+                    outcome: tool_outcome(vec![
+                        call("read", "read_file", json!({"path": "notes.txt"})),
+                        call("run", "run_command", json!({"command": "build"})),
+                    ]),
+                },
+            )),
+            Box::new(inner),
+            Arc::new(EphemeralStore::new()),
+            None,
+            DriverConfig::default(),
+        )
+        .await
+        .unwrap();
+        let mut session = SessionDriver::start(driver);
+        session
+            .send(UiCommand::SubmitPrompt {
+                prompt: "build it".to_string(),
+            })
+            .await
+            .unwrap();
+        entered.notified().await;
+        session.cancel();
+        release.send(()).unwrap();
+        recv_until(&mut session, |ev| {
+            matches!(ev, UiEvent::TurnFinished { .. })
+        })
+        .await;
+        assert!(fetch_status(&mut session).await.active_shadow.is_some());
+
+        let leave = if leave_by_new_session {
+            UiCommand::NewSession
+        } else {
+            UiCommand::DiscardShadow
+        };
+        session.send(leave).await.unwrap();
+        recv_until_labeled(&mut session, "W′ removed", |ev| {
+            matches!(ev, UiEvent::ShadowDiscarded { .. })
+        })
+        .await;
+        assert!(fetch_status(&mut session).await.active_shadow.is_none());
+        session.shutdown().await.unwrap();
+    }
+}
+
 struct BlockingCommitProposalWorkspace {
     inner: InMemoryWorkspace,
     entered: Arc<tokio::sync::Notify>,
