@@ -7,63 +7,39 @@
 //!   (primary fallback `$HOME/.local/share/len/undo/<ws_id>/`, verified `/var/tmp` fallback)
 //! - `statx(MNT_ID)` `EXDEV`-free atomic apply and all-or-nothing CAS-checked 1-step `/revert`
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::BTreeMap;
 use std::fs;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use len_core::{
     ActorSandboxMode, ExecutionMode, GovernanceKind, ProposalId, ShadowId, TurnId, WorkspaceState,
 };
-use lenrek::fs::{
-    BlobSource, LEASE_CREATING_HEADER, SafeDir, UnignoredPutMode, lease_file_name, lock_exclusive,
-    lock_shared_existing, materialize_tree_nosync, read_dir_raw, reap_dead_leased_dirs_in,
-    remove_tree_force_in, write_all_fd,
-};
-use lenrek::kernel::{
-    BlobHasher, Delta, DeltaEntry, Entry, LawConfig, Tree, diff, invert, is_ignored,
-};
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, ResolveFlags, fchmod, flock, fstat, fsync,
-    mkdirat, open, openat, openat2, renameat, statat, unlinkat,
-};
-use rustix::io::Errno;
-use rustix::process::getuid;
-use serde::{Deserialize, Serialize};
+use lenrek::fs::{BlobSource, SafeDir, materialize_tree_nosync};
+use lenrek::kernel::{Delta, LawConfig, Tree, diff, is_ignored};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::actor::{ActorCommandRunner, LenrekActorRunner};
+use super::storage::{LeasedDirGuard, create_leased_dir, resolve_unmanaged_shadow_ws_dir};
 use super::tools::{
-    ActorRunTarget, apply_delta_safe, build_actor_command_request, build_unified_diff_preview,
+    ActorRunTarget, build_actor_command_request, build_unified_diff_preview,
     clean_denied_paths_in_shadow, compute_tree_fingerprint, confined_output_to_tool_result,
     delete_file_safe, edit_file_safe_parsed, format_delta_summary, format_shadow_diff_result,
     glob_safe, grep_safe_with_limit, list_dir_safe_with_limit, no_active_shadow_diff_result,
     parse_edit_args, parse_run_command_preflight, probe_safe_dir_file_meta,
     read_file_safe_with_limit, resolve_run_command_approval_and_timeout,
-    restore_tree_from_checkpoint, select_stage_location, store_checkpoint_blobs, write_file_safe,
+    restore_tree_from_checkpoint, store_checkpoint_blobs, write_file_safe,
 };
+use super::undo::{Change, NewContent, UndoJournal};
 use super::{
     AmendStageOutput, CommitOutcome, ReadSet, RevertCommitOutcome, RevertStageOutput,
-    StageGovernanceOutcome, StagedProposal, ToolContext, ToolResult, UnmanagedStorageRoots,
-    Workspace, WorkspaceConfig, WorkspaceError, WorkspaceInspection,
-    is_universally_denied_write_path, map_lenrek_error, normalize_dir_path, normalize_file_path,
-    opt_str, parse_tool_args, req_str,
+    StageGovernanceOutcome, StagedProposal, ToolContext, ToolResult, Workspace, WorkspaceConfig,
+    WorkspaceError, WorkspaceInspection, is_universally_denied_write_path, map_lenrek_error,
+    normalize_dir_path, normalize_file_path, opt_str, parse_tool_args, req_str,
 };
-use crate::store::StoreLock;
-
-const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by len.\n";
-const UNMANAGED_STAGE_PREFIX: &str = ".len-stage";
-const MAX_WAL_JSON_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TEMP_LEASE_ATTEMPTS: usize = 64;
-
-static SHADOW_SEQ: AtomicU64 = AtomicU64::new(1);
-static UNDO_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[must_use]
 pub fn unmanaged_ignore_law() -> LawConfig {
@@ -80,814 +56,12 @@ pub fn unmanaged_ignore_law() -> LawConfig {
     }
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), WorkspaceError> {
-    if session_id.is_empty()
-        || session_id == "."
-        || session_id == ".."
-        || session_id.contains('/')
-        || session_id.contains('\\')
-        || session_id.contains('\0')
-    {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "invalid session_id `{session_id}`"
-        )));
-    }
-    Ok(())
-}
-
 #[must_use]
 pub fn workspace_id_for_root(canon_root: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canon_root.as_os_str().as_bytes());
     let hex = format!("{:x}", hasher.finalize());
     hex[..32].to_string()
-}
-
-fn valid_abs_dir_value(raw: Option<OsString>) -> Option<PathBuf> {
-    let val = raw?;
-    let bytes = val.as_bytes();
-    if bytes.is_empty() || bytes.contains(&b'\0') {
-        return None;
-    }
-    let path = PathBuf::from(val);
-    if !path.is_absolute() {
-        return None;
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
-    }
-    Some(path)
-}
-
-fn resolve_env_path(
-    env_name: &str,
-    roots: Option<&UnmanagedStorageRoots>,
-    pick: impl FnOnce(&UnmanagedStorageRoots) -> Option<&Path>,
-) -> Option<PathBuf> {
-    match roots {
-        Some(r) => valid_abs_dir_value(pick(r).map(|p| p.as_os_str().to_os_string())),
-        None => valid_abs_dir_value(std::env::var_os(env_name)),
-    }
-}
-
-/// Verify `/var/tmp/len-<uid>` (or custom `var_tmp_root`) is a directory owned by `getuid()` with
-/// exact `0700` mode and `O_NOFOLLOW`, creating it `0700` if absent and failing closed on mismatch.
-fn open_verified_var_tmp_len_dir(
-    var_tmp_root: Option<&Path>,
-) -> Result<(SafeDir, PathBuf), WorkspaceError> {
-    let base = var_tmp_root
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/var/tmp"));
-    let base_fd = open(
-        &base,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| WorkspaceError::UnsafeDirectory(format!("open `{}`: {e}", base.display())))?;
-
-    let uid = getuid().as_raw();
-    let dir_name = format!("len-{uid}");
-    match mkdirat(&base_fd, &dir_name, Mode::from_bits_truncate(0o700)) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "mkdir `{}/{dir_name}`: {e}",
-                base.display()
-            )));
-        }
-    }
-
-    let child_fd = openat(
-        &base_fd,
-        &dir_name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        WorkspaceError::UnsafeDirectory(format!(
-            "unsafe fallback dir `{}/{dir_name}`: {e}",
-            base.display()
-        ))
-    })?;
-    let st = fstat(&child_fd)
-        .map_err(|e| WorkspaceError::UnsafeDirectory(format!("fstat fallback dir: {e}")))?;
-    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-        || st.st_uid != uid
-        || (st.st_mode & 0o777) != 0o700
-    {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "fallback dir `{}/{dir_name}` failed uid={} mode=0700 check (uid={}, mode={:#o})",
-            base.display(),
-            uid,
-            st.st_uid,
-            st.st_mode & 0o777
-        )));
-    }
-    let full = base.join(&dir_name);
-    let canon = fs::canonicalize(&full).map_err(WorkspaceError::from)?;
-    let meta = fs::symlink_metadata(&canon).map_err(WorkspaceError::from)?;
-    if meta.dev() != st.st_dev || meta.ino() != st.st_ino {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "fallback dir `{}` canonical identity mismatch",
-            full.display()
-        )));
-    }
-    Ok((
-        SafeDir {
-            fd: child_fd,
-            root_dev: st.st_dev,
-        },
-        canon,
-    ))
-}
-
-fn map_store_dir_err(err: crate::store::StoreError) -> WorkspaceError {
-    match err {
-        crate::store::StoreError::PermissionError { .. }
-        | crate::store::StoreError::InvalidFileType { .. }
-        | crate::store::StoreError::InvalidPath { .. } => {
-            WorkspaceError::UnsafeDirectory(err.to_string())
-        }
-        other => WorkspaceError::Io(other.to_string()),
-    }
-}
-
-fn verify_shared_user_dir(
-    fd: &OwnedFd,
-    label: &str,
-    uid: u32,
-) -> Result<rustix::fs::Stat, WorkspaceError> {
-    let st = fstat(fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-        || st.st_uid != uid
-        || (st.st_mode & 0o022) != 0
-    {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "directory `{label}` has unsafe ownership or permissions ({:#o})",
-            st.st_mode & 0o777
-        )));
-    }
-    Ok(st)
-}
-
-/// Ensure `<parent>/<seg>` exists for shared OS user parents (`~/.cache`, `~/.local`,
-/// `~/.local/share`): permits standard `0755` (`umask 0022`) as well as `0700`, while
-/// enforcing `Directory`, `O_NOFOLLOW`, `st_uid == getuid()`, and `(st_mode & 0o022) == 0`.
-fn ensure_shared_user_subdir(parent: &SafeDir, seg: &str) -> Result<SafeDir, WorkspaceError> {
-    let uid = getuid().as_raw();
-    match mkdirat(&parent.fd, seg, Mode::from_bits_truncate(0o700)) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "mkdir `{seg}`: {e}"
-            )));
-        }
-    }
-    let fd = openat(
-        &parent.fd,
-        seg,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| WorkspaceError::UnsafeDirectory(format!("open shared dir `{seg}`: {e}")))?;
-    let st = verify_shared_user_dir(&fd, seg, uid)?;
-    Ok(SafeDir {
-        fd,
-        root_dev: st.st_dev,
-    })
-}
-
-fn open_existing_shared_user_subdir(
-    parent: &SafeDir,
-    seg: &str,
-) -> Result<Option<SafeDir>, WorkspaceError> {
-    let uid = getuid().as_raw();
-    let fd = match openat(
-        &parent.fd,
-        seg,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "symlink refused at `{seg}`"
-            )));
-        }
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "open shared dir `{seg}`: {e}"
-            )));
-        }
-    };
-    let st = verify_shared_user_dir(&fd, seg, uid)?;
-    Ok(Some(SafeDir {
-        fd,
-        root_dev: st.st_dev,
-    }))
-}
-
-/// Ensure `<parent>/<seg>` exists with mode `0700`, owned by `getuid()`, no symlinks, no `0077` bits.
-fn ensure_private_subdir(parent: &SafeDir, seg: &str) -> Result<SafeDir, WorkspaceError> {
-    let uid = getuid().as_raw();
-    match mkdirat(&parent.fd, seg, Mode::from_bits_truncate(0o700)) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "mkdir `{seg}`: {e}"
-            )));
-        }
-    }
-    let fd = openat(
-        &parent.fd,
-        seg,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| WorkspaceError::UnsafeDirectory(format!("open private subdir `{seg}`: {e}")))?;
-    let st = fstat(&fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-        || st.st_uid != uid
-        || (st.st_mode & 0o077) != 0
-    {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "directory `{seg}` has unsafe ownership or permissions ({:#o})",
-            st.st_mode & 0o777
-        )));
-    }
-    Ok(SafeDir {
-        fd,
-        root_dev: st.st_dev,
-    })
-}
-
-fn ensure_abs_dir_nofollow(abs_base: &Path) -> Result<(SafeDir, PathBuf), WorkspaceError> {
-    let uid = getuid().as_raw();
-    let fd = match crate::store::open_existing_dir_checked(abs_base, false)
-        .map_err(map_store_dir_err)?
-    {
-        Some(existing) => existing,
-        None => crate::store::ensure_secure_dir_0700(abs_base).map_err(map_store_dir_err)?,
-    };
-    let st = verify_shared_user_dir(&fd, &abs_base.display().to_string(), uid)?;
-    Ok((
-        SafeDir {
-            fd,
-            root_dev: st.st_dev,
-        },
-        abs_base.to_path_buf(),
-    ))
-}
-
-fn write_cachedir_tag_if_missing(len_cache_dir: &SafeDir) -> Result<(), WorkspaceError> {
-    match openat(
-        &len_cache_dir.fd,
-        "CACHEDIR.TAG",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    ) {
-        Ok(fd) => {
-            write_all_fd(&fd, CACHEDIR_TAG_BODY).map_err(map_lenrek_error)?;
-            let _ = fchmod(&fd, Mode::from_bits_truncate(0o600));
-            Ok(())
-        }
-        Err(Errno::EXIST) => Ok(()),
-        Err(e) => Err(WorkspaceError::Io(format!("create CACHEDIR.TAG: {e}"))),
-    }
-}
-
-/// Resolve `$XDG_CACHE_HOME/len/shadows/<ws_id>` -> `$HOME/.cache/len/shadows/<ws_id>` ->
-/// verified `/var/tmp/len-<uid>/shadows/<ws_id>` (NEVER `XDG_RUNTIME_DIR`).
-pub fn resolve_unmanaged_shadow_ws_dir(
-    ws_id: &str,
-    roots: Option<&UnmanagedStorageRoots>,
-) -> Result<(SafeDir, PathBuf), WorkspaceError> {
-    let xdg_cache = resolve_env_path("XDG_CACHE_HOME", roots, |r| r.xdg_cache_home.as_deref());
-    let home = resolve_env_path("HOME", roots, |r| r.home.as_deref());
-
-    let (len_dir, len_path) = if let Some(cache) = xdg_cache {
-        let (base, clean_base) = ensure_abs_dir_nofollow(&cache)?;
-        let len_dir = ensure_private_subdir(&base, "len")?;
-        (len_dir, clean_base.join("len"))
-    } else if let Some(h) = home {
-        let (home_dir, clean_home) = ensure_abs_dir_nofollow(&h)?;
-        let cache_dir = ensure_shared_user_subdir(&home_dir, ".cache")?;
-        let len_dir = ensure_private_subdir(&cache_dir, "len")?;
-        (len_dir, clean_home.join(".cache").join("len"))
-    } else {
-        open_verified_var_tmp_len_dir(roots.and_then(|r| r.var_tmp_root.as_deref()))?
-    };
-
-    write_cachedir_tag_if_missing(&len_dir)?;
-    let shadows_dir = ensure_private_subdir(&len_dir, "shadows")?;
-    let ws_dir = ensure_private_subdir(&shadows_dir, ws_id)?;
-    Ok((ws_dir, len_path.join("shadows").join(ws_id)))
-}
-
-/// Resolve the unmanaged undo storage root without creating directories.
-fn resolve_unmanaged_undo_path(roots: Option<&UnmanagedStorageRoots>) -> UndoRootKind {
-    let xdg_data = resolve_env_path("XDG_DATA_HOME", roots, |r| r.xdg_data_home.as_deref());
-    let home = resolve_env_path("HOME", roots, |r| r.home.as_deref());
-
-    if let Some(data) = xdg_data {
-        UndoRootKind::Base(data)
-    } else if let Some(h) = home {
-        UndoRootKind::Home(h)
-    } else {
-        UndoRootKind::VarTmp(roots.and_then(|r| r.var_tmp_root.clone()))
-    }
-}
-
-enum UndoRootKind {
-    Base(PathBuf),
-    Home(PathBuf),
-    VarTmp(Option<PathBuf>),
-}
-
-fn ensure_unmanaged_undo_dirs(
-    ws_id: &str,
-    roots: Option<&UnmanagedStorageRoots>,
-) -> Result<UndoDirs, WorkspaceError> {
-    let kind = resolve_unmanaged_undo_path(roots);
-    let len_dir = match kind {
-        UndoRootKind::Base(data) => {
-            let (base, _clean) = ensure_abs_dir_nofollow(&data)?;
-            ensure_private_subdir(&base, "len")?
-        }
-        UndoRootKind::Home(h) => {
-            let (home_dir, _clean) = ensure_abs_dir_nofollow(&h)?;
-            let local = ensure_shared_user_subdir(&home_dir, ".local")?;
-            let share = ensure_shared_user_subdir(&local, "share")?;
-            ensure_private_subdir(&share, "len")?
-        }
-        UndoRootKind::VarTmp(vt) => open_verified_var_tmp_len_dir(vt.as_deref())?.0,
-    };
-    let undo_root = ensure_private_subdir(&len_dir, "undo")?;
-    let ws_undo = ensure_private_subdir(&undo_root, ws_id)?;
-    let objects = ensure_private_subdir(&ws_undo, "objects")?;
-    let turns = ensure_private_subdir(&ws_undo, "turns")?;
-    let tmp = ensure_private_subdir(&ws_undo, "tmp")?;
-    Ok(UndoDirs {
-        ws_undo,
-        objects,
-        turns,
-        tmp,
-    })
-}
-
-fn open_existing_private_subdir(
-    parent: &SafeDir,
-    seg: &str,
-) -> Result<Option<SafeDir>, WorkspaceError> {
-    let uid = getuid().as_raw();
-    let fd = match openat(
-        &parent.fd,
-        seg,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "symlink refused at `{seg}`"
-            )));
-        }
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "open private subdir `{seg}`: {e}"
-            )));
-        }
-    };
-    let st = fstat(&fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-        || st.st_uid != uid
-        || (st.st_mode & 0o077) != 0
-    {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "directory `{seg}` has unsafe ownership or permissions ({:#o})",
-            st.st_mode & 0o777
-        )));
-    }
-    Ok(Some(SafeDir {
-        fd,
-        root_dev: st.st_dev,
-    }))
-}
-
-fn open_existing_abs_dir(abs_base: &Path) -> Result<Option<SafeDir>, WorkspaceError> {
-    let Some(fd) =
-        crate::store::open_existing_dir_checked(abs_base, false).map_err(map_store_dir_err)?
-    else {
-        return Ok(None);
-    };
-    let uid = getuid().as_raw();
-    let st = verify_shared_user_dir(&fd, &abs_base.display().to_string(), uid)?;
-    Ok(Some(SafeDir {
-        fd,
-        root_dev: st.st_dev,
-    }))
-}
-
-fn open_existing_var_tmp_len_dir(
-    var_tmp_root: Option<&Path>,
-) -> Result<Option<SafeDir>, WorkspaceError> {
-    let base = var_tmp_root
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/var/tmp"));
-    let base_fd = match open(
-        &base,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "open `{}`: {e}",
-                base.display()
-            )));
-        }
-    };
-    let uid = getuid().as_raw();
-    let dir_name = format!("len-{uid}");
-    let child_fd = match openat(
-        &base_fd,
-        &dir_name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(e) => {
-            return Err(WorkspaceError::UnsafeDirectory(format!(
-                "unsafe fallback dir `{}/{dir_name}`: {e}",
-                base.display()
-            )));
-        }
-    };
-    let st = fstat(&child_fd)
-        .map_err(|e| WorkspaceError::UnsafeDirectory(format!("fstat fallback dir: {e}")))?;
-    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-        || st.st_uid != uid
-        || (st.st_mode & 0o777) != 0o700
-    {
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "fallback dir `{}/{dir_name}` failed uid={} mode=0700 check (uid={}, mode={:#o})",
-            base.display(),
-            uid,
-            st.st_uid,
-            st.st_mode & 0o777
-        )));
-    }
-    Ok(Some(SafeDir {
-        fd: child_fd,
-        root_dev: st.st_dev,
-    }))
-}
-
-fn open_existing_unmanaged_undo_dirs(
-    ws_id: &str,
-    roots: Option<&UnmanagedStorageRoots>,
-) -> Result<Option<UndoDirs>, WorkspaceError> {
-    let kind = resolve_unmanaged_undo_path(roots);
-    let len_dir = match kind {
-        UndoRootKind::Base(data) => {
-            let Some(base) = open_existing_abs_dir(&data)? else {
-                return Ok(None);
-            };
-            let Some(len_dir) = open_existing_private_subdir(&base, "len")? else {
-                return Ok(None);
-            };
-            len_dir
-        }
-        UndoRootKind::Home(h) => {
-            let Some(home_dir) = open_existing_abs_dir(&h)? else {
-                return Ok(None);
-            };
-            let Some(local) = open_existing_shared_user_subdir(&home_dir, ".local")? else {
-                return Ok(None);
-            };
-            let Some(share) = open_existing_shared_user_subdir(&local, "share")? else {
-                return Ok(None);
-            };
-            let Some(len_dir) = open_existing_private_subdir(&share, "len")? else {
-                return Ok(None);
-            };
-            len_dir
-        }
-        UndoRootKind::VarTmp(vt) => {
-            let Some(len_dir) = open_existing_var_tmp_len_dir(vt.as_deref())? else {
-                return Ok(None);
-            };
-            len_dir
-        }
-    };
-
-    let Some(undo_root) = open_existing_private_subdir(&len_dir, "undo")? else {
-        return Ok(None);
-    };
-    let Some(ws_undo) = open_existing_private_subdir(&undo_root, ws_id)? else {
-        return Ok(None);
-    };
-    let Some(objects) = open_existing_private_subdir(&ws_undo, "objects")? else {
-        return Ok(None);
-    };
-    let Some(turns) = open_existing_private_subdir(&ws_undo, "turns")? else {
-        return Ok(None);
-    };
-    let Some(tmp) = open_existing_private_subdir(&ws_undo, "tmp")? else {
-        return Ok(None);
-    };
-    Ok(Some(UndoDirs {
-        ws_undo,
-        objects,
-        turns,
-        tmp,
-    }))
-}
-
-struct UndoDirs {
-    ws_undo: SafeDir,
-    objects: SafeDir,
-    turns: SafeDir,
-    tmp: SafeDir,
-}
-
-fn lock_undo(dir: &SafeDir) -> Result<StoreLock, WorkspaceError> {
-    lock_exclusive(dir, "LOCK")
-        .map(StoreLock)
-        .map_err(map_lenrek_error)
-}
-
-fn read_lock_undo(dir: &SafeDir) -> Result<Option<StoreLock>, WorkspaceError> {
-    lock_shared_existing(dir, "LOCK")
-        .map(|fd| fd.map(StoreLock))
-        .map_err(map_lenrek_error)
-}
-
-/// Kernel `flock(LOCK_EX | LOCK_NB)` leased shadow directory cleaned up automatically on Drop
-/// or reaped after process crash by `lenrek::fs::reap_dead_leased_dirs_in`.
-#[derive(Debug)]
-struct LeasedDirGuard {
-    path: PathBuf,
-    parent_fd: OwnedFd,
-    name: String,
-    lease_name: String,
-    lease_fd: OwnedFd,
-    root_dev: u64,
-    root_ino: u64,
-}
-
-impl Drop for LeasedDirGuard {
-    fn drop(&mut self) {
-        if remove_tree_force_in(
-            &self.parent_fd,
-            &self.name,
-            Some((self.root_dev, self.root_ino)),
-        )
-        .is_ok()
-        {
-            let _ = unlinkat(&self.parent_fd, &self.lease_name, AtFlags::empty());
-        }
-        let _ = &self.lease_fd;
-    }
-}
-
-fn create_leased_dir(
-    parent: &SafeDir,
-    canon_parent: &Path,
-    prefix: &str,
-) -> Result<LeasedDirGuard, WorkspaceError> {
-    reap_dead_leased_dirs_in(&parent.fd);
-    let pid = std::process::id();
-    let uid = getuid().as_raw();
-
-    for _ in 0..MAX_TEMP_LEASE_ATTEMPTS {
-        let seq = SHADOW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{prefix}-{pid}-{seq}");
-        let lease_name = lease_file_name(&name);
-        let lease_fd = match openat(
-            &parent.fd,
-            &lease_name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(WorkspaceError::Io(format!("create shadow lease: {e}"))),
-        };
-        if flock(&lease_fd, FlockOperation::NonBlockingLockExclusive).is_err() {
-            continue;
-        }
-        let Ok(lst) = fstat(&lease_fd) else {
-            continue;
-        };
-        let Ok(cur_st) = statat(&parent.fd, &lease_name, AtFlags::SYMLINK_NOFOLLOW) else {
-            continue;
-        };
-        if cur_st.st_dev != lst.st_dev || cur_st.st_ino != lst.st_ino {
-            continue;
-        }
-        if let Err(e) = write_all_fd(&lease_fd, LEASE_CREATING_HEADER.as_bytes()) {
-            let _ = unlinkat(&parent.fd, &lease_name, AtFlags::empty());
-            return Err(map_lenrek_error(e));
-        }
-
-        match mkdirat(&parent.fd, &name, Mode::from_bits_truncate(0o700)) {
-            Ok(()) => {
-                let post = (|| -> Result<(u64, u64), WorkspaceError> {
-                    let child_fd = openat2(
-                        &parent.fd,
-                        &name,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                        Mode::empty(),
-                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-                    )
-                    .map_err(|e| WorkspaceError::Io(format!("open leased dir: {e}")))?;
-                    let st = fstat(&child_fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-                    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-                        || st.st_uid != uid
-                        || (st.st_mode & 0o077) != 0
-                    {
-                        return Err(WorkspaceError::UnsafeDirectory(format!(
-                            "leased shadow dir `{name}` unsafe"
-                        )));
-                    }
-                    let line = format!("active {name} {} {}\n", st.st_dev, st.st_ino);
-                    write_all_fd(&lease_fd, line.as_bytes()).map_err(map_lenrek_error)?;
-                    Ok((st.st_dev, st.st_ino))
-                })();
-                match post {
-                    Ok((root_dev, root_ino)) => {
-                        let parent_fd = parent.dup_fd().map_err(map_lenrek_error)?;
-                        return Ok(LeasedDirGuard {
-                            path: canon_parent.join(&name),
-                            parent_fd,
-                            name,
-                            lease_name,
-                            lease_fd,
-                            root_dev,
-                            root_ino,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = unlinkat(&parent.fd, &name, AtFlags::REMOVEDIR);
-                        let _ = unlinkat(&parent.fd, &lease_name, AtFlags::empty());
-                        return Err(e);
-                    }
-                }
-            }
-            Err(Errno::EXIST) => {
-                let _ = unlinkat(&parent.fd, &lease_name, AtFlags::empty());
-                continue;
-            }
-            Err(e) => {
-                let _ = unlinkat(&parent.fd, &lease_name, AtFlags::empty());
-                return Err(WorkspaceError::Io(format!("mkdir leased dir: {e}")));
-            }
-        }
-    }
-    Err(WorkspaceError::Io(
-        "exhausted shadow lease candidates".to_string(),
-    ))
-}
-
-fn write_private_0600_atomic(
-    dir: &SafeDir,
-    leaf: &str,
-    bytes: &[u8],
-) -> Result<(), WorkspaceError> {
-    let pid = std::process::id();
-    let seq = UNDO_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".len.tmp.{pid}.{seq}");
-    let fd = openat(
-        &dir.fd,
-        &tmp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )
-    .map_err(|e| WorkspaceError::Io(format!("create private tmp `{tmp}`: {e}")))?;
-    let res = (|| -> Result<(), WorkspaceError> {
-        write_all_fd(&fd, bytes).map_err(map_lenrek_error)?;
-        fchmod(&fd, Mode::from_bits_truncate(0o600))
-            .map_err(|e| WorkspaceError::Io(format!("fchmod `{tmp}`: {e}")))?;
-        fsync(&fd).map_err(|e| WorkspaceError::Io(format!("fsync `{tmp}`: {e}")))?;
-        Ok(())
-    })();
-    drop(fd);
-    if let Err(e) = res {
-        let _ = unlinkat(&dir.fd, &tmp, AtFlags::empty());
-        return Err(e);
-    }
-    if let Err(e) = renameat(&dir.fd, &tmp, &dir.fd, leaf) {
-        let _ = unlinkat(&dir.fd, &tmp, AtFlags::empty());
-        return Err(WorkspaceError::Io(format!("rename `{leaf}`: {e}")));
-    }
-    fsync(&dir.fd).map_err(|e| WorkspaceError::Io(format!("fsync dir `{leaf}`: {e}")))?;
-    Ok(())
-}
-
-fn store_private_blob_0600(
-    objs: &SafeDir,
-    src: &SafeDir,
-    rel: &str,
-    expected_sha: &str,
-) -> Result<(), WorkspaceError> {
-    if let Ok(st) = statat(&objs.fd, expected_sha, AtFlags::SYMLINK_NOFOLLOW) {
-        if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
-            objs.verify_blob_file(expected_sha)
-                .map_err(map_lenrek_error)?;
-            return Ok(());
-        }
-        return Err(WorkspaceError::UnsafeDirectory(format!(
-            "non-regular CAS object `{expected_sha}`"
-        )));
-    }
-    let (sfd, _) = src.open_file_ro(rel).map_err(map_lenrek_error)?;
-    let pid = std::process::id();
-    let seq = UNDO_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".len.tmp.{pid}.{seq}");
-    let dfd = openat(
-        &objs.fd,
-        &tmp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )
-    .map_err(|e| WorkspaceError::Io(format!("create CAS tmp: {e}")))?;
-
-    let res = (|| -> Result<(), WorkspaceError> {
-        let mut hasher = BlobHasher::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            match rustix::io::read(&sfd, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&buf[..n]);
-                    write_all_fd(&dfd, &buf[..n]).map_err(map_lenrek_error)?;
-                }
-                Err(Errno::INTR | Errno::AGAIN) => continue,
-                Err(e) => return Err(WorkspaceError::Io(e.to_string())),
-            }
-        }
-        if hasher.finish() != expected_sha {
-            return Err(WorkspaceError::CasConflict(format!(
-                "blob hash mismatch storing `{rel}`"
-            )));
-        }
-        fchmod(&dfd, Mode::from_bits_truncate(0o600))
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        fsync(&dfd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        Ok(())
-    })();
-    drop(dfd);
-    if let Err(e) = res {
-        let _ = unlinkat(&objs.fd, &tmp, AtFlags::empty());
-        return Err(e);
-    }
-    if let Err(e) = renameat(&objs.fd, &tmp, &objs.fd, expected_sha) {
-        let _ = unlinkat(&objs.fd, &tmp, AtFlags::empty());
-        return Err(WorkspaceError::Io(format!("rename CAS blob: {e}")));
-    }
-    fsync(&objs.fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum UnmanagedWalOp {
-    Apply,
-    Revert,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnmanagedWal {
-    op: UnmanagedWalOp,
-    undo_id: String,
-    stage_prefix: String,
-    delta: Delta,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UndoPointer {
-    latest_id: String,
-    session_id: String,
-    seq: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UndoRecord {
-    id: String,
-    parent_id: Option<String>,
-    parent_session: Option<String>,
-    parent_seq: Option<u64>,
-    session_id: String,
-    seq: u64,
-    delta: Delta,
 }
 
 #[derive(Debug, Clone)]
@@ -930,8 +104,7 @@ pub struct UnmanagedWorkspace {
     staged_proposal: Option<StagedUnmanagedProposal>,
     next_shadow_id: u64,
     next_proposal_id: u64,
-    next_undo_seq: u64,
-    cached_latest_id: Option<String>,
+    journal: UndoJournal,
 }
 
 impl UnmanagedWorkspace {
@@ -944,10 +117,15 @@ impl UnmanagedWorkspace {
         config: WorkspaceConfig,
         actor_runner: Arc<dyn ActorCommandRunner>,
     ) -> Result<Self, WorkspaceError> {
-        validate_session_id(&config.session_id)?;
         let canon_root = fs::canonicalize(root).map_err(WorkspaceError::from)?;
         let _ = SafeDir::open_root(&canon_root).map_err(map_lenrek_error)?;
         let ws_id = workspace_id_for_root(&canon_root);
+        let journal = UndoJournal::new(
+            ws_id.clone(),
+            config.unmanaged_roots.clone(),
+            &config.session_id,
+            unmanaged_ignore_law(),
+        )?;
         Ok(Self {
             canon_root,
             ws_id,
@@ -959,8 +137,7 @@ impl UnmanagedWorkspace {
             staged_proposal: None,
             next_shadow_id: 1,
             next_proposal_id: 1,
-            next_undo_seq: 1,
-            cached_latest_id: None,
+            journal,
         })
     }
 
@@ -977,15 +154,6 @@ impl UnmanagedWorkspace {
             }),
             None => SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error),
         }
-    }
-
-    fn verify_live_read_set(&self) -> Result<(), WorkspaceError> {
-        if self.read_set.live_entries().is_empty() {
-            return Ok(());
-        }
-        let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
-        self.read_set
-            .verify_live_all(None, |path| probe_safe_dir_file_meta(&ws_dir, path))
     }
 
     fn verify_target_read_drift(&self, rel: &str) -> Result<(), WorkspaceError> {
@@ -1038,7 +206,10 @@ impl UnmanagedWorkspace {
         }
 
         // Lazy W' activation: verify read_set drift BEFORE creating shadow.
-        self.verify_live_read_set()?;
+        if !self.read_set.live_entries().is_empty() {
+            let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
+            verify_live_read_set(&self.read_set, &ws_dir)?;
+        }
 
         let (cache_ws_dir, cache_ws_path) =
             resolve_unmanaged_shadow_ws_dir(&self.ws_id, self.config.unmanaged_roots.as_ref())?;
@@ -1046,7 +217,10 @@ impl UnmanagedWorkspace {
             || self.canon_root.starts_with(&cache_ws_path)
         {
             return Err(WorkspaceError::UnsafeDirectory(
-                "unmanaged shadow base overlaps workspace".to_string(),
+                "this folder contains Len's own storage, so it cannot be copied into a shadow. \
+                 Start Len in a project folder, or use --actor-sandbox system for commands \
+                 that act on the live system."
+                    .to_string(),
             ));
         }
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
@@ -1098,158 +272,6 @@ impl UnmanagedWorkspace {
             )));
         }
         Ok(())
-    }
-
-    fn recover_wal_locked(&self, dirs: &UndoDirs, ws_dir: &SafeDir) -> Result<(), WorkspaceError> {
-        let Some(wal_bytes) = dirs
-            .ws_undo
-            .read_file_bytes_opt_limited("wal.json", MAX_WAL_JSON_BYTES)
-            .map_err(map_lenrek_error)?
-        else {
-            return Ok(());
-        };
-        let wal: UnmanagedWal = serde_json::from_slice(&wal_bytes)
-            .map_err(|e| WorkspaceError::LiveDiverged(format!("corrupt unmanaged WAL: {e}")))?;
-
-        // Reap any leftover sibling `.len-stage.*` temp files in target parents.
-        reap_in_target_stage_files(ws_dir, &wal.delta, &wal.stage_prefix);
-
-        let latest_ptr = dirs
-            .ws_undo
-            .read_file_bytes_opt_limited("latest.json", MAX_WAL_JSON_BYTES)
-            .map_err(map_lenrek_error)?
-            .and_then(|b| serde_json::from_slice::<UndoPointer>(&b).ok());
-
-        let committed_target = latest_ptr
-            .as_ref()
-            .is_some_and(|p| p.latest_id == wal.undo_id);
-        let recovery_delta = match wal.op {
-            UnmanagedWalOp::Apply => {
-                if committed_target {
-                    wal.delta
-                } else {
-                    invert(&wal.delta)
-                }
-            }
-            UnmanagedWalOp::Revert => {
-                if committed_target {
-                    invert(&wal.delta)
-                } else {
-                    wal.delta
-                }
-            }
-        };
-
-        let stage_loc = select_stage_location(ws_dir, &dirs.tmp, &wal.stage_prefix)?;
-        apply_delta_safe(
-            ws_dir,
-            &BlobSource::Cas(&dirs.objects),
-            stage_loc,
-            &recovery_delta,
-            Some(&self.ignore_law),
-            Some(&self.ignore_law),
-            UnignoredPutMode::PreserveIfMatchingOrRestore,
-        )?;
-
-        unlinkat(&dirs.ws_undo.fd, "wal.json", AtFlags::empty())
-            .map_err(|e| WorkspaceError::Io(format!("unlink WAL: {e}")))?;
-        fsync(&dirs.ws_undo.fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        Ok(())
-    }
-
-    fn load_latest_undo(
-        &self,
-        dirs: &UndoDirs,
-    ) -> Result<Option<(UndoPointer, UndoRecord)>, WorkspaceError> {
-        let Some(ptr_bytes) = dirs
-            .ws_undo
-            .read_file_bytes_opt_limited("latest.json", MAX_WAL_JSON_BYTES)
-            .map_err(map_lenrek_error)?
-        else {
-            return Ok(None);
-        };
-        let ptr: UndoPointer = serde_json::from_slice(&ptr_bytes)
-            .map_err(|e| WorkspaceError::Io(format!("corrupt undo latest.json: {e}")))?;
-        validate_session_id(&ptr.session_id)?;
-        let Some(sess_dir) = open_existing_private_subdir(&dirs.turns, &ptr.session_id)? else {
-            return Err(WorkspaceError::Io(format!(
-                "missing undo session dir `{}`",
-                ptr.session_id
-            )));
-        };
-        let rec_name = format!("{}.json", ptr.seq);
-        let rec_bytes = sess_dir
-            .read_file_bytes_limited(&rec_name, MAX_WAL_JSON_BYTES)
-            .map_err(map_lenrek_error)?;
-        let rec: UndoRecord = serde_json::from_slice(&rec_bytes)
-            .map_err(|e| WorkspaceError::Io(format!("corrupt undo record: {e}")))?;
-        Ok(Some((ptr, rec)))
-    }
-
-    fn next_session_undo_seq(
-        &self,
-        dirs: &UndoDirs,
-        prev_ptr: Option<&(UndoPointer, UndoRecord)>,
-    ) -> Result<u64, WorkspaceError> {
-        let mut max_seq = self.next_undo_seq.saturating_sub(1);
-        if let Some((ptr, _)) = prev_ptr
-            && ptr.session_id == self.config.session_id
-        {
-            max_seq = max_seq.max(ptr.seq);
-        }
-        if let Some(sess_dir) = open_existing_private_subdir(&dirs.turns, &self.config.session_id)?
-        {
-            for raw in read_dir_raw(&sess_dir.fd).map_err(map_lenrek_error)? {
-                let Ok(name) = raw.into_string() else {
-                    continue;
-                };
-                if let Some(stem) = name.strip_suffix(".json")
-                    && let Ok(n) = stem.parse::<u64>()
-                {
-                    max_seq = max_seq.max(n);
-                }
-            }
-        }
-        max_seq
-            .checked_add(1)
-            .ok_or_else(|| WorkspaceError::Io("undo sequence overflow".to_string()))
-    }
-
-    fn rollback_failed_apply(
-        &self,
-        dirs: &UndoDirs,
-        ws_dir: &SafeDir,
-        stage_loc: lenrek::fs::StageLocation<'_>,
-        staged_delta: &[DeltaEntry],
-    ) {
-        let inv = invert(staged_delta);
-        let _ = apply_delta_safe(
-            ws_dir,
-            &BlobSource::Cas(&dirs.objects),
-            stage_loc,
-            &inv,
-            Some(&self.ignore_law),
-            Some(&self.ignore_law),
-            UnignoredPutMode::PreserveIfMatchingOrRestore,
-        );
-        let _ = unlinkat(&dirs.ws_undo.fd, "wal.json", AtFlags::empty());
-    }
-
-    fn scan_revert_drifted_paths(
-        &self,
-        ws_dir: &SafeDir,
-        delta: &[DeltaEntry],
-    ) -> Result<Vec<String>, WorkspaceError> {
-        let live_u = ws_dir
-            .scan_tree(&self.ignore_law)
-            .map_err(map_lenrek_error)?;
-        let mut drifted = Vec::new();
-        for d in delta {
-            if live_u.get(&d.path) != d.new.as_ref() {
-                drifted.push(d.path.clone());
-            }
-        }
-        Ok(drifted)
     }
 
     fn exec_shadow_diff_impl(&self, args: &Value) -> Result<ToolResult, WorkspaceError> {
@@ -1494,7 +516,7 @@ impl Workspace for UnmanagedWorkspace {
             state: WorkspaceState::Unmanaged,
             root: self.canon_root.clone(),
             detail: None,
-            head_hash: self.cached_latest_id.clone(),
+            head_hash: self.journal.head().map(str::to_string),
             world_hash: None,
             law_hash: None,
             energy: None,
@@ -1748,7 +770,6 @@ impl Workspace for UnmanagedWorkspace {
                 "commit forbidden in shadow or read-only mode".to_string(),
             ));
         }
-        validate_session_id(&self.config.session_id)?;
         let Some(staged) = self.staged_proposal.as_ref() else {
             return Err(WorkspaceError::ProposalNotFound(proposal_id));
         };
@@ -1762,100 +783,39 @@ impl Workspace for UnmanagedWorkspace {
             .as_ref()
             .ok_or_else(|| WorkspaceError::Rejected("no active shadow".to_string()))?;
 
-        let dirs = ensure_unmanaged_undo_dirs(&self.ws_id, self.config.unmanaged_roots.as_ref())?;
-        let _lock = lock_undo(&dirs.ws_undo)?;
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
-        self.recover_wal_locked(&dirs, &ws_dir)?;
-
-        // CAS check: live disk must match baseline `U_1` and read_set.
-        let live_u = ws_dir
-            .scan_tree(&self.ignore_law)
-            .map_err(map_lenrek_error)?;
-        if live_u != sh.base_tree {
-            return Err(WorkspaceError::CasConflict(
-                "live workspace modified concurrently since shadow creation".to_string(),
-            ));
-        }
-        self.verify_live_read_set()
-            .map_err(|e| WorkspaceError::CasConflict(e.to_string()))?;
-
-        // Store pre-images (from live ws) and post-images (from W') in XDG CAS before WAL/apply.
-        for d in &staged_delta {
-            if let Some(Entry::File { sha256, .. }) = &d.old {
-                store_private_blob_0600(&dirs.objects, &ws_dir, &d.path, sha256)?;
-            }
-            if let Some(Entry::File { sha256, .. }) = &d.new {
-                store_private_blob_0600(&dirs.objects, &sh.dir, &d.path, sha256)?;
-            }
-        }
-
-        let prev_ptr = self.load_latest_undo(&dirs)?;
-        let seq = self.next_session_undo_seq(&dirs, prev_ptr.as_ref())?;
-        let undo_id = format!("{}-{}-{}", self.config.session_id, seq, ulid::Ulid::new());
-
-        let wal = UnmanagedWal {
-            op: UnmanagedWalOp::Apply,
-            undo_id: undo_id.clone(),
-            stage_prefix: UNMANAGED_STAGE_PREFIX.to_string(),
-            delta: staged_delta.clone(),
-        };
-        let wal_bytes =
-            serde_json::to_vec_pretty(&wal).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        write_private_0600_atomic(&dirs.ws_undo, "wal.json", &wal_bytes)?;
-
-        let stage_loc = select_stage_location(&ws_dir, &dirs.tmp, UNMANAGED_STAGE_PREFIX)?;
-        if let Err(e) = apply_delta_safe(
+        let undo_id = self.journal.record(
             &ws_dir,
-            &BlobSource::Cas(&dirs.objects),
-            stage_loc,
-            &staged_delta,
-            Some(&self.ignore_law),
-            Some(&self.ignore_law),
-            UnignoredPutMode::PreserveIfMatchingOrRestore,
-        ) {
-            self.rollback_failed_apply(&dirs, &ws_dir, stage_loc, &staged_delta);
-            return Err(e);
-        }
+            Change {
+                delta: &staged_delta,
+                content: NewContent::Tree(&sh.dir),
+                modes: None,
+            },
+            || {
+                let live = ws_dir
+                    .scan_tree(&self.ignore_law)
+                    .map_err(map_lenrek_error)?;
+                if live != sh.base_tree {
+                    return Err(WorkspaceError::CasConflict(
+                        "live workspace modified concurrently since shadow creation".to_string(),
+                    ));
+                }
+                verify_live_read_set(&self.read_set, &ws_dir)
+                    .map_err(|e| WorkspaceError::CasConflict(e.to_string()))
+            },
+            || {
+                let live = ws_dir
+                    .scan_tree(&self.ignore_law)
+                    .map_err(map_lenrek_error)?;
+                if live != staged_u2 {
+                    return Err(WorkspaceError::CasConflict(
+                        "post-apply workspace mismatch".to_string(),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
 
-        let post_u = ws_dir
-            .scan_tree(&self.ignore_law)
-            .map_err(map_lenrek_error)?;
-        if post_u != staged_u2 {
-            self.rollback_failed_apply(&dirs, &ws_dir, stage_loc, &staged_delta);
-            return Err(WorkspaceError::CasConflict(
-                "post-apply workspace mismatch".to_string(),
-            ));
-        }
-
-        let sess_dir = ensure_private_subdir(&dirs.turns, &self.config.session_id)?;
-        let rec = UndoRecord {
-            id: undo_id.clone(),
-            parent_id: prev_ptr.as_ref().map(|(p, _)| p.latest_id.clone()),
-            parent_session: prev_ptr.as_ref().map(|(p, _)| p.session_id.clone()),
-            parent_seq: prev_ptr.as_ref().map(|(p, _)| p.seq),
-            session_id: self.config.session_id.clone(),
-            seq,
-            delta: staged_delta.clone(),
-        };
-        let rec_bytes =
-            serde_json::to_vec_pretty(&rec).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        write_private_0600_atomic(&sess_dir, &format!("{seq}.json"), &rec_bytes)?;
-
-        let ptr = UndoPointer {
-            latest_id: undo_id.clone(),
-            session_id: self.config.session_id.clone(),
-            seq,
-        };
-        let ptr_bytes =
-            serde_json::to_vec_pretty(&ptr).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        write_private_0600_atomic(&dirs.ws_undo, "latest.json", &ptr_bytes)?;
-
-        unlinkat(&dirs.ws_undo.fd, "wal.json", AtFlags::empty())
-            .map_err(|e| WorkspaceError::Io(format!("unlink wal.json: {e}")))?;
-        fsync(&dirs.ws_undo.fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-
-        self.next_undo_seq = seq + 1;
-        self.cached_latest_id = Some(undo_id.clone());
         self.active_shadow = None;
         self.staged_proposal = None;
         self.read_set.clear_all();
@@ -1930,38 +890,8 @@ impl Workspace for UnmanagedWorkspace {
     }
 
     fn stage_revert(&mut self) -> Result<RevertStageOutput, WorkspaceError> {
-        let Some(dirs) =
-            open_existing_unmanaged_undo_dirs(&self.ws_id, self.config.unmanaged_roots.as_ref())?
-        else {
-            return Err(WorkspaceError::NothingToRevert);
-        };
-        let _shared = read_lock_undo(&dirs.ws_undo)?;
-        if dirs
-            .ws_undo
-            .leaf_kind_nofollow("wal.json")
-            .map_err(map_lenrek_error)?
-            .is_some()
-        {
-            return Err(WorkspaceError::LiveDiverged(
-                "unresolved unmanaged WAL present".to_string(),
-            ));
-        }
-        let Some((_, rec)) = self.load_latest_undo(&dirs)? else {
-            return Err(WorkspaceError::NothingToRevert);
-        };
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
-        let drifted = self.scan_revert_drifted_paths(&ws_dir, &rec.delta)?;
-        Ok(RevertStageOutput {
-            expected_head: rec.id.clone(),
-            parent_head: rec.parent_id.clone(),
-            preview: format!(
-                "revert unmanaged commit {} ({} files)",
-                rec.id,
-                rec.delta.len()
-            ),
-            step_kind: "unmanaged".to_string(),
-            cas_drifted_paths: drifted,
-        })
+        self.journal.plan_revert(&ws_dir)
     }
 
     fn commit_revert(
@@ -1969,167 +899,34 @@ impl Workspace for UnmanagedWorkspace {
         expected_head: &str,
         force: bool,
     ) -> Result<RevertCommitOutcome, WorkspaceError> {
-        let Some(dirs) =
-            open_existing_unmanaged_undo_dirs(&self.ws_id, self.config.unmanaged_roots.as_ref())?
-        else {
-            return Err(WorkspaceError::NothingToRevert);
-        };
-        let _lock = lock_undo(&dirs.ws_undo)?;
         let ws_dir = SafeDir::open_root(&self.canon_root).map_err(map_lenrek_error)?;
-        self.recover_wal_locked(&dirs, &ws_dir)?;
-
-        let Some((_ptr, rec)) = self.load_latest_undo(&dirs)? else {
-            return Err(WorkspaceError::NothingToRevert);
-        };
-        if rec.id != expected_head {
-            return Err(WorkspaceError::CasConflict(format!(
-                "undo HEAD changed (expected {expected_head}, got {})",
-                rec.id
-            )));
-        }
-
-        // Verify SHA-256 CAS of every touched file all-or-nothing before mutating any file.
-        if !force {
-            let drifted = self.scan_revert_drifted_paths(&ws_dir, &rec.delta)?;
-            if !drifted.is_empty() {
-                return Err(WorkspaceError::CasConflict(format!(
-                    "live file(s) changed since commit: {}",
-                    drifted.join(", ")
-                )));
-            }
-        }
-
-        let inv = invert(&rec.delta);
-        for d in &inv {
-            if let Some(Entry::File { sha256, .. }) = &d.new {
-                dirs.objects.verify_blob_file(sha256).map_err(|e| {
-                    WorkspaceError::CasConflict(format!(
-                        "missing pre-image blob `{}` for `{}`: {e}",
-                        &sha256[..12.min(sha256.len())],
-                        d.path
-                    ))
-                })?;
-            }
-        }
-
-        let wal = UnmanagedWal {
-            op: UnmanagedWalOp::Revert,
-            undo_id: rec.id.clone(),
-            stage_prefix: UNMANAGED_STAGE_PREFIX.to_string(),
-            delta: inv.clone(),
-        };
-        let wal_bytes =
-            serde_json::to_vec_pretty(&wal).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        write_private_0600_atomic(&dirs.ws_undo, "wal.json", &wal_bytes)?;
-
-        let stage_loc = select_stage_location(&ws_dir, &dirs.tmp, UNMANAGED_STAGE_PREFIX)?;
-        apply_delta_safe(
-            &ws_dir,
-            &BlobSource::Cas(&dirs.objects),
-            stage_loc,
-            &inv,
-            Some(&self.ignore_law),
-            Some(&self.ignore_law),
-            UnignoredPutMode::PreserveIfMatchingOrRestore,
-        )?;
-
-        match (&rec.parent_id, &rec.parent_session, rec.parent_seq) {
-            (Some(pid), Some(psess), Some(pseq))
-                if validate_session_id(psess).is_ok()
-                    && open_existing_private_subdir(&dirs.turns, psess)
-                        .ok()
-                        .flatten()
-                        .and_then(|sdir| {
-                            sdir.leaf_kind_nofollow(&format!("{pseq}.json"))
-                                .ok()
-                                .flatten()
-                        })
-                        == Some(lenrek::fs::LeafKind::RegularFile) =>
-            {
-                let ptr = UndoPointer {
-                    latest_id: pid.clone(),
-                    session_id: psess.clone(),
-                    seq: pseq,
-                };
-                let ptr_bytes = serde_json::to_vec_pretty(&ptr)
-                    .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-                write_private_0600_atomic(&dirs.ws_undo, "latest.json", &ptr_bytes)?;
-            }
-            _ => {
-                let _ = unlinkat(&dirs.ws_undo.fd, "latest.json", AtFlags::empty());
-                fsync(&dirs.ws_undo.fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-            }
-        }
-
-        unlinkat(&dirs.ws_undo.fd, "wal.json", AtFlags::empty())
-            .map_err(|e| WorkspaceError::Io(format!("unlink wal.json: {e}")))?;
-        fsync(&dirs.ws_undo.fd).map_err(|e| WorkspaceError::Io(e.to_string()))?;
-
-        self.cached_latest_id = rec.parent_id.clone();
+        let outcome = self.journal.revert(&ws_dir, expected_head, force)?;
         self.active_shadow = None;
         self.staged_proposal = None;
         self.read_set.clear_all();
-
-        Ok(RevertCommitOutcome {
-            reverted_head: rec.id,
-            new_head: rec.parent_id,
-            changed_files: inv.len(),
-        })
+        Ok(outcome)
     }
 }
 
-fn reap_in_target_stage_files(ws: &SafeDir, delta: &[DeltaEntry], prefix: &str) {
-    let mut parents = BTreeSet::new();
-    for d in delta {
-        if let Some((p, _)) = d.path.rsplit_once('/') {
-            parents.insert(p.to_string());
-        } else {
-            parents.insert(String::new());
-        }
-    }
-    let marker = format!("{prefix}.");
-    for p in parents {
-        let dir = if p.is_empty() {
-            SafeDir {
-                fd: match ws.dup_fd() {
-                    Ok(fd) => fd,
-                    Err(_) => continue,
-                },
-                root_dev: ws.root_dev,
-            }
-        } else {
-            match ws.open_subdir(&p) {
-                Ok(d) => d,
-                Err(_) => continue,
-            }
-        };
-        let Ok(names) = read_dir_raw(&dir.fd) else {
-            continue;
-        };
-        for raw in names {
-            let Ok(name) = raw.to_str() else {
-                continue;
-            };
-            if !name.starts_with(&marker) {
-                continue;
-            }
-            if let Ok(st) = statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                && st.st_dev == dir.root_dev
-                && matches!(
-                    FileType::from_raw_mode(st.st_mode as _),
-                    FileType::RegularFile | FileType::Symlink
-                )
-            {
-                let _ = unlinkat(&dir.fd, name, AtFlags::empty());
-            }
-        }
-    }
+/// Fail if any file read from the live tree has changed since.
+pub(super) fn verify_live_read_set(
+    read_set: &ReadSet,
+    ws_dir: &SafeDir,
+) -> Result<(), WorkspaceError> {
+    read_set.verify_live_all(None, |path| probe_safe_dir_file_meta(ws_dir, path))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage::*;
     use super::super::tools::run_confined_actor_command;
+    use super::super::undo::store_private_blob_0600;
     use super::*;
+    use crate::workspace::UnmanagedStorageRoots;
+    use lenrek::kernel::{DeltaEntry, Entry, invert};
+    use rustix::fs::{AtFlags, FlockOperation, flock, fstat, unlinkat};
+    use rustix::io::Errno;
+    use rustix::process::getuid;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
 
@@ -2153,6 +950,13 @@ mod tests {
             probe().unwrap();
             drop(inherited);
         }
+    }
+
+    /// Undo ids are `<session>-<seq>-<ulid>`. Records are stored as `<session>/<seq>.json`.
+    fn undo_record_path(undo_id: &str) -> String {
+        let mut parts = undo_id.rsplitn(3, '-').skip(1);
+        let (seq, session) = (parts.next().unwrap(), parts.next().unwrap());
+        format!("{session}/{seq}.json")
     }
 
     fn test_config(roots: UnmanagedStorageRoots) -> WorkspaceConfig {
@@ -2540,7 +1344,7 @@ mod tests {
             home: Some(root.join("home")),
             var_tmp_root: Some(root.join("var_tmp")),
         };
-        let ws = UnmanagedWorkspace::open(&ws_path, test_config(roots.clone())).unwrap();
+        let mut ws = UnmanagedWorkspace::open(&ws_path, test_config(roots.clone())).unwrap();
         let dirs = ensure_unmanaged_undo_dirs(ws.workspace_id(), Some(&roots)).unwrap();
 
         // Store baseline blob in CAS and simulate a crashed Apply WAL + leftover stage file
@@ -2551,11 +1355,11 @@ mod tests {
         fs::write(ws_path.join("a.txt"), "crashed\n").unwrap();
         fs::write(ws_path.join(".len-stage.9999.1"), "leftover\n").unwrap();
 
-        let crashed_wal = UnmanagedWal {
-            op: UnmanagedWalOp::Apply,
-            undo_id: "uncommitted-crash-id".to_string(),
-            stage_prefix: UNMANAGED_STAGE_PREFIX.to_string(),
-            delta: vec![DeltaEntry {
+        let crashed_wal = json!({
+            "op": "apply",
+            "undo_id": "uncommitted-crash-id",
+            "stage_prefix": ".len-stage",
+            "delta": [DeltaEntry {
                 path: "a.txt".to_string(),
                 old: Some(Entry::File {
                     sha256: base_sha,
@@ -2566,7 +1370,7 @@ mod tests {
                     exec: false,
                 }),
             }],
-        };
+        });
         write_private_0600_atomic(
             &dirs.ws_undo,
             "wal.json",
@@ -2575,7 +1379,7 @@ mod tests {
         .unwrap();
 
         // Recovering WAL on next commit restores baseline and cleans staging and wal files
-        ws.recover_wal_locked(&dirs, &ws_dir).unwrap();
+        assert!(ws.commit_revert("no-such-change", false).is_err());
         assert_eq!(
             fs::read_to_string(ws_path.join("a.txt")).unwrap(),
             "baseline\n"
@@ -2668,11 +1472,11 @@ mod tests {
             sess_dir.join("2.json").exists(),
             "2.json must be created on resumed session"
         );
-        let rec2: UndoRecord =
+        let rec2: Value =
             serde_json::from_slice(&fs::read(sess_dir.join("2.json")).unwrap()).unwrap();
-        assert_eq!(rec2.seq, 2);
-        assert_eq!(rec2.parent_seq, Some(1));
-        assert_eq!(rec2.parent_id.as_deref(), Some(c1.head_hash.as_str()));
+        assert_eq!(rec2["seq"], 2);
+        assert_eq!(rec2["parent_seq"], 1);
+        assert_eq!(rec2["parent_id"], c1.head_hash);
 
         // Revert step 2 -> v1, then revert step 1 -> v0
         ws2.commit_revert(&c2.head_hash, false).unwrap();
@@ -3193,27 +1997,32 @@ mod tests {
         };
         let committed = ws.commit_proposal(prop.proposal_id, "step 1").unwrap();
         let dirs = ensure_unmanaged_undo_dirs(ws.workspace_id(), Some(&roots)).unwrap();
-        let ws_dir = SafeDir::open_root(&ws_path).unwrap();
-        let (_, rec) = ws.load_latest_undo(&dirs).unwrap().unwrap();
-        let inv = invert(&rec.delta);
+        let record: Value = serde_json::from_slice(
+            &dirs
+                .turns
+                .read_file_bytes(&undo_record_path(&committed.head_hash))
+                .unwrap(),
+        )
+        .unwrap();
+        let inv = invert(&serde_json::from_value::<Delta>(record["delta"].clone()).unwrap());
 
         // 3a. Crash during Revert BEFORE latest.json updated: latest.json still equals rec.id ->
         //     recover_wal_locked restores post-commit ("after\n") and cleans leftover stage & WAL.
         fs::write(ws_path.join("a.txt"), "before\n").unwrap();
         fs::write(ws_path.join(".len-stage.9999.2"), "leftover\n").unwrap();
-        let revert_wal = UnmanagedWal {
-            op: UnmanagedWalOp::Revert,
-            undo_id: committed.head_hash.clone(),
-            stage_prefix: UNMANAGED_STAGE_PREFIX.to_string(),
-            delta: inv.clone(),
-        };
+        let revert_wal = json!({
+            "op": "revert",
+            "undo_id": committed.head_hash,
+            "stage_prefix": ".len-stage",
+            "delta": inv,
+        });
         write_private_0600_atomic(
             &dirs.ws_undo,
             "wal.json",
             &serde_json::to_vec_pretty(&revert_wal).unwrap(),
         )
         .unwrap();
-        ws.recover_wal_locked(&dirs, &ws_dir).unwrap();
+        assert!(ws.commit_revert("no-such-change", false).is_err());
         assert_eq!(
             fs::read_to_string(ws_path.join("a.txt")).unwrap(),
             "after\n"
@@ -3236,7 +2045,7 @@ mod tests {
             &serde_json::to_vec_pretty(&revert_wal).unwrap(),
         )
         .unwrap();
-        ws.recover_wal_locked(&dirs, &ws_dir).unwrap();
+        assert!(ws.commit_revert("no-such-change", false).is_err());
         assert_eq!(
             fs::read_to_string(ws_path.join("a.txt")).unwrap(),
             "before\n"
@@ -3456,5 +2265,96 @@ mod tests {
             StageGovernanceOutcome::ProposalStaged(_)
         ));
         assert!(!repo.join("note").exists());
+    }
+
+    /// Commit `after.txt` over `before`, returning the workspace, the project and the undo directory.
+    fn committed_edit(tmp: &TempDir) -> (UnmanagedWorkspace, PathBuf, PathBuf, String) {
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a.txt"), "before\n").unwrap();
+        let roots = UnmanagedStorageRoots {
+            xdg_cache_home: Some(root.join("cache")),
+            xdg_data_home: Some(root.join("data")),
+            home: Some(root.join("home")),
+            var_tmp_root: None,
+        };
+        let mut ws = UnmanagedWorkspace::open(&project, test_config(roots)).unwrap();
+        assert!(
+            ws.execute_tool(
+                "write_file",
+                r#"{"path":"a.txt","content":"after\n"}"#,
+                &ToolContext::default()
+            )
+            .ok
+        );
+        let StageGovernanceOutcome::ProposalStaged(proposal) =
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!("expected ProposalStaged");
+        };
+        let head = ws
+            .commit_proposal(proposal.proposal_id, "")
+            .unwrap()
+            .head_hash;
+        let undo = root.join("data/len/undo").join(ws.workspace_id());
+        (ws, project, undo, head)
+    }
+
+    #[test]
+    fn recovery_never_overwrites_a_file_someone_else_changed_unless_forced() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = crate::private_tempdir();
+        let (mut ws, project, undo, head) = committed_edit(&tmp);
+        let record: Value = serde_json::from_slice(
+            &fs::read(undo.join("turns").join(undo_record_path(&head))).unwrap(),
+        )
+        .unwrap();
+        // An interrupted second write, after which the user repaired the file by hand.
+        let wal = json!({
+            "op": "apply",
+            "undo_id": "interrupted",
+            "stage_prefix": ".len-stage",
+            "delta": record["delta"],
+        });
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(undo.join("wal.json"))
+            .unwrap();
+        serde_json::to_writer(file, &wal).unwrap();
+        fs::write(project.join("a.txt"), "repaired by hand\n").unwrap();
+
+        assert!(
+            ws.execute_tool(
+                "write_file",
+                r#"{"path":"b.txt","content":"new\n"}"#,
+                &ToolContext::default()
+            )
+            .ok
+        );
+        let StageGovernanceOutcome::ProposalStaged(proposal) =
+            ws.stage_governance(GovernanceKind::TurnEnd).unwrap()
+        else {
+            panic!("expected ProposalStaged");
+        };
+        let refused = ws.commit_proposal(proposal.proposal_id, "").unwrap_err();
+        assert!(matches!(refused, WorkspaceError::LiveDiverged(ref m) if m.contains("a.txt")));
+
+        let plan = ws.stage_revert().unwrap();
+        assert_eq!(plan.expected_head, "interrupted");
+        assert_eq!(plan.cas_drifted_paths, ["a.txt"]);
+        assert!(ws.commit_revert("interrupted", false).is_err());
+        assert_eq!(
+            fs::read_to_string(project.join("a.txt")).unwrap(),
+            "repaired by hand\n"
+        );
+        ws.commit_revert("interrupted", true).unwrap();
+        assert_eq!(
+            fs::read_to_string(project.join("a.txt")).unwrap(),
+            "before\n"
+        );
+        assert!(!undo.join("wal.json").exists());
     }
 }
