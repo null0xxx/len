@@ -279,7 +279,8 @@ struct WorkspaceUndoState {
     objects_dir_path: PathBuf,
     kept_turns: Vec<UndoTurnFile>,
     locked_refs: BTreeSet<String>,
-    wal_refs: BTreeSet<String>,
+    /// `None` if a WAL exists but cannot be read.
+    wal_refs: Option<BTreeSet<String>>,
     latest_had_file: bool,
     latest_chain: Vec<LatestChainEntry>,
     grace_objects: BTreeSet<String>,
@@ -355,12 +356,21 @@ fn sweep_single_workspace(
         LockProbe::Missing => None,
     };
 
-    let wal_refs = collect_json_refs_at(
-        &ws_dir_fd,
-        "wal.json",
-        &ws_path.join("wal.json"),
-        DEFAULT_MAX_UNDO_FILE_BYTES as usize,
-    );
+    // An unreadable WAL cannot tell which blobs recovery needs, so none may be removed.
+    let wal_refs = match statat(&ws_dir_fd, "wal.json", AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Some(BTreeSet::new()),
+        _ => read_json_value_at(
+            &ws_dir_fd,
+            "wal.json",
+            &ws_path.join("wal.json"),
+            DEFAULT_MAX_UNDO_FILE_BYTES as usize,
+        )
+        .map(|wal| {
+            let mut refs = BTreeSet::new();
+            collect_strings_from_json(&wal, &mut refs);
+            refs
+        }),
+    };
     let mut locked_refs = BTreeSet::new();
     let mut kept_turns = Vec::new();
     let turns_root_path = ws_path.join("turns");
@@ -722,6 +732,9 @@ fn enforce_global_undo_budget(
         if total_bytes <= policy.max_undo_total_bytes {
             break;
         }
+        if ws.wal_refs.is_none() {
+            continue;
+        }
         let Some(ref objects_fd) = ws.objects_dir_fd else {
             continue;
         };
@@ -757,7 +770,9 @@ fn sweep_workspace_objects(
     let refs = collect_ws_refs(ws);
     let mut reclaimed = 0u64;
     for obj in collect_regular_entries_at(objects_fd, &ws.objects_dir_path) {
-        if ws.locked_refs.contains(&obj.name) {
+        if ws.locked_refs.contains(&obj.name)
+            || ws.wal_refs.as_ref().is_some_and(|r| r.contains(&obj.name))
+        {
             continue;
         }
         let age = now.duration_since(obj.mtime).unwrap_or(Duration::ZERO);
@@ -773,6 +788,9 @@ fn sweep_workspace_objects(
             }
             continue;
         }
+        if ws.wal_refs.is_none() {
+            continue;
+        }
         if (!is_referenced || obj.size > policy.max_undo_file_bytes)
             && remove_regular_file_at(objects_fd, &obj.name)
         {
@@ -785,7 +803,7 @@ fn sweep_workspace_objects(
 }
 
 fn collect_ws_refs(ws: &WorkspaceUndoState) -> BTreeSet<String> {
-    let mut refs = ws.wal_refs.clone();
+    let mut refs = ws.wal_refs.clone().unwrap_or_default();
     refs.extend(ws.locked_refs.iter().cloned());
     for tf in &ws.kept_turns {
         refs.extend(collect_json_refs_at(
@@ -963,7 +981,7 @@ fn sweep_cache_lru(cache_dir: &Path, policy: &GcPolicy, report: &mut GcReport) -
             } else {
                 None
             };
-            let sidecar = format!("{}.lock", victim.name);
+            let sidecar = shadow_lease_name(victim.parent_fd.as_ref(), &victim.name);
             let lock_fd = match probe_and_lock_at(victim.parent_fd.as_ref(), &sidecar) {
                 LockProbe::ContendedOrUnsafe => continue,
                 LockProbe::Acquired(fd) => Some(fd),
@@ -995,6 +1013,15 @@ fn sweep_cache_lru(cache_dir: &Path, policy: &GcPolicy, report: &mut GcReport) -
     Ok(())
 }
 
+/// Workspace adapters name leases through Lenrek. Older entries used `<name>.lock`.
+fn shadow_lease_name(ws_fd: &impl AsFd, shadow_name: &str) -> String {
+    let lease = lenrek::fs::lease_file_name(shadow_name);
+    match statat(ws_fd, &lease, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => format!("{shadow_name}.lock"),
+        _ => lease,
+    }
+}
+
 fn has_active_shadow_lock_at(ws_fd: &impl AsFd, shadow_name: &str, shadow_path: &Path) -> bool {
     if let Ok(Some(sub_fd)) = open_dir_at_nofollow(ws_fd, shadow_name, shadow_path)
         && matches!(
@@ -1004,7 +1031,7 @@ fn has_active_shadow_lock_at(ws_fd: &impl AsFd, shadow_name: &str, shadow_path: 
     {
         return true;
     }
-    let sidecar = format!("{shadow_name}.lock");
+    let sidecar = shadow_lease_name(ws_fd, shadow_name);
     matches!(
         probe_and_lock_at(ws_fd, &sidecar),
         LockProbe::ContendedOrUnsafe
@@ -1991,5 +2018,89 @@ mod tests {
             std::fs::read_to_string(ws_path.join("a.txt")).unwrap(),
             "v3\n"
         );
+    }
+
+    #[test]
+    fn gc_never_evicts_the_shadow_of_a_running_workspace() {
+        use crate::workspace::{
+            ToolContext, UnmanagedStorageRoots, UnmanagedWorkspace, Workspace, WorkspaceConfig,
+        };
+
+        let tmp = crate::private_tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut ws = UnmanagedWorkspace::open(
+            &project,
+            WorkspaceConfig {
+                unmanaged_roots: Some(UnmanagedStorageRoots {
+                    xdg_cache_home: Some(root.join("cache")),
+                    xdg_data_home: Some(root.join("data")),
+                    home: Some(root.clone()),
+                    var_tmp_root: None,
+                }),
+                ..WorkspaceConfig::default()
+            },
+        )
+        .unwrap();
+        let read = |ws: &mut UnmanagedWorkspace| {
+            ws.execute_tool(
+                "read_file",
+                r#"{"path":"draft.txt"}"#,
+                &ToolContext::default(),
+            )
+        };
+        let wrote = ws.execute_tool(
+            "write_file",
+            r#"{"path":"draft.txt","content":"unpublished"}"#,
+            &ToolContext::default(),
+        );
+        assert!(wrote.ok, "{}", wrote.output_for_api);
+
+        let paths = StorePaths::new(
+            root.join("data/len"),
+            root.join("cache/len"),
+            root.join("state/len"),
+        );
+        let policy = GcPolicy {
+            max_cache_bytes: 0,
+            ..GcPolicy::default()
+        };
+        run_gc(&paths, &policy).unwrap();
+
+        let kept = read(&mut ws);
+        assert!(kept.ok, "{}", kept.output_for_api);
+        assert!(kept.output_for_api.contains("unpublished"));
+    }
+
+    #[test]
+    fn gc_keeps_every_blob_an_interrupted_write_may_need() {
+        let tmp = TempDir::new().unwrap();
+        let paths = StorePaths::new(
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("state"),
+        );
+        let now = SystemTime::now();
+        let policy = GcPolicy {
+            max_undo_file_bytes: 1024,
+            ..GcPolicy::default()
+        };
+        // An unreadable WAL proves nothing about which blobs are free.
+        for (ws, wal) in [("referenced", "{\"delta\":[\"aa\"]}"), ("corrupt", "{")] {
+            let ws_dir = paths.undo_dir().join(ws);
+            let blob = ws_dir.join("objects/aa");
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            std::fs::write(ws_dir.join("wal.json"), wal).unwrap();
+            std::fs::set_permissions(
+                ws_dir.join("wal.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::write(&blob, vec![b'x'; 4096]).unwrap();
+            set_mtime(&blob, now - Duration::from_secs(86_400));
+            run_gc_at(&paths, &policy, now).unwrap();
+            assert!(blob.exists(), "{ws} WAL lost its pre-image");
+        }
     }
 }
