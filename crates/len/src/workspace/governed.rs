@@ -2117,7 +2117,45 @@ mod tests {
         // Revert step 2 cleanly and verify .lenrek/ proof chain stays valid
         let rev_stage = ws.stage_revert().unwrap();
         assert_eq!(rev_stage.expected_head, c2.head_hash);
+        let mut observer = GovernedWorkspace::open(&ws_path, test_cfg(ExecutionMode::Ask)).unwrap();
+        let preview = observer.stage_revert().unwrap();
+        assert_eq!(
+            preview.parent_head.as_deref(),
+            Some(committed.head_hash.as_str())
+        );
+        let pending = observer.execute_tool(
+            "write_file",
+            r#"{"path":"draft","content":"draft"}"#,
+            &ToolContext::default(),
+        );
+        assert!(pending.ok);
+        let shadow = observer.active_shadow_id().unwrap();
+        let Err(WorkspaceError::LawAuthorizationRequired { preview: check, .. }) =
+            observer.check_invariants("{}", &ToolContext::default(), None)
+        else {
+            panic!("missing law preview")
+        };
         ws.commit_revert(&rev_stage.expected_head, false).unwrap();
+        assert!(matches!(
+            observer.commit_revert(&preview.expected_head, false),
+            Err(WorkspaceError::CasConflict(_))
+        ));
+        assert_eq!(observer.active_shadow_id(), Some(shadow));
+        assert!(matches!(
+            observer.check_invariants("{}", &ToolContext::default(), Some(&check)),
+            Err(WorkspaceError::CasConflict(_))
+        ));
+        assert!(observer.auth_cache.is_none());
+        assert_eq!(
+            load_verified_snapshot(&ws_path)
+                .unwrap()
+                .4
+                .baseline()
+                .head()
+                .node_hash,
+            committed.head_hash
+        );
+        assert!(!ws_path.join("draft").exists());
         assert!(!ws_path.join("src/extra.rs").exists());
         assert!(load_verified_snapshot(&ws_path).is_ok());
     }

@@ -5507,3 +5507,153 @@ async fn command_grant_and_direct_probe_consent_have_distinct_lifetimes() {
     session.cancel();
     session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn deferred_work_survives_mode_switch_and_reverts_as_one_step() {
+    use crate::workspace::{UnmanagedStorageRoots, open_workspace};
+    use lenrek::store::load_verified_snapshot;
+    use std::fs;
+    for baseline in [None, Some(10), Some(0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        if let Some(energy) = baseline {
+            let cmd = if energy == 0 {
+                r#"["true"]"#
+            } else {
+                r#"["sh","-c","test -f first && test -f second"]"#
+            };
+            fs::write(
+                root.join("lenrek.toml"),
+                format!("[law]\n[[invariant]]\nname='both'\nweight=10\ncmd={cmd}\n"),
+            )
+            .unwrap();
+            let (dir, tree, law) = lenrek::store::scan_workspace(&root).unwrap();
+            let auth = lenrek::kernel::authorize_law_amend(&law, true).unwrap();
+            let metrics = lenrek::kernel::Metrics {
+                energy,
+                passed: if energy == 0 {
+                    vec!["both".into()]
+                } else {
+                    vec![]
+                },
+            };
+            let genesis = lenrek::kernel::admit_genesis(&tree, &auth, metrics, None).unwrap();
+            lenrek::store::commit_admitted(&root, &dir, &genesis, None).unwrap();
+        }
+        let mut config = WorkspaceConfig {
+            unmanaged_roots: Some(UnmanagedStorageRoots {
+                xdg_cache_home: Some(tmp.path().join("cache")),
+                xdg_data_home: Some(tmp.path().join("data")),
+                home: Some(tmp.path().to_owned()),
+                var_tmp_root: None,
+            }),
+            execution_mode: ExecutionMode::Shadow,
+            trust_law: true,
+            ..Default::default()
+        };
+        config.sandbox_exec.helper_exe = Some("lenrek".into());
+        config.sandbox_exec.exec_arg = "__exec".into();
+        config.sandbox_exec.init_arg = "__exec-init".into();
+        let ws = open_workspace(&root, config.clone()).unwrap();
+        let model = scripted_tool_turns(&[
+            ("write_file", json!({"path":"first","content":"first"})),
+            ("write_file", json!({"path":"second","content":"second"})),
+        ]);
+        let driver = EngineDriver::with_adapters(
+            CorePolicy::default(),
+            model,
+            ws,
+            Arc::new(EphemeralStore::new()),
+            None,
+            DriverConfig::default(),
+        )
+        .await
+        .unwrap();
+        let mut session = SessionDriver::start(driver);
+        let mut approvals = 0;
+        for step in ["first", "second"] {
+            if step == "second" {
+                session
+                    .send(UiCommand::SetMode {
+                        mode: ExecutionMode::Auto,
+                    })
+                    .await
+                    .unwrap();
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(10), session.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if let UiEvent::ModeChanged { mode, status } = event {
+                        assert_eq!(mode, ExecutionMode::Auto);
+                        assert!(status.active_shadow.is_some());
+                        break;
+                    }
+                }
+            }
+            assert!(!root.join("first").exists());
+            session
+                .send(UiCommand::SubmitPrompt {
+                    prompt: step.into(),
+                })
+                .await
+                .unwrap();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(10), session.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match event {
+                    UiEvent::ProposalApprovalRequested(v) => {
+                        assert_eq!(baseline, Some(0));
+                        assert_eq!(step, "second");
+                        assert!(!root.join("first").exists() && !root.join("second").exists());
+                        approvals += 1;
+                        session
+                            .send(UiCommand::ProposalDecision {
+                                confirm_id: v.confirm_id,
+                                decision: len_core::ProposalUserDecision::Approve,
+                                feedback: None,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    UiEvent::ToolFinished { result, .. } => assert!(result.ok, "{result:?}"),
+                    UiEvent::TurnFinished {
+                        outcome, detail, ..
+                    } => {
+                        assert_eq!(outcome, TurnOutcome::Completed, "{detail:?}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        session.shutdown().await.unwrap();
+        assert_eq!(approvals, usize::from(baseline == Some(0)));
+        for path in ["first", "second"] {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+        }
+        if baseline.is_some() {
+            let (_, _, _, chain, _) = load_verified_snapshot(&root).unwrap();
+            assert_eq!(chain.len(), 2);
+            assert_eq!(chain[1].delta.len(), 2);
+            assert_eq!(
+                chain[1].confirmation == lenrek::kernel::Confirmation::ZeroToZero,
+                baseline == Some(0)
+            );
+        }
+        config.execution_mode = ExecutionMode::Ask;
+        let mut live = open_workspace(&root, config).unwrap();
+        let plan = live.stage_revert().unwrap();
+        live.commit_revert(&plan.expected_head, false).unwrap();
+        assert!(!root.join("first").exists() && !root.join("second").exists());
+        if baseline.is_some() {
+            assert_eq!(load_verified_snapshot(&root).unwrap().3.len(), 1);
+        } else {
+            assert!(!root.join(".lenrek").exists());
+        }
+    }
+    eprintln!("LEN_EVIDENCE switched_modes");
+}
